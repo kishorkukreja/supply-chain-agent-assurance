@@ -4,6 +4,21 @@ The project runs in monthly cycles. Each cycle has one 15-minute daily action an
 On the last Saturday of each month the cycle is reviewed and the next one is planned.
 Learnings, failures and recommendations for each month go in `journal/YYYY-MM/`.
 
+## Skills this builds
+
+The project exists to build three skills that matter most as supply chain agents start acting on plans.
+Every component maps to one of them.
+
+| Skill | What it means | Built in |
+|---|---|---|
+| Agent security for planning systems | Threat-modelling agents that can change plans: injection through supplier emails and documents, malicious tools, least-privilege access, approval gates | `guard/`, `attacks/` |
+| Evaluating agent decisions | Proving an agent beats the current policy on service level and inventory value, and catching it when it stops | `sim/`, `evals/` |
+| Data contracts for agents | What data an agent may read, at what grain, with lineage: governance aimed at machines, not dashboards | `contracts/` |
+
+The reference agent (`agent/`) and Langfuse traces are plumbing that make these testable. They are not skills to polish.
+
+Together the three make one offer: Supply Chain Agent Assurance (see VISION.md).
+
 ## Cycle 1: 22 Dec 2026 to 20 Jan 2027
 
 ### Daily action (15 minutes)
