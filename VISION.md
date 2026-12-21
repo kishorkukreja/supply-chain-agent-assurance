@@ -31,6 +31,9 @@ This repo builds that proof in public, one piece at a time, on a fictional compa
 | Decision evals | Does the agent beat the current policy on real metrics? | `evals/` |
 | Data contracts | What data may the agent read, and where did it come from? | `contracts/` |
 
+A reference agent (`agent/`) and an inventory simulator (`sim/`) make the checks real: the agent is
+what gets tested, and the simulator shows what its decisions would have done. See ARCHITECTURE.md.
+
 All four run against **Quillmere Brands** (`quillmere-brands/`), a synthetic CPG company with
 three verticals (home care, canned foods, perishables), three geographies (UK, India, US) and three channels (retail, e-commerce, quick commerce).
 
@@ -47,6 +50,18 @@ three verticals (home care, canned foods, perishables), three geographies (UK, I
 - Not a planning platform or a replacement for o9, Kinaxis or SAP.
 - Not a general AI security framework.
 - Not an agent runtime. The harness that runs agents is a separate concern; this repo checks what agents do.
+
+## What is on offer
+
+| Layer | What it is | Price |
+|---|---|---|
+| Open kit | This repo: guard, attack suite, evals, contracts, simulator, reference agent | Free, MIT |
+| Public findings | What broke, what the controls caught, benchmark numbers | Free |
+| Assurance assessment | The kit run on an organisation's own agent, data and environment, ending in a findings report, controls set up, and a go or no-go recommendation by vertical, geo and channel | Paid, fixed scope |
+| Ongoing assurance | Re-running attacks and evals on every agent or model change, watching traces in production | Paid, retainer |
+
+The kit is open because trust has to be earned in public. The value people pay for is running it well
+on their situation and standing behind the recommendation.
 
 ## Who it is for
 

@@ -4,6 +4,7 @@ Proving that supply chain AI agents are safe and worth using before they touch a
 Built in public, on a fictional company, so anyone can rerun every result.
 
 - **Why:** [VISION.md](VISION.md)
+- **How it fits together:** [ARCHITECTURE.md](ARCHITECTURE.md)
 - **What's happening now:** [PLAN.md](PLAN.md)
 - **What I learned each month:** [journal/](journal/)
 

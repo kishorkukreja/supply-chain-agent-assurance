@@ -1,6 +1,6 @@
 # Instructions for coding agents
 
-Read VISION.md and PLAN.md before starting. The current cycle and week are in PLAN.md.
+Read VISION.md, ARCHITECTURE.md and PLAN.md before starting. The current cycle and week are in PLAN.md.
 
 ## Hard rules
 
@@ -31,16 +31,24 @@ Read VISION.md and PLAN.md before starting. The current cycle and week are in PL
 
 | Folder | Holds |
 |---|---|
+| `agent/` | Reference agent: one orchestrator, small tool set |
 | `quillmere-brands/` | Synthetic company generator and spec |
 | `guard/` | Action policy and guard for agent actions |
 | `attacks/` | Adversarial test cases and results |
 | `evals/` | Backtests and decision-quality reports |
 | `contracts/` | Data contracts, permissions, lineage |
+| `sim/` | Inventory simulator for Quillmere Brands |
 | `journal/YYYY-MM/` | Monthly README, risk cards, weekly logs |
 | `posts/` | Weekly build-in-public drafts |
 
 Code stays organised by component. Journals are organised by month. Don't put code inside journal folders.
 
+## Architecture rules
+
+- The guard, evals and contracts must not depend on the agent's harness. They connect through MCP (tool calls) and OpenTelemetry (traces) only.
+- Verification is deterministic code in `guard/`. The agent never verifies its own actions.
+- One orchestrator. Do not add sub-agents without a decision recorded in the journal.
+
 ## Style
 
-Python 3.11+, numpy and pandas, pytest for tests. Small, explicit functions. Prefer clear code over clever code.
+Python 3.11+, numpy and pandas, pytest for tests, Hypothesis for property tests, mutmut for mutation tests. Small, explicit functions. Prefer clear code over clever code.
