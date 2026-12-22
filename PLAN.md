@@ -49,7 +49,7 @@ Keep the reference agent thin. It exists to be tested. Time spent polishing the 
 
 ### Data
 
-Quillmere Brands v0.3 is ready (`quillmere-brands/`): 3 verticals (home care, canned foods, perishables),
+Quillmere Brands v0.4 is ready (`quillmere-brands/`): 3 verticals (home care, canned foods, perishables),
 3 geos (UK, IN, US), 3 channels (retail, ecom, quick commerce). Next data tasks:
 
 - [ ] Fit sea and road lead times from USAID SCMS Delivery History

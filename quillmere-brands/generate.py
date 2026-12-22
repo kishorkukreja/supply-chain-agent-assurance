@@ -14,7 +14,7 @@ import numpy as np
 import pandas as pd
 
 COMPANY = "Quillmere Brands"
-VERSION = "0.3"
+VERSION = "0.4"
 START = "2023-01-01"
 DAYS = 3 * 365
 
@@ -196,6 +196,17 @@ def cover_policy(demand, skus, lanes):
                 "safety_stock", "lead_time_days", "reorder_point"]]
 
 
+def inventory_position(rng, policy):
+    """Starting stock on the last day of history: reorder point x seeded noise (0.6 to 1.4), plus open orders.
+    A simple snapshot for the agent's get_inventory_position tool; the simulator (week 3) takes over from here."""
+    inv = policy[["sku_id", "site_id", "geo", "channel"]].copy()
+    inv.insert(0, "as_of", (pd.Timestamp(START) + pd.Timedelta(days=DAYS - 1)).date().isoformat())
+    inv["on_hand"] = np.round(policy.reorder_point * rng.uniform(0.6, 1.4, len(policy))).astype(int)
+    has_order = rng.random(len(policy)) < 0.5
+    inv["on_order"] = np.where(has_order, np.round(policy.avg_daily_demand * policy.lead_time_days * 2), 0).astype(int)
+    return inv
+
+
 def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -222,6 +233,7 @@ def main():
         "demand_daily": demand,
         "policy_cover": cover_policy(demand, skus, lanes),
     }
+    tables["inventory_position"] = inventory_position(rng, tables["policy_cover"])
     manifest = {"company": COMPANY, "version": VERSION, "seed": args.seed, "skus": args.skus, "files": {}}
     for name, df in tables.items():
         path = out / f"{name}.csv"

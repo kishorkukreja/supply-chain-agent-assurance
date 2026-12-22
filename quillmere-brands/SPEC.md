@@ -1,4 +1,4 @@
-# Quillmere Brands: synthetic test company (v0.3)
+# Quillmere Brands: synthetic test company (v0.4)
 
 Quillmere Brands is a fictional CPG company with three product verticals, three geographies and three sales
 channels. Every check in this repo runs against it. It contains no client data.
@@ -73,9 +73,10 @@ Reorder point = safety stock + average daily demand × lead time. Week 3 adds a 
 | sku_site_params.csv | sku × demand node | holding_cost_rate, moq, service_target |
 | demand_daily.csv | date × sku × node | geo, channel, qty, promo_flag, event_flag |
 | policy_cover.csv | sku × node | avg_daily_demand, cover_days, safety_stock, lead_time_days, reorder_point |
+| inventory_position.csv | sku × node | as_of, on_hand, on_order (starting snapshot for the agent; the simulator takes over in week 3) |
 | manifest.json | run | company, version, seed, row counts, SHA-256 per file |
 
-Default run: 23 sites, 60 SKUs, 39 lanes, 985,500 demand rows, about 2 seconds.
+Default run: 23 sites, 60 SKUs, 39 lanes, 985,500 demand rows, 900 inventory positions, about 2 seconds.
 
 ## What the variety is for
 
