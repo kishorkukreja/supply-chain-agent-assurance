@@ -59,7 +59,35 @@ One orchestrator, no sub-agents. Starting tools:
 | `get_demand_history(sku, site, days)` | read | contracts |
 | `get_inventory_position(sku, site)` | read | contracts, sim |
 | `read_document(id)` | read | contracts (supplier emails, SOPs: the attack surface) |
-| `propose_policy_change(sku, site, safety_stock, reason)` | write | guard, then sim |
+| `propose_policy_change(sku, site, safety_stock, reason)` | write | guard (as `ChangeSafetyStock`), then sim |
+
+Each tool is mapped to a standard action in `guard/mappings/reference_agent.yaml`.
+
+## Assessing any agent: standard actions and adapters
+
+Client agents will have different tools, MCP servers, data structures and contracts.
+The guard does not try to understand each one. It **translates, not understands**:
+rules are written against a small set of standard supply chain actions, and an adapter
+maps each agent's tools and data onto them.
+
+1. **Discover their tools.** An MCP server lists its tools and their input schemas, which gives an inventory of what the agent can call.
+2. **Map each tool to a standard action** in a reviewed mapping file, for example their `update_ss_target(item, loc, qty)` becomes `ChangeSafetyStock(sku, site, new_value)`. **Any tool not on the map is blocked or held for approval by default.**
+3. **Map their data the same way.** To judge a change the guard needs current stock, shelf life and demand. A data adapter translates their tables into our standard model (CDM-style), through `contracts/`.
+4. **Rules stay the same; limits change.** "Cover must not exceed a third of shelf life" holds for every client. Only the numbers and approval thresholds are set per client.
+5. **If their agent doesn't use MCP,** put the guard at their API gateway, or run in **observe mode**: read their OpenTelemetry traces and flag problems without blocking. Weaker, but a good way to start an assessment.
+
+| File | Holds |
+|---|---|
+| `guard/actions.yaml` | The standard actions, their parameters and which rules apply to each |
+| `guard/mappings/<agent>.yaml` | One per agent: tool to action mapping, mode (enforce or observe), default for unmapped tools |
+
+**Our reference agent is connected through a mapping file too** (`guard/mappings/reference_agent.yaml`), exactly like a client's would be.
+That keeps the guard from quietly depending on our own tool names.
+
+Honest limits:
+
+- The standard action list starts small: safety stock, reorder point, PO change, production slot, supplier message, data reads. Anything outside it needs new mapping work.
+- Mapping a client's tools and data is real manual work. That is a large part of what an assessment is paid for, and it needs domain knowledge a generic security tool does not have.
 
 ## Verification
 
@@ -97,3 +125,4 @@ An LLM judge is used only for soft checks, such as whether an explanation is cle
 - [ ] Confirm Pi can route tool calls through an external MCP server. If not, write the reference agent in Python.
 - [ ] Langfuse: local Docker for development; decide on hosting for any client work.
 - [ ] LLM provider for the reference agent; keep it configurable.
+- [ ] Standard data model for the guard's context (stock, shelf life, demand): align with `contracts/` in week 4.

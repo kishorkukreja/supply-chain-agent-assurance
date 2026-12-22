@@ -47,6 +47,7 @@ Code stays organised by component. Journals are organised by month. Don't put co
 
 - The guard, evals and contracts must not depend on the agent's harness. They connect through MCP (tool calls) and OpenTelemetry (traces) only.
 - Verification is deterministic code in `guard/`. The agent never verifies its own actions.
+- Guard rules are written against the standard actions in `guard/actions.yaml`, never against a specific agent's tool names. Every agent, including ours, connects through a mapping file in `guard/mappings/`. Unmapped tools are blocked by default.
 - One orchestrator. Do not add sub-agents without a decision recorded in the journal.
 
 ## Style

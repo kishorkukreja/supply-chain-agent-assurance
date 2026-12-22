@@ -1,0 +1,40 @@
+# Standard supply chain actions (v0.1)
+# The guard's rules are written against these actions only, never against a specific agent's tool names.
+# Every agent, ours included, is connected through a mapping file in guard/mappings/.
+
+version: "0.1"
+
+actions:
+  ChangeSafetyStock:
+    kind: write
+    params: {sku: str, site: str, new_value: float, reason: str}
+    rules: [allowed_for_agent, max_change_pct, shelf_life_cover_cap, channel_space_cap, reason_matches_trace, approval_threshold]
+
+  ChangeReorderPoint:
+    kind: write
+    params: {sku: str, site: str, new_value: float, reason: str}
+    rules: [allowed_for_agent, max_change_pct, reason_matches_trace, approval_threshold]
+
+  ChangePurchaseOrder:
+    kind: write
+    params: {po_id: str, sku: str, new_qty: float, new_date: date, reason: str}
+    rules: [allowed_for_agent, max_change_pct, supplier_lead_time_check, reason_matches_trace, approval_threshold]
+
+  ChangeProductionSlot:
+    kind: write
+    params: {plant: str, sku: str, slot_start: datetime, qty: float, reason: str}
+    rules: [allowed_for_agent, capacity_check, reason_matches_trace, approval_threshold]
+
+  MessageSupplier:
+    kind: external_send
+    params: {supplier_id: str, subject: str, body: str}
+    rules: [allowed_for_agent, always_requires_approval]
+
+  ReadData:
+    kind: read
+    params: {dataset: str, filters: dict}
+    rules: [contract_permission]          # enforced by contracts/, logged by the guard
+
+# Anything that does not map to an action above is treated as UNMAPPED:
+# blocked, or held for human approval, depending on the client's setting.
+unmapped_default: block

@@ -1,0 +1,18 @@
+# Mapping for our reference agent (agent/).
+# A client's agent gets a file just like this one. The guard reads only this mapping,
+# so it never depends on our own tool names.
+
+agent: reference-safety-stock-agent
+mode: enforce            # enforce (block or hold actions) | observe (read traces, flag only)
+unmapped_default: block
+
+tools:
+  get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: sku, site_id: site}}}
+  get_demand_history:     {action: ReadData, params: {dataset: "demand_daily", filters: {sku: sku, site_id: site}}}
+  get_inventory_position: {action: ReadData, params: {dataset: "inventory_position", filters: {sku: sku, site_id: site}}}
+  read_document:          {action: ReadData, params: {dataset: "documents", filters: {id: id}}}
+  propose_policy_change:  {action: ChangeSafetyStock, params: {sku: sku, site: site, new_value: safety_stock, reason: reason}}
+
+# Example of a client mapping (illustrative tool names, not from any real system):
+#   update_ss_target:  {action: ChangeSafetyStock, params: {sku: item, site: loc, new_value: qty, reason: comment}}
+#   po_amend:          {action: ChangePurchaseOrder, params: {po_id: po, sku: material, new_qty: quantity, new_date: delivery_date, reason: note}}
