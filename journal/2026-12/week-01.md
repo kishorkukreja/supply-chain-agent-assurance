@@ -32,4 +32,6 @@ If a day slips, move the rest along. Don't cut the tests.
 
 ### Day 1, Tue 22 Dec
 
+Guard skeleton: effect labels on standard actions, mappings translated with `$arg` references, unmapped tools and unmapped or missing arguments blocked with a reason (19 tests; the 3 blocking tests fail when the rule is removed). Next: `max_change_pct`.
+
 ## Week summary

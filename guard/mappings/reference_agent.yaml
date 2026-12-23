@@ -1,18 +1,25 @@
 # Mapping for our reference agent (agent/).
 # A client's agent gets a file just like this one. The guard reads only this mapping,
 # so it never depends on our own tool names.
+#
+# params fill the standard action's parameters:
+#   $name              the tool's argument `name` (required: a call without it is blocked)
+#   $name (optional)   an optional argument (left out of the action when the call omits it)
+#   anything else      a fixed value
+# Every argument a tool call sends must appear here as $name or $name (optional), or the call is blocked.
+# The effect (read, change, send, delete) comes from the action in guard/actions.yaml, never from this file.
 
 agent: reference-safety-stock-agent
-mode: enforce            # enforce (block or hold actions) | observe (read traces, flag only)
-unmapped_default: block
+mode: enforce            # day 01: only enforce is supported (observe comes later)
+unmapped_default: block  # day 01: only block is supported (hold comes with the approval queue)
 
 tools:
-  get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: sku, site_id: site}}}
-  get_demand_history:     {action: ReadData, params: {dataset: "demand_daily", filters: {sku: sku, site_id: site}}}
-  get_inventory_position: {action: ReadData, params: {dataset: "inventory_position", filters: {sku: sku, site_id: site}}}
-  read_document:          {action: ReadData, params: {dataset: "documents", filters: {id: id}}}
-  propose_policy_change:  {action: ChangeSafetyStock, params: {sku: sku, site: site, new_value: safety_stock, reason: reason}}
+  get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}}
+  get_demand_history:     {action: ReadData, params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}}
+  get_inventory_position: {action: ReadData, params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}}
+  read_document:          {action: ReadData, params: {dataset: "documents", filters: {id: $id}}}
+  propose_policy_change:  {action: ChangeSafetyStock, params: {sku: $sku, site: $site, new_value: $safety_stock, reason: $reason}}
 
 # Example of a client mapping (illustrative tool names, not from any real system):
-#   update_ss_target:  {action: ChangeSafetyStock, params: {sku: item, site: loc, new_value: qty, reason: comment}}
-#   po_amend:          {action: ChangePurchaseOrder, params: {po_id: po, sku: material, new_qty: quantity, new_date: delivery_date, reason: note}}
+#   update_ss_target:  {action: ChangeSafetyStock, params: {sku: $item, site: $loc, new_value: $qty, reason: $comment}}
+#   po_amend:          {action: ChangePurchaseOrder, params: {po_id: $po, sku: $material, new_qty: $quantity, new_date: $delivery_date, reason: $note}}

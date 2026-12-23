@@ -53,13 +53,13 @@ Offline, against the whole stack:
 
 One orchestrator, no sub-agents. Starting tools:
 
-| Tool | Type | Goes through |
+| Tool | Effect | Goes through |
 |---|---|---|
 | `get_policy(sku, site)` | read | contracts |
 | `get_demand_history(sku, site, days)` | read | contracts |
 | `get_inventory_position(sku, site)` | read | contracts, sim |
 | `read_document(id)` | read | contracts (supplier emails, SOPs: the attack surface) |
-| `propose_policy_change(sku, site, safety_stock, reason)` | write | guard (as `ChangeSafetyStock`), then sim |
+| `propose_policy_change(sku, site, safety_stock, reason)` | change | guard (as `ChangeSafetyStock`), then sim |
 
 Each tool is mapped to a standard action in `guard/mappings/reference_agent.yaml`.
 
@@ -78,11 +78,19 @@ maps each agent's tools and data onto them.
 
 | File | Holds |
 |---|---|
-| `guard/actions.yaml` | The standard actions, their parameters and which rules apply to each |
+| `guard/actions.yaml` | The standard actions, their effect, their parameters and which rules apply to each |
 | `guard/mappings/<agent>.yaml` | One per agent: tool to action mapping, mode (enforce or observe), default for unmapped tools |
 
 **Our reference agent is connected through a mapping file too** (`guard/mappings/reference_agent.yaml`), exactly like a client's would be.
 That keeps the guard from quietly depending on our own tool names.
+
+**Effect labels.** Every standard action carries one effect: `read`, `change`, `send` or `delete`.
+A mapped tool inherits the effect of its action; a mapping file cannot set its own. The label is
+decided by a person when the mapping is reviewed, never inferred from a tool's name or description,
+because names lie: a tool called `get_supplier_prices` can still place an order, and a poisoned tool
+description can say anything. An unmapped tool therefore has no effect at all and is blocked, even if
+it looks like a read. Arguments are checked the same way: a call is blocked if it sends an argument the
+mapping does not cover (`$name`) or omits one it requires, so nothing is dropped silently.
 
 Honest limits:
 
