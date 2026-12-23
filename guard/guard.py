@@ -149,7 +149,16 @@ def _parse_tool(tool: str, spec: Any, actions: dict[str, StandardAction]) -> Too
     unknown = sorted(set(raw_params) - set(action.params))
     if unknown:
         raise MappingError(f"tool {tool!r}: {action.name} has no parameters {unknown}")
+    missing = sorted(set(action.params) - set(raw_params))
+    if missing:
+        raise MappingError(f"tool {tool!r}: {action.name} parameters {missing} are not filled; every parameter is required")
     params = {key: _parse_value(value) for key, value in raw_params.items()}
+    optional = sorted(key for key, value in params.items() if isinstance(value, ArgRef) and value.optional)
+    if optional:
+        raise MappingError(
+            f"tool {tool!r}: {action.name} parameters {optional} are filled by optional arguments; "
+            "a call could leave them out"
+        )
     return ToolMapping(tool, action, params, _collect_args(tool, params))
 
 

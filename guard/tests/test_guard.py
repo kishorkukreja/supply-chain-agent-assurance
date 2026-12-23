@@ -166,6 +166,21 @@ def test_mapping_with_unknown_action_parameter_is_rejected(tmp_path, actions):
         load_mapping(path, actions)
 
 
+def test_mapping_missing_an_action_parameter_is_rejected(tmp_path, actions):
+    path = mapping_file(tmp_path, "set_ss: {action: ChangeSafetyStock, params: {sku: $sku, site: $site, reason: $reason}}")
+    with pytest.raises(MappingError, match=r"\['new_value'\] are not filled"):
+        load_mapping(path, actions)
+
+
+def test_action_parameter_filled_by_optional_argument_is_rejected(tmp_path, actions):
+    path = mapping_file(
+        tmp_path,
+        "set_ss: {action: ChangeSafetyStock, params: {sku: $sku, site: $site, new_value: $qty (optional), reason: $reason}}",
+    )
+    with pytest.raises(MappingError, match=r"\['new_value'\] are filled by optional arguments"):
+        load_mapping(path, actions)
+
+
 def test_action_with_no_effect_is_rejected(tmp_path):
     path = write(tmp_path, "actions.yaml", """
         actions:
