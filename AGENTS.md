@@ -18,7 +18,7 @@ Read VISION.md, ARCHITECTURE.md and PLAN.md before starting. The current cycle a
    in the folder for the current week.
 3. Add or update a test that proves the control works. Run the tests.
 4. Append a short entry to `journal/YYYY-MM/week-NN.md`: what changed, what broke, what's next.
-5. Commit with a message that starts with the day number, for example `day 03: block safety stock increases over 50%`.
+5. Commit with a message that starts with the day number, for example `day 02: limit safety stock changes by each item's demand and lead time`.
 
 ## Weekly ship (Sunday)
 
