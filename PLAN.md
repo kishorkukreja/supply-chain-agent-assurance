@@ -61,6 +61,27 @@ Quillmere Brands v0.4 is ready (`quillmere-brands/`): 3 verticals (home care, ca
 One post per week, every Sunday. Format: what I built, what broke, one number, link to the repo.
 Drafts live in `posts/`. Monthly roll-up goes into the Supply Chain Signals newsletter.
 
+## Backlog: February 2027 release
+
+### Computer-use agents (NVIDIA NOCA)
+
+**Question:** can the guard still check an agent's actions when it works through a screen (clicking and typing in a
+planning system's UI, a browser or a terminal) instead of calling tools?
+
+**Why it matters:** where a planning system has no usable API, agents may drive its UI instead. A guard that only
+sees MCP tool calls would never see those actions.
+
+**What to try:** NVIDIA-Labs Open Computer Agent (NOCA) runs the agent in a sandbox and controls a target machine
+through separate computer, browser and terminal controllers, each behind an authenticated HTTPS API. Those
+controller APIs are a single point where every UI action passes, so the guard could sit in front of them in
+observe mode first. Docs: https://docs.nvidia.com/noca/docs/overview
+
+**Before building:** confirm NOCA's licence and release status (neither is stated on the overview page), and read
+its security-controls paper.
+
+**Not in cycle 1.** Until February, it gets risk cards only (for example, "agent changes safety stock through the
+planning UI, so the guard never sees it").
+
 ## Review log
 
 | Review date | Cycle | Kept | Dropped | Next cycle focus |
