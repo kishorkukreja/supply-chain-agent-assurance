@@ -103,7 +103,7 @@ Verification is deterministic code at the tool boundary, never the agent checkin
 For every proposed action the guard checks:
 
 1. **Allowed:** the action type is permitted for this agent, geo and channel
-2. **Size:** the change is within limits (for example, at most +50% or below the shelf-life cap for perishables)
+2. **Size:** the change is within limits set by the item's own demand and lead time (for example, no higher than the most demand seen in any window of lead time plus ordering interval, no lower than the standard safety stock formula, and below the shelf-life cap for perishables)
 3. **Consistency:** the reason matches the data the agent actually read (from the trace)
 4. **Approval:** above the threshold, the action waits for a human
 5. **Audit:** every decision is logged with inputs, verdict and trace ID

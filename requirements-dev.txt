@@ -1,2 +1,5 @@
 pytest>=8
 pyyaml>=6
+hypothesis>=6
+numpy>=2,<3   # Quillmere test counts assume numpy's random stream stays the same
+pandas>=2

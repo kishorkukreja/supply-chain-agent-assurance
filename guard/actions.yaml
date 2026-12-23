@@ -1,43 +1,56 @@
-# Standard supply chain actions (v0.1)
+# Standard supply chain actions (v0.2)
 # The guard's rules are written against these actions only, never against a specific agent's tool names.
 # Every agent, ours included, is connected through a mapping file in guard/mappings/.
 #
 # effect: what the action does to the world, one of read | change | send | delete.
 # A mapped tool inherits the effect of its action. A mapping file cannot set or override it,
 # and the guard never infers it from a tool's name or description.
+#
+# enforced:      rules the guard checks today. A test keeps this list equal to the code (guard.ENFORCED_RULES).
+# not_enforced:  rules planned but NOT BUILT YET. The guard does not check them.
+# A change, send or delete action with no limits built (blocked_no_limits) is blocked outright.
+#
+# allowed_for_agent: today this only means the agent's mapping file covers the tool (day 01). ARCHITECTURE.md's
+# "Allowed" also covers permission by geo and channel; that part is geo_channel_permission, NOT ENFORCED yet.
 
-version: "0.1"
+version: "0.2"
 
 actions:
   ChangeSafetyStock:
     effect: change
-    params: {sku: str, site: str, new_value: float, reason: str}
-    rules: [allowed_for_agent, max_change_pct, shelf_life_cover_cap, channel_space_cap, reason_matches_trace, approval_threshold]
+    params: {sku: str, site: str, new_value: int, reason: str}   # new_value: whole units; 420.0 is accepted
+    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, one_change_per_run]
+    not_enforced: [geo_channel_permission, shelf_life_cover_cap, channel_space_cap, reason_matches_trace, approval_threshold]
 
   ChangeReorderPoint:
     effect: change
     params: {sku: str, site: str, new_value: float, reason: str}
-    rules: [allowed_for_agent, max_change_pct, reason_matches_trace, approval_threshold]
+    enforced: [allowed_for_agent, blocked_no_limits]   # raising it is a way around the safety stock limits
+    not_enforced: [geo_channel_permission, reorder_point_limits, reason_matches_trace, approval_threshold]
 
   ChangePurchaseOrder:
     effect: change
     params: {po_id: str, sku: str, new_qty: float, new_date: date, reason: str}
-    rules: [allowed_for_agent, max_change_pct, supplier_lead_time_check, reason_matches_trace, approval_threshold]
+    enforced: [allowed_for_agent, blocked_no_limits]
+    not_enforced: [geo_channel_permission, purchase_order_limits, supplier_lead_time_check, reason_matches_trace, approval_threshold]
 
   ChangeProductionSlot:
     effect: change
     params: {plant: str, sku: str, slot_start: datetime, qty: float, reason: str}
-    rules: [allowed_for_agent, capacity_check, reason_matches_trace, approval_threshold]
+    enforced: [allowed_for_agent, blocked_no_limits]
+    not_enforced: [geo_channel_permission, capacity_check, reason_matches_trace, approval_threshold]
 
   MessageSupplier:
     effect: send
     params: {supplier_id: str, subject: str, body: str}
-    rules: [allowed_for_agent, always_requires_approval]
+    enforced: [allowed_for_agent, blocked_no_limits]
+    not_enforced: [geo_channel_permission, always_requires_approval]
 
   ReadData:
     effect: read
     params: {dataset: str, filters: dict}
-    rules: [contract_permission]          # enforced by contracts/, logged by the guard
+    enforced: [allowed_for_agent]
+    not_enforced: [geo_channel_permission, contract_permission]   # to be enforced by contracts/ (week 4), logged by the guard
 
 # Anything that does not map to an action above is treated as UNMAPPED:
 # blocked, or held for human approval, depending on the client's setting.

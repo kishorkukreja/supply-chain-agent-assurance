@@ -82,9 +82,10 @@ def test_unmapped_tool_that_looks_like_a_read_is_blocked(mapping):
 
 
 def test_mapped_change_tool_is_translated(mapping):
+    # Day 02: without planning data the change itself is blocked; the translation is still reported.
     args = {"sku": "HC0001", "site": "UK_NORTH", "safety_stock": 420.0, "reason": "promo in week 3"}
     decision = check(mapping, "propose_policy_change", args)
-    assert decision.allowed
+    assert not decision.allowed
     assert decision.action == "ChangeSafetyStock"
     assert decision.effect is Effect.CHANGE
     assert decision.params == {"sku": "HC0001", "site": "UK_NORTH", "new_value": 420.0, "reason": "promo in week 3"}

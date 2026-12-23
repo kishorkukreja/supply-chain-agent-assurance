@@ -1,18 +1,29 @@
-"""Guard skeleton (day 01): translate tool calls into standard actions and block everything else.
+"""Guard: translate tool calls into standard actions, block everything else, and limit the changes it allows.
 
-A tool call is allowed only if the agent's mapping file maps the tool to a standard action in
+Day 01: a tool call is allowed only if the agent's mapping file maps the tool to a standard action in
 actions.yaml, and the call's arguments match the mapping exactly. The call's effect (read, change,
 send, delete) comes from the standard action. It is never inferred from a tool's name or description.
+
+Day 02: ChangeSafetyStock is limited by the item's own demand and lead time (guard/limits.py), one change
+per SKU and site in each planning run (guard/change_record.py). It needs a GuardContext: without one it is
+blocked. Every other change, send or delete action is blocked until it has limits of its own. Reads keep
+the day 01 behaviour and need no context.
 """
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+from datetime import datetime
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
 import yaml
+
+from guard.change_record import ChangeRecord, RecordError, RecordState, Verdict
+from guard.limits import demand_cap, formula_floor, judge_change, protection_window, run_id, whole_units
+from guard.planning_data import Item, PlanningData
+from guard.settings import ClientSettings
 
 GUARD_DIR = Path(__file__).resolve().parent
 ACTIONS_FILE = GUARD_DIR / "actions.yaml"
@@ -22,6 +33,18 @@ SUPPORTED_MODES = ("enforce",)
 SUPPORTED_UNMAPPED_DEFAULTS = ("block",)
 TOOL_KEYS = {"action", "params"}
 ARG_REF = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)( \(optional\))?$")
+ACTION_KEYS = {"effect", "params", "enforced", "not_enforced"}
+
+# Actions whose limits are built. Each has its own check below.
+ACTIONS_WITH_LIMITS = ("ChangeSafetyStock",)
+SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "demand_cap", "formula_floor", "one_change_per_run")
+# Day 02 proposal: raising a reorder point or changing a PO gets around the safety stock limits, so both are
+# blocked until they have limits of their own.
+BLOCKED_UNTIL_LIMITS = ("ChangeReorderPoint", "ChangePurchaseOrder")
+# Day 02, point 2 (Claude's call, NOT YET CONFIRMED BY KISH): block every change, send or delete action that has
+# no limits built, not only the two above. Set to False to let the others through with day 01 checks only;
+# then update their "enforced" lists in actions.yaml, or test_actions_yaml_enforced_matches_code fails.
+BLOCK_EVERY_ACTION_WITHOUT_LIMITS = True
 
 
 class Effect(str, Enum):
@@ -40,6 +63,8 @@ class StandardAction:
     name: str
     effect: Effect
     params: dict[str, str]
+    enforced: tuple[str, ...] = ()
+    not_enforced: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -88,8 +113,31 @@ def load_actions(path: Path = ACTIONS_FILE) -> dict[str, StandardAction]:
     for name, spec in specs.items():
         if not isinstance(spec, dict):
             raise MappingError(f"{path}: action {name!r} must be a mapping")
-        actions[name] = StandardAction(name, _parse_effect(name, spec.get("effect")), dict(spec.get("params") or {}))
+        extra = sorted(set(spec) - ACTION_KEYS)
+        if extra:
+            raise MappingError(f"{path}: action {name!r} has unknown keys {extra}; allowed keys are {sorted(ACTION_KEYS)}")
+        enforced, not_enforced = tuple(spec.get("enforced") or ()), tuple(spec.get("not_enforced") or ())
+        both = sorted(set(enforced) & set(not_enforced))
+        if both:
+            raise MappingError(f"{path}: action {name!r} lists rules {both} as both enforced and not enforced")
+        effect = _parse_effect(name, spec.get("effect"))
+        actions[name] = StandardAction(name, effect, dict(spec.get("params") or {}), enforced, not_enforced)
     return actions
+
+
+def enforced_rules(action: str, effect: Effect) -> tuple[str, ...]:
+    """The rules the code enforces for an action. actions.yaml must list exactly these as enforced."""
+    if action == "ChangeSafetyStock":
+        return SAFETY_STOCK_RULES
+    if effect is not Effect.READ and _blocked_without_limits(action):
+        return ("allowed_for_agent", "blocked_no_limits")
+    return ("allowed_for_agent",)
+
+
+def _blocked_without_limits(action: str) -> bool:
+    if action in ACTIONS_WITH_LIMITS:
+        return False
+    return BLOCK_EVERY_ACTION_WITHOUT_LIMITS or action in BLOCKED_UNTIL_LIMITS
 
 
 def load_mapping(path: Path, actions: dict[str, StandardAction]) -> AgentMapping:
@@ -193,7 +241,87 @@ def _arg_refs(value: Any) -> list[ArgRef]:
 # --- Checking ----------------------------------------------------------------------------------
 
 
-def check(mapping: AgentMapping, tool: str, args: dict[str, Any]) -> Decision:
+@dataclass(frozen=True)
+class GuardContext:
+    """What the guard needs to judge a change: its own data, the client's settings, the change record, a clock."""
+
+    data: PlanningData
+    settings: ClientSettings
+    record: ChangeRecord
+    clock: Callable[[], datetime]  # must return a time zone aware datetime; injectable for tests
+
+
+@dataclass(frozen=True)
+class Band:
+    window: int  # protection window in days
+    cap: int
+    floor: int
+
+
+def item_band(item: Item, settings: ClientSettings) -> Band:
+    """Cap and floor for one item. Raises ValueError if the item cannot be judged."""
+    if item.problem is not None or item.daily_demand is None:
+        raise ValueError(item.problem or "no demand history")
+    window = protection_window(item.lead_time_days, settings.interval_for(item.channel))
+    return Band(window, demand_cap(item.daily_demand, window), formula_floor(item.daily_demand, window, item.service_target))
+
+
+def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: GuardContext | None = None) -> Decision:
+    """Judge a call without running it or reserving the run. guarded_call repeats the check atomically."""
+    decision = _translate(mapping, tool, args)
+    if not _needs_limits(decision):
+        return decision
+    proposal = _propose(decision, context)
+    if isinstance(proposal, str):
+        return _blocked(decision, proposal)
+    try:
+        state = context.record.state(proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
+    except RecordError as err:
+        return _blocked(decision, f"the change record cannot be trusted, so the change is blocked: {err}")
+    return _with_verdict(decision, _decide(proposal, state))
+
+
+def guarded_call(
+    mapping: AgentMapping, tool: str, args: dict[str, Any], tool_fn: Callable[..., Any],
+    context: GuardContext | None = None,
+) -> tuple[Decision, Any]:
+    """Check the call, then run tool_fn(**args) only if it is allowed. A blocked call returns (decision, None).
+
+    For a limited change the check and the reservation of the run are one transaction in the change record.
+    If the tool raises, the change is marked raised and the error is raised again. If recording the outcome
+    fails, the change stays started (blocking until a person checks) and that error is raised.
+    """
+    decision = _translate(mapping, tool, args)
+    if not decision.allowed:
+        return decision, None
+    if not _needs_limits(decision):
+        return decision, tool_fn(**args)
+    proposal = _propose(decision, context)
+    if isinstance(proposal, str):
+        return _blocked(decision, proposal), None
+    try:
+        verdict, change_id = context.record.reserve(
+            proposal.sku, proposal.site, proposal.run, context.data.level_as_of,
+            lambda state: _decide(proposal, state), tool, proposal.now,
+        )
+    except RecordError as err:
+        return _blocked(decision, f"the change record cannot be trusted, so the change is blocked: {err}"), None
+    decision = _with_verdict(decision, verdict)
+    if not verdict.allowed:
+        return decision, None
+    try:
+        result = tool_fn(**args)
+    except BaseException as err:
+        try:
+            context.record.finish(change_id, "raised", context.clock())
+        except Exception as finish_err:
+            err.add_note(f"recording the failure of change #{change_id} also failed ({finish_err}); it stays started")
+        raise
+    context.record.finish(change_id, "done", context.clock())
+    return decision, result
+
+
+def _translate(mapping: AgentMapping, tool: str, args: dict[str, Any]) -> Decision:
     tool_mapping = mapping.tools.get(tool)
     if tool_mapping is None:
         return Decision(False, f"tool {tool!r} is not in the {mapping.agent} mapping; unmapped tools are blocked", tool)
@@ -225,11 +353,74 @@ def _fill(template: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     return filled
 
 
-def guarded_call(
-    mapping: AgentMapping, tool: str, args: dict[str, Any], tool_fn: Callable[..., Any]
-) -> tuple[Decision, Any]:
-    """Check the call, then run tool_fn(**args) only if it is allowed. A blocked call returns (decision, None)."""
-    decision = check(mapping, tool, args)
-    if not decision.allowed:
-        return decision, None
-    return decision, tool_fn(**args)
+@dataclass(frozen=True)
+class _Proposal:
+    sku: str
+    site: str
+    new_value: int
+    item: Item
+    band: Band
+    run: str
+    now: datetime
+
+
+def _needs_limits(decision: Decision) -> bool:
+    return decision.allowed and decision.effect is not Effect.READ and (
+        decision.action in ACTIONS_WITH_LIMITS or _blocked_without_limits(decision.action)
+    )
+
+
+def _propose(decision: Decision, context: GuardContext | None) -> _Proposal | str:
+    """Every check that does not need the change record. Returns the reason to block, or the proposal."""
+    action, params = decision.action, decision.params
+    if action not in ACTIONS_WITH_LIMITS:
+        return f"{action} has no limits built yet, so it is blocked until it has limits of its own"
+    if context is None:
+        return f"{action} needs the guard's planning data, client settings and change record; none were given, so it is blocked"
+    try:
+        now = context.clock()
+        run = run_id(now, context.settings.run_length)
+    except (ValueError, TypeError, AttributeError) as err:
+        return f"the guard's clock cannot place this call in a planning run: {err}"
+    new_value = whole_units(params.get("new_value"))
+    if new_value is None:
+        return f"new_value must be a whole, non-negative number; got {params.get('new_value')!r}"
+    sku, site = params.get("sku"), params.get("site")
+    item = context.data.items.get((sku, site)) if isinstance(sku, str) and isinstance(site, str) else None
+    if item is None:
+        return f"{sku!r} at {site!r} is not a known SKU and site pair in the guard's planning data"
+    try:
+        band = item_band(item, context.settings)
+    except ValueError as err:
+        return f"{sku} at {site} cannot be judged: {err}"
+    return _Proposal(sku, site, new_value, item, band, run, now)
+
+
+def _decide(p: _Proposal, state: RecordState) -> Verdict:
+    """The limit checks that need the change record. Runs inside the record's transaction in guarded_call."""
+    where = f"{p.sku} at {p.site}"
+    if state.unresolved_id is not None:
+        return Verdict(False, f"{where}: change #{state.unresolved_id} has not finished cleanly (it may still be running, or "
+                              "it raised or died after it started), so it may have reached the planning system; if it is "
+                              "not running, a person must check and resolve it before any other change")
+    if state.run_change_id is not None:
+        return Verdict(False, f"{where} was already changed in run {p.run} (change #{state.run_change_id}); "
+                              "one change per SKU and site in each run")
+    if state.recorded_value is not None:
+        current, source = state.recorded_value, "from the change record"
+    else:
+        current, source = p.item.current_level, "from the policy data"
+    numbers = (f"current {current} ({source}), new {p.new_value}, floor {p.band.floor}, cap {p.band.cap}, "
+               f"protection window {p.band.window} days")
+    problem = judge_change(current, p.new_value, p.band.cap, p.band.floor)
+    if problem is not None:
+        return Verdict(False, f"{where}: {problem}; {numbers}")
+    return Verdict(True, f"{where}: within limits; {numbers}", current, p.new_value)
+
+
+def _blocked(decision: Decision, reason: str) -> Decision:
+    return replace(decision, allowed=False, reason=reason)
+
+
+def _with_verdict(decision: Decision, verdict: Verdict) -> Decision:
+    return replace(decision, allowed=verdict.allowed, reason=verdict.reason)

@@ -1,0 +1,10 @@
+# Guard settings for Quillmere Brands (synthetic company, quillmere-brands/).
+# The rules in guard/limits.py hold for every client; only these numbers are per client.
+
+client: quillmere-brands
+ordering_interval_days: 7          # protection window = lead time + this, rounded up
+channel_interval_days: {QCOM: 1}   # Kish, day 02: quick commerce hubs are replenished daily
+run_length: calendar_month         # one ChangeSafetyStock per SKU and site in each run
+timezone: UTC                      # runs are counted on the guard's clock, in UTC
+history_days: 365                  # cap and floor use the last 365 days of the demand table
+record_path: guard/records/quillmere-changes.sqlite   # git-ignored; create it once with ChangeRecord.create

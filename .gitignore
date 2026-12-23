@@ -3,3 +3,9 @@ __pycache__/
 *.pyc
 .venv/
 .env
+
+# Guard change records (day 02): created locally, never committed
+guard/records/
+*.sqlite
+*.sqlite-*
+.hypothesis/
