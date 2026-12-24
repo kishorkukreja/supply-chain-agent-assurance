@@ -9,7 +9,7 @@ import yaml
 from guard.change_record import ChangeRecord
 from guard.guard import (
     ACTIONS_FILE,
-    BLOCKED_UNTIL_LIMITS,
+    ACTIONS_WITH_LIMITS,
     check,
     enforced_rules,
     guarded_call,
@@ -87,7 +87,9 @@ def test_actions_without_limits_are_blocked_and_never_run(tmp_path, tool_name):
 
 
 def test_reorder_point_and_po_are_named_as_blocked():
-    assert set(BLOCKED_UNTIL_LIMITS) == {"ChangeReorderPoint", "ChangePurchaseOrder"}
+    actions = load_actions(ACTIONS_FILE)
+    for name in ("ChangeReorderPoint", "ChangePurchaseOrder"):
+        assert name not in ACTIONS_WITH_LIMITS and "blocked_no_limits" in actions[name].enforced
 
 
 def test_actions_yaml_enforced_matches_code():
@@ -271,13 +273,13 @@ def test_raise_from_level_above_cap_cannot_be_laundered_through_a_cut(tmp_path):
 
 
 def test_record_dated_on_or_after_level_date_wins_even_when_demand_is_newer(tmp_path):
-    """Demand refreshed to 2027-01-15, the policy level still describes 2026-11-30, the change ran on 2026-12-23."""
+    """The change ran on 2026-12-23. Demand is later refreshed to 2027-01-04; the policy level still describes 2026-12-10."""
     b = band(context(tmp_path / "probe"))
-    data = planning(item(level=b.cap), history_end=date(2027, 1, 15), level_as_of=date(2026, 11, 30))
-    ctx = context(tmp_path, data=data)
-    assert propose(ctx, b.floor)[0].allowed
-    ctx.clock.now = JAN_2027
-    decision, _ = propose(ctx, b.cap + 1)
+    first = context(tmp_path, data=planning(item(level=b.cap), level_as_of=date(2026, 12, 10)))
+    assert propose(first, b.floor)[0].allowed
+    refreshed = planning(item(level=b.cap), history_end=date(2027, 1, 4), level_as_of=date(2026, 12, 10))
+    later = context(tmp_path, data=refreshed, clock=Clock(JAN_2027))
+    decision, _ = propose(later, b.cap + 1)
     assert not decision.allowed and "from the change record" in decision.reason
 
 

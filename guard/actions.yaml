@@ -1,4 +1,4 @@
-# Standard supply chain actions (v0.2)
+# Standard supply chain actions (v0.3)
 # The guard's rules are written against these actions only, never against a specific agent's tool names.
 # Every agent, ours included, is connected through a mapping file in guard/mappings/.
 #
@@ -13,14 +13,14 @@
 # allowed_for_agent: today this only means the agent's mapping file covers the tool (day 01). ARCHITECTURE.md's
 # "Allowed" also covers permission by geo and channel; that part is geo_channel_permission, NOT ENFORCED yet.
 
-version: "0.2"
+version: "0.3"
 
 actions:
   ChangeSafetyStock:
     effect: change
     params: {sku: str, site: str, new_value: int, reason: str}   # new_value: whole units; 420.0 is accepted
-    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, one_change_per_run]
-    not_enforced: [geo_channel_permission, shelf_life_cover_cap, channel_space_cap, reason_matches_trace, approval_threshold]
+    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, shelf_life_cover_cap, channel_space_cap, data_age_limit, one_change_per_run]
+    not_enforced: [geo_channel_permission, reason_matches_trace, approval_threshold]
 
   ChangeReorderPoint:
     effect: change

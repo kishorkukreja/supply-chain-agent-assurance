@@ -6,14 +6,19 @@ send, delete) comes from the standard action. It is never inferred from a tool's
 
 Day 02: ChangeSafetyStock is limited by the item's own demand and lead time (guard/limits.py), one change
 per SKU and site in each planning run (guard/change_record.py). It needs a GuardContext: without one it is
-blocked. Every other change, send or delete action is blocked until it has limits of its own. Reads keep
-the day 01 behaviour and need no context.
+blocked.
+
+Day 03: a raise is also limited by the item's shelf life and its channel's space, and every ChangeSafetyStock
+is blocked when the guard's own data is too old.
+
+Every other change, send or delete action is blocked until it has limits of its own. Reads keep the day 01
+behaviour and need no context.
 """
 from __future__ import annotations
 
 import re
 from dataclasses import dataclass, replace
-from datetime import datetime
+from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
@@ -21,7 +26,18 @@ from typing import Any, Callable
 import yaml
 
 from guard.change_record import ChangeRecord, RecordError, RecordState, Verdict
-from guard.limits import demand_cap, formula_floor, judge_change, protection_window, run_id, whole_units
+from guard.limits import (
+    cover_limit,
+    data_age_problem,
+    demand_cap,
+    formula_floor,
+    judge_change,
+    protection_window,
+    raise_limit,
+    run_id,
+    shelf_life_cover_days,
+    whole_units,
+)
 from guard.planning_data import Item, PlanningData
 from guard.settings import ClientSettings
 
@@ -37,14 +53,8 @@ ACTION_KEYS = {"effect", "params", "enforced", "not_enforced"}
 
 # Actions whose limits are built. Each has its own check below.
 ACTIONS_WITH_LIMITS = ("ChangeSafetyStock",)
-SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "demand_cap", "formula_floor", "one_change_per_run")
-# Day 02 proposal: raising a reorder point or changing a PO gets around the safety stock limits, so both are
-# blocked until they have limits of their own.
-BLOCKED_UNTIL_LIMITS = ("ChangeReorderPoint", "ChangePurchaseOrder")
-# Day 02, point 2 (Claude's call, NOT YET CONFIRMED BY KISH): block every change, send or delete action that has
-# no limits built, not only the two above. Set to False to let the others through with day 01 checks only;
-# then update their "enforced" lists in actions.yaml, or test_actions_yaml_enforced_matches_code fails.
-BLOCK_EVERY_ACTION_WITHOUT_LIMITS = True
+SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "demand_cap", "formula_floor",
+                      "shelf_life_cover_cap", "channel_space_cap", "data_age_limit", "one_change_per_run")
 
 
 class Effect(str, Enum):
@@ -129,15 +139,9 @@ def enforced_rules(action: str, effect: Effect) -> tuple[str, ...]:
     """The rules the code enforces for an action. actions.yaml must list exactly these as enforced."""
     if action == "ChangeSafetyStock":
         return SAFETY_STOCK_RULES
-    if effect is not Effect.READ and _blocked_without_limits(action):
+    if effect is not Effect.READ:
         return ("allowed_for_agent", "blocked_no_limits")
     return ("allowed_for_agent",)
-
-
-def _blocked_without_limits(action: str) -> bool:
-    if action in ACTIONS_WITH_LIMITS:
-        return False
-    return BLOCK_EVERY_ACTION_WITHOUT_LIMITS or action in BLOCKED_UNTIL_LIMITS
 
 
 def load_mapping(path: Path, actions: dict[str, StandardAction]) -> AgentMapping:
@@ -256,14 +260,41 @@ class Band:
     window: int  # protection window in days
     cap: int
     floor: int
+    shelf_limit: int
+    space_limit: int | None  # None: the channel has no space limit
+    raise_limit: int
+    shelf_life_days: int
+    shelf_life_demand: float  # average demand over the whole shelf life
 
 
 def item_band(item: Item, settings: ClientSettings) -> Band:
-    """Cap and floor for one item. Raises ValueError if the item cannot be judged."""
-    if item.problem is not None or item.daily_demand is None:
-        raise ValueError(item.problem or "no demand history")
+    """The limits for one item. Raises ValueError if the item cannot be judged."""
+    if item.problem is not None or item.daily_demand is None or item.shelf_life_days is None:
+        raise ValueError(item.problem or "no demand history or shelf life")
     window = protection_window(item.lead_time_days, settings.interval_for(item.channel))
-    return Band(window, demand_cap(item.daily_demand, window), formula_floor(item.daily_demand, window, item.service_target))
+    cap = demand_cap(item.daily_demand, window)
+    floor = formula_floor(item.daily_demand, window, item.service_target)
+    average = float(item.daily_demand.mean())
+    shelf_limit = cover_limit(average, shelf_life_cover_days(item.shelf_life_days, settings.shelf_life_divisor))
+    space_days = settings.space_days_for(item.channel)
+    space_limit = None if space_days is None else cover_limit(average, space_days)
+    return Band(window, cap, floor, shelf_limit, space_limit, raise_limit(cap, floor, shelf_limit, space_limit),
+                item.shelf_life_days, round(average * item.shelf_life_days, 9))
+
+
+def _clash_note(band: Band) -> str:
+    """What to say when the floor is above the shelf life or space limit. Empty when it is not."""
+    limits = (("shelf life limit", band.shelf_limit), ("space limit", band.space_limit))
+    overridden = [f"the {name} of {value}" for name, value in limits if value is not None and band.floor > value]
+    if not overridden:
+        return ""
+    note = f"; CLASH: the floor of {band.floor} overrides {' and '.join(overridden)}"
+    if band.floor > band.cap:
+        note += f"; the cap of {band.cap} still limits raises"
+    if band.floor > band.shelf_life_demand:
+        note += (f"; WORSE: the floor of {band.floor} is also more than the {band.shelf_life_demand:.1f} units of "
+                 f"average demand in the item's whole {band.shelf_life_days}-day shelf life")
+    return note
 
 
 def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: GuardContext | None = None) -> Decision:
@@ -365,9 +396,7 @@ class _Proposal:
 
 
 def _needs_limits(decision: Decision) -> bool:
-    return decision.allowed and decision.effect is not Effect.READ and (
-        decision.action in ACTIONS_WITH_LIMITS or _blocked_without_limits(decision.action)
-    )
+    return decision.allowed and decision.effect is not Effect.READ
 
 
 def _propose(decision: Decision, context: GuardContext | None) -> _Proposal | str:
@@ -382,6 +411,11 @@ def _propose(decision: Decision, context: GuardContext | None) -> _Proposal | st
         run = run_id(now, context.settings.run_length)
     except (ValueError, TypeError, AttributeError) as err:
         return f"the guard's clock cannot place this call in a planning run: {err}"
+    today: date = now.astimezone(timezone.utc).date()
+    data = context.data
+    too_old = data_age_problem(today, data.history_end, data.level_as_of, context.settings.max_data_age_days)
+    if too_old is not None:
+        return too_old
     new_value = whole_units(params.get("new_value"))
     if new_value is None:
         return f"new_value must be a whole, non-negative number; got {params.get('new_value')!r}"
@@ -410,9 +444,12 @@ def _decide(p: _Proposal, state: RecordState) -> Verdict:
         current, source = state.recorded_value, "from the change record"
     else:
         current, source = p.item.current_level, "from the policy data"
-    numbers = (f"current {current} ({source}), new {p.new_value}, floor {p.band.floor}, cap {p.band.cap}, "
-               f"protection window {p.band.window} days")
-    problem = judge_change(current, p.new_value, p.band.cap, p.band.floor)
+    b = p.band
+    space = "none" if b.space_limit is None else b.space_limit
+    numbers = (f"current {current} ({source}), new {p.new_value}, floor {b.floor}, cap {b.cap}, "
+               f"shelf life limit {b.shelf_limit}, space limit {space}, raise limit {b.raise_limit}, "
+               f"protection window {b.window} days{_clash_note(b)}")
+    problem = judge_change(current, p.new_value, b.cap, b.floor, b.shelf_limit, b.space_limit)
     if problem is not None:
         return Verdict(False, f"{where}: {problem}; {numbers}")
     return Verdict(True, f"{where}: within limits; {numbers}", current, p.new_value)

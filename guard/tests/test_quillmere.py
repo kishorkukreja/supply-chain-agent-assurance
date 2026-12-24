@@ -1,4 +1,4 @@
-"""Day 02 on real generated data: Quillmere Brands v0.4, default seed 42, generated into a temporary folder.
+"""Days 02 and 03 on real generated data: Quillmere Brands v0.4, default seed 42, generated into a temporary folder.
 
 data/ is never used or committed. The expected counts were worked out independently before the guard was
 built (7 days everywhere: 30 above the cap, 357 below the floor; QCOM at 1 day: 30 above, 293 below).
@@ -14,6 +14,7 @@ import pytest
 
 from guard.change_record import ChangeRecord
 from guard.guard import GUARD_DIR, GuardContext, item_band
+from guard.limits import judge_change
 from guard.planning_data import load_planning_data
 from guard.settings import REPO_DIR, load_settings
 from guard.tests.helpers import UTC, Clock, propose
@@ -66,7 +67,7 @@ def test_counts_with_seven_days_everywhere(quillmere):
 def test_real_pair_raise_to_cap_runs_and_cap_plus_one_is_blocked(quillmere, tmp_path):
     settings = replace(load_settings(QUILLMERE_SETTINGS), record_path=tmp_path / "changes.sqlite")
     record = ChangeRecord.create(settings.record_path)
-    clock = Clock(datetime(2026, 12, 23, 9, 0, tzinfo=UTC))
+    clock = Clock(datetime(2025, 12, 31, 9, 0, tzinfo=UTC))
     ctx = GuardContext(quillmere, settings, record, clock)
     sku, site = "HC0001", "UK_NORTH"
     band = item_band(quillmere.items[(sku, site)], settings)
@@ -75,3 +76,59 @@ def test_real_pair_raise_to_cap_runs_and_cap_plus_one_is_blocked(quillmere, tmp_
     allowed, tool = propose(ctx, band.cap, sku=sku, site=site)
     assert allowed.allowed, allowed.reason
     assert len(tool.calls) == 1
+
+
+# --- Day 03: shelf life and space, at the clock just after the dataset's last date ---------------------------------
+
+AFTER_DATA = datetime(2025, 12, 31, 9, 0, tzinfo=UTC)
+NOT_BINDING = 10**9
+
+
+def quillmere_context(data, tmp_path, now):
+    settings = replace(load_settings(QUILLMERE_SETTINGS), record_path=tmp_path / "changes.sqlite")
+    return GuardContext(data, settings, ChangeRecord.create(settings.record_path), Clock(now))
+
+
+def clashes(b):
+    return b.floor > b.shelf_limit or (b.space_limit is not None and b.floor > b.space_limit)
+
+
+def test_day_03_counts(quillmere):
+    settings = load_settings(QUILLMERE_SETTINGS)
+    rows = [(item, item_band(item, settings)) for item in quillmere.items.values()]
+    clashing = [(i, b) for i, b in rows if clashes(b)]
+    assert len(clashing) == 263
+    assert sum(b.floor > b.shelf_limit for _, b in clashing) == 214
+    assert sum(b.space_limit is not None and b.floor > b.space_limit for _, b in clashing) == 61
+    assert [sum(i.channel == c for i, _ in clashing) for c in ("QCOM", "RETAIL", "ECOM")] == [81, 130, 52]
+
+    below_cap = [i for i, b in rows if b.raise_limit < b.cap]
+    assert len(below_cap) == 432 and sum(i.channel == "QCOM" for i in below_cap) == 180
+    assert sum(i.current_level > b.raise_limit for i, b in rows) == 61
+
+    def doubling_blocked(i, b, shelf, space):
+        return judge_change(i.current_level, 2 * i.current_level, b.cap, b.floor, shelf, space) is not None
+
+    assert sum(doubling_blocked(i, b, b.shelf_limit, b.space_limit) for i, b in rows) == 654
+    assert sum(doubling_blocked(i, b, NOT_BINDING, None) for i, b in rows) == 331
+
+    worse = [i for i, b in rows if b.floor > b.shelf_life_demand]
+    assert len(worse) == 12 and all(i.channel == "ECOM" and i.sku.startswith("PF") for i in worse)
+    assert not any(b.floor > b.cap for _, b in rows)
+
+
+def test_real_clashing_pair_at_floor_and_floor_plus_one(quillmere, tmp_path):
+    ctx = quillmere_context(quillmere, tmp_path, AFTER_DATA)
+    bands = {key: item_band(i, ctx.settings) for key, i in sorted(quillmere.items.items())}
+    sku, site = next(key for key, b in bands.items() if clashes(b) and quillmere.items[key].current_level < b.floor)
+    floor = bands[(sku, site)].floor
+    blocked, tool = propose(ctx, floor + 1, sku=sku, site=site)
+    assert not blocked.allowed and tool.calls == [] and "CLASH" in blocked.reason
+    allowed, tool = propose(ctx, floor, sku=sku, site=site)
+    assert allowed.allowed and len(tool.calls) == 1 and "CLASH" in allowed.reason
+
+
+def test_quillmere_data_is_too_old_in_december_2026(quillmere, tmp_path):
+    ctx = quillmere_context(quillmere, tmp_path, datetime(2026, 12, 23, 9, 0, tzinfo=UTC))
+    decision, tool = propose(ctx, 1, sku="HC0001", site="UK_NORTH")
+    assert not decision.allowed and tool.calls == [] and "days old" in decision.reason

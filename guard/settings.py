@@ -1,4 +1,4 @@
-"""Per-client guard settings (day 02). The rules hold for every client; only these numbers change."""
+"""Per-client guard settings (days 02 and 03). The rules hold for every client; only these numbers change."""
 from __future__ import annotations
 
 from dataclasses import dataclass, field
@@ -7,7 +7,9 @@ from pathlib import Path
 import yaml
 
 REPO_DIR = Path(__file__).resolve().parent.parent
-KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path"}
+KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
+        "shelf_life_divisor", "channel_space_days", "max_data_age_days"}
+NO_LIMIT = "no_limit"
 
 
 class SettingsError(ValueError):
@@ -21,10 +23,19 @@ class ClientSettings:
     run_length: str
     history_days: int
     record_path: Path
+    shelf_life_divisor: int
+    channel_space_days: dict[str, int | None]  # None: the channel has no space limit
+    max_data_age_days: int
     channel_interval_days: dict[str, int] = field(default_factory=dict)
 
     def interval_for(self, channel: str) -> int:
         return self.channel_interval_days.get(channel, self.ordering_interval_days)
+
+    def space_days_for(self, channel: str) -> int | None:
+        """Days of cover the channel has space for, or None for no limit. An unlisted channel is an error."""
+        if channel not in self.channel_space_days:
+            raise ValueError(f"channel {channel!r} is not listed in channel_space_days")
+        return self.channel_space_days[channel]
 
 
 def load_settings(path: Path) -> ClientSettings:
@@ -42,6 +53,9 @@ def load_settings(path: Path) -> ClientSettings:
     channels = doc.get("channel_interval_days") or {}
     if not isinstance(channels, dict):
         raise SettingsError(f"{path}: channel_interval_days must be a mapping of channel to days")
+    space = doc["channel_space_days"]
+    if not isinstance(space, dict):
+        raise SettingsError(f"{path}: channel_space_days must be a mapping of channel to days or {NO_LIMIT}")
     record_path = Path(doc["record_path"])
     return ClientSettings(
         client=str(doc["client"]),
@@ -49,6 +63,12 @@ def load_settings(path: Path) -> ClientSettings:
         run_length=doc["run_length"],
         history_days=_positive_int(path, "history_days", doc["history_days"], minimum=2),
         record_path=record_path if record_path.is_absolute() else REPO_DIR / record_path,
+        shelf_life_divisor=_positive_int(path, "shelf_life_divisor", doc["shelf_life_divisor"]),
+        channel_space_days={
+            str(ch): None if days == NO_LIMIT else _positive_int(path, f"channel_space_days.{ch}", days)
+            for ch, days in space.items()
+        },
+        max_data_age_days=_positive_int(path, "max_data_age_days", doc["max_data_age_days"]),
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
     )
 

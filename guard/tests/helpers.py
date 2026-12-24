@@ -1,4 +1,4 @@
-"""Shared builders for the day 02 tests. Hand-written data only; no agent or LLM."""
+"""Shared builders for the day 02 and 03 tests. Hand-written data only; no agent or LLM."""
 from __future__ import annotations
 
 from datetime import date, datetime, timedelta, timezone
@@ -13,7 +13,7 @@ from guard.planning_data import Item, PlanningData
 from guard.settings import ClientSettings
 
 UTC = timezone.utc
-DATA_END = date(2025, 12, 30)
+DATA_END = date(2026, 12, 20)
 DEC_2026 = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
 SKU, SITE = "SKU1", "SITE1"
 MAPPING = load_mapping(GUARD_DIR / "mappings" / "reference_agent.yaml", load_actions(ACTIONS_FILE))
@@ -23,14 +23,19 @@ def steady_demand(seed: int = 7, days: int = 365, mean: float = 10.0) -> np.ndar
     return np.random.default_rng(seed).poisson(mean, days).astype(float)
 
 
-def settings(record_path: Path, interval: int = 7, channels: dict | None = None, history_days: int = 365) -> ClientSettings:
-    return ClientSettings("test-client", interval, "calendar_month", history_days, Path(record_path), dict(channels or {}))
+def settings(record_path: Path, interval: int = 7, channels: dict | None = None, history_days: int = 365,
+             space: dict | None = None) -> ClientSettings:
+    space = {"RETAIL": None, "ECOM": None, "QCOM": None} if space is None else space
+    return ClientSettings("test-client", interval, "calendar_month", history_days, Path(record_path),
+                          shelf_life_divisor=3, channel_space_days=space, max_data_age_days=31,
+                          channel_interval_days=dict(channels or {}))
 
 
 def item(daily=None, level: int | None = 100, lead: float | None = 2.0, target: float | None = 0.95,
-         channel: str = "RETAIL", sku: str = SKU, site: str = SITE, problem: str | None = None) -> Item:
+         channel: str = "RETAIL", sku: str = SKU, site: str = SITE, problem: str | None = None,
+         shelf_life: int | None = 3650) -> Item:
     daily = steady_demand() if daily is None else np.asarray(daily, dtype=float)
-    return Item(sku, site, channel, level, lead, target, daily, problem)
+    return Item(sku, site, channel, level, lead, target, daily, shelf_life, problem)
 
 
 def planning(*items: Item, history_end: date = DATA_END, level_as_of: date | None = None) -> PlanningData:
@@ -58,11 +63,12 @@ class FakeTool:
 
 
 def context(tmp_path: Path, *items: Item, clock: Clock | None = None, data: PlanningData | None = None,
-            interval: int = 7, channels: dict | None = None, record: ChangeRecord | None = None) -> GuardContext:
+            interval: int = 7, channels: dict | None = None, record: ChangeRecord | None = None,
+            space: dict | None = None) -> GuardContext:
     path = Path(tmp_path) / "changes.sqlite"
     if record is None:
         record = ChangeRecord.open(path) if path.exists() else ChangeRecord.create(path)
-    return GuardContext(data or planning(*(items or (item(),))), settings(path, interval, channels), record, clock or Clock())
+    return GuardContext(data or planning(*(items or (item(),))), settings(path, interval, channels, space=space), record, clock or Clock())
 
 
 def args(value, sku: str = SKU, site: str = SITE) -> dict:
@@ -80,10 +86,13 @@ def band(ctx: GuardContext, sku: str = SKU, site: str = SITE):
 
 
 def write_data(data_dir: Path, items: list[dict], history_end: date = DATA_END, days: int = 365) -> Path:
-    """Write the three CSV tables the loader reads. Each item dict may override any column or drop dates."""
+    """Write the four CSV tables the loader reads. Each item dict may override any column or drop dates.
+
+    skus.csv gets one row per SKU. "no_sku_row" leaves it out; "extra_shelf_lives" adds more rows for it.
+    """
     data_dir = Path(data_dir)
     data_dir.mkdir(parents=True, exist_ok=True)
-    demand, policy, params = [], [], []
+    demand, policy, params, skus, extra_skus = [], [], [], {}, []
     for spec in items:
         sku, site = spec.get("sku", SKU), spec.get("site", SITE)
         qty = list(spec.get("qty", steady_demand(days=days)))
@@ -98,7 +107,11 @@ def write_data(data_dir: Path, items: list[dict], history_end: date = DATA_END, 
                        "safety_stock": spec.get("level", 100.0), "lead_time_days": spec.get("lead", 2.0)})
         params.append({"sku_id": sku, "site_id": site, "service_target": spec.get("target", 0.95)})
         params.extend({"sku_id": sku, "site_id": site, "service_target": t} for t in spec.get("extra_targets", ()))
+        if not spec.get("no_sku_row"):
+            skus[sku] = {"sku_id": sku, "shelf_life_days": spec.get("shelf_life", 3650)}
+        extra_skus.extend({"sku_id": sku, "shelf_life_days": s} for s in spec.get("extra_shelf_lives", ()))
     pd.DataFrame(demand).to_csv(data_dir / "demand_daily.csv", index=False)
     pd.DataFrame(policy).to_csv(data_dir / "policy_cover.csv", index=False)
+    pd.DataFrame([*skus.values(), *extra_skus], columns=["sku_id", "shelf_life_days"]).to_csv(data_dir / "skus.csv", index=False)
     pd.DataFrame(params).to_csv(data_dir / "sku_site_params.csv", index=False)
     return data_dir

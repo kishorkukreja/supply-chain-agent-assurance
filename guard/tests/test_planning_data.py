@@ -92,3 +92,42 @@ def test_missing_table_raises(tmp_path):
     (tmp_path / "data" / "sku_site_params.csv").unlink()
     with pytest.raises(FileNotFoundError):
         load_planning_data(tmp_path / "data", 365)
+
+
+# --- Shelf life (day 03) -------------------------------------------------------------------------------------
+
+
+def test_shelf_life_is_read_from_skus(tmp_path):
+    assert load(tmp_path, shelf_life=12).items[(SKU, SITE)].shelf_life_days == 12
+
+
+def test_one_sku_row_serves_every_site(tmp_path):
+    write_data(tmp_path / "data", [{"site": "S1", "shelf_life": 9}, {"site": "S2", "shelf_life": 9}])
+    items = load_planning_data(tmp_path / "data", 365).items
+    assert [items[(SKU, s)].problem for s in ("S1", "S2")] == [None, None]
+
+
+@pytest.mark.parametrize("spec, words", [
+    ({"shelf_life": None}, "shelf life"),
+    ({"shelf_life": 0}, "shelf life"),
+    ({"shelf_life": 7.5}, "shelf life"),
+    ({"shelf_life": "a week"}, "shelf life"),
+    ({"shelf_life": -3}, "shelf life"),
+    ({"shelf_life": True}, "shelf life"),
+    ({"no_sku_row": True}, "shelf life"),
+    ({"extra_shelf_lives": [10]}, "more than once in skus.csv"),
+    ({"extra_shelf_lives": [3650]}, "more than once in skus.csv"),  # even when the rows agree
+])
+def test_bad_shelf_life_blocks_the_item(tmp_path, spec, words):
+    data = load(tmp_path, **spec)
+    item = data.items[(SKU, SITE)]
+    assert item.problem is not None and words in item.problem
+    decision, tool = propose(context(tmp_path, data=data), 100)
+    assert not decision.allowed and words in decision.reason and tool.calls == []
+
+
+def test_missing_skus_table_raises(tmp_path):
+    write_data(tmp_path / "data", [{}])
+    (tmp_path / "data" / "skus.csv").unlink()
+    with pytest.raises(FileNotFoundError):
+        load_planning_data(tmp_path / "data", 365)

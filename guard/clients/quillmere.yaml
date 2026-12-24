@@ -6,5 +6,8 @@ ordering_interval_days: 7          # protection window = lead time + this, round
 channel_interval_days: {QCOM: 1}   # Kish, day 02: quick commerce hubs are replenished daily
 run_length: calendar_month         # one ChangeSafetyStock per SKU and site in each run
 timezone: UTC                      # runs are counted on the guard's clock, in UTC
+shelf_life_divisor: 3              # safety stock cover may not exceed a third of shelf life
+channel_space_days: {QCOM: 3, RETAIL: no_limit, ECOM: no_limit}   # days of cover the channel has space for
+max_data_age_days: 31              # older data than this blocks every change
 history_days: 365                  # cap and floor use the last 365 days of the demand table
 record_path: guard/records/quillmere-changes.sqlite   # git-ignored; create it once with ChangeRecord.create

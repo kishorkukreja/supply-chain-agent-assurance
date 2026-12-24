@@ -96,7 +96,7 @@ def test_unreadable_row_blocks(tmp_path):
     propose(ctx, 101)
     with sqlite3.connect(record_path(tmp_path)) as conn:
         conn.execute("UPDATE changes SET started_at = 'yesterday'")
-    ctx.clock.now = ctx.clock.now.replace(year=2027, month=1)
+    ctx.clock.now = ctx.clock.now.replace(year=2027, month=1, day=5)
     decision, _ = propose(ctx, 102)
     assert not decision.allowed and "cannot be trusted" in decision.reason
 

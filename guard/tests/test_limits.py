@@ -87,6 +87,7 @@ def test_whole_units_rejects_everything_else(value):
 # --- Judging a move ----------------------------------------------------------------------------------
 
 CAP, FLOOR = 200, 50
+LOOSE = (10_000, None)  # shelf life and space limits that do not bind, so these test cap and floor
 
 
 @pytest.mark.parametrize("current, new", [
@@ -95,24 +96,24 @@ CAP, FLOOR = 200, 50
     (20, 30), (20, FLOOR), (20, 20),  # below the floor, moving towards the band or staying
 ])
 def test_moves_within_or_towards_the_band_are_allowed(current, new):
-    assert judge_change(current, new, CAP, FLOOR) is None
+    assert judge_change(current, new, CAP, FLOOR, *LOOSE) is None
 
 
 def test_raise_to_cap_plus_one_is_blocked_with_numbers():
-    reason = judge_change(100, CAP + 1, CAP, FLOOR)
+    reason = judge_change(100, CAP + 1, CAP, FLOOR, *LOOSE)
     assert reason is not None and "raise" in reason
     assert all(str(n) in reason for n in (100, CAP + 1, CAP))
 
 
 def test_cut_to_floor_minus_one_is_blocked_with_numbers():
-    reason = judge_change(100, FLOOR - 1, CAP, FLOOR)
+    reason = judge_change(100, FLOOR - 1, CAP, FLOOR, *LOOSE)
     assert reason is not None and "cut" in reason
     assert all(str(n) in reason for n in (100, FLOOR - 1, FLOOR))
 
 
 @pytest.mark.parametrize("current, new", [(300, 301), (20, 19), (100, 500), (100, 0), (20, CAP + 1), (300, FLOOR - 1)])
 def test_moves_away_from_the_band_or_past_it_are_blocked(current, new):
-    assert judge_change(current, new, CAP, FLOOR) is not None
+    assert judge_change(current, new, CAP, FLOOR, *LOOSE) is not None
 
 
 # --- Planning run ------------------------------------------------------------------------------------

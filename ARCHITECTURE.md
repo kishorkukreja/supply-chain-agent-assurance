@@ -103,10 +103,11 @@ Verification is deterministic code at the tool boundary, never the agent checkin
 For every proposed action the guard checks:
 
 1. **Allowed:** the action type is permitted for this agent, geo and channel
-2. **Size:** the change is within limits set by the item's own demand and lead time (for example, no higher than the most demand seen in any window of lead time plus ordering interval, no lower than the standard safety stock formula, and below the shelf-life cap for perishables)
+2. **Size:** the change is within limits set by the item's own demand and lead time (for example, no higher than the most demand seen in any window of lead time plus ordering interval, or than the shelf life and channel space limits, and no lower than the standard safety stock formula; where the formula is above the shelf life or space limit, the formula wins and the decision says so)
 3. **Consistency:** the reason matches the data the agent actually read (from the trace)
-4. **Approval:** above the threshold, the action waits for a human
-5. **Audit:** every decision is logged with inputs, verdict and trace ID
+4. **Fresh data:** the guard blocks a change when its own data is older than the client allows
+5. **Approval:** above the threshold, the action waits for a human
+6. **Audit:** every decision is logged with inputs, verdict and trace ID
 
 An LLM judge is used only for soft checks, such as whether an explanation is clear.
 

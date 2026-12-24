@@ -40,6 +40,6 @@ Changed: `max_change_pct` is gone. ChangeSafetyStock limits now come from each i
 
 Broke: the floor only matches the independent count with the sample standard deviation (ddof=1); the population version gives 290. Turning each rule off in a copy of the repo found three holes in the tests. One rule had no test (duplicate rows in policy_cover.csv). One test matched a word that happened to be in pytest's folder name. Nothing failed when the record's lock was weakened from BEGIN IMMEDIATE to BEGIN DEFERRED (the unique index still stopped a second change, but check and reservation were no longer shown to be one step). All three are fixed, and every rule now fails at least one test when turned off. Concurrent callers that lose the race sometimes saw "a person must check" while the winning change was still running; the reason now says the change may still be running.
 
-Next: shelf-life and Q-com space caps (day 3). Open: whether every action without limits should stay blocked (Claude's call, waiting for Kish), and the guard does not yet check how old its data is.
+Next: shelf-life and Q-com space caps (day 3). Kish was told that every action without limits is blocked, and day 2 was pushed that way. Those actions stay blocked until each has limits of its own. Open: the guard does not yet check how old its data is.
 
 ## Week summary

@@ -1,7 +1,7 @@
-"""The guard's own planning data (day 02): current level, lead time, service target and daily demand per SKU and site.
+"""The guard's own planning data (days 02 and 03): current level, lead time, service target, daily demand and shelf life.
 
 This reads Quillmere's CSV tables directly. In week 4 it moves behind contracts/, as a data adapter.
-A problem with one item (a gap in its history, a missing lead time) blocks only that item. A missing or
+A problem with one item (a gap in its history, a missing lead time or shelf life) blocks only that item. A missing or
 unreadable table raises, so the guard has no planning data and blocks every ChangeSafetyStock.
 """
 from __future__ import annotations
@@ -26,6 +26,7 @@ class Item:
     lead_time_days: float | None
     service_target: float | None
     daily_demand: np.ndarray | None  # exactly history_days values ending at history_end, or None
+    shelf_life_days: int | None
     problem: str | None = None  # why the item cannot be judged; None when it can
 
 
@@ -41,6 +42,7 @@ def load_planning_data(data_dir: Path, history_days: int) -> PlanningData:
     demand = pd.read_csv(data_dir / "demand_daily.csv", usecols=["date", "sku_id", "site_id", "qty"])
     policy = pd.read_csv(data_dir / "policy_cover.csv", usecols=["sku_id", "site_id", "channel", "safety_stock", "lead_time_days"])
     params = pd.read_csv(data_dir / "sku_site_params.csv", usecols=["sku_id", "site_id", "service_target"])
+    skus = pd.read_csv(data_dir / "skus.csv", usecols=["sku_id", "shelf_life_days"])
     demand["date"] = pd.to_datetime(demand["date"], format="%Y-%m-%d").dt.date
     if demand.empty:
         raise ValueError(f"{data_dir}: demand_daily.csv has no rows")
@@ -51,6 +53,8 @@ def load_planning_data(data_dir: Path, history_days: int) -> PlanningData:
     targets = {(str(r.sku_id), str(r.site_id)): r.service_target for r in params.itertuples()}
     repeated = params[params.duplicated(["sku_id", "site_id"], keep=False)]
     repeated_targets = set(zip(repeated["sku_id"].astype(str), repeated["site_id"].astype(str)))
+    shelf_lives = {str(r.sku_id): r.shelf_life_days for r in skus.itertuples()}
+    repeated_skus = set(skus[skus.duplicated("sku_id", keep=False)]["sku_id"].astype(str))
     items = {}
     for row in policy.itertuples():
         key = (str(row.sku_id), str(row.site_id))
@@ -60,26 +64,31 @@ def load_planning_data(data_dir: Path, history_days: int) -> PlanningData:
         if key in repeated_targets:
             items[key] = _broken(row, "appears more than once in sku_site_params.csv, so its service target is unclear")
             continue
-        items[key] = _item(row, targets.get(key), histories.get(key), start, history_days)
+        if key[0] in repeated_skus:
+            items[key] = _broken(row, "SKU appears more than once in skus.csv, so its shelf life is unclear")
+            continue
+        items[key] = _item(row, targets.get(key), histories.get(key), shelf_lives.get(key[0]), start, history_days)
     # policy_cover.csv is built from the same demand history, so its levels describe the history's last day.
     # A client whose policy file is refreshed on its own date must set level_as_of from that file instead.
     return PlanningData(history_end=history_end, level_as_of=history_end, items=items)
 
 
-def _item(row, service_target, history: pd.DataFrame | None, start: date, history_days: int) -> Item:
+def _item(row, service_target, history: pd.DataFrame | None, shelf_life, start: date, history_days: int) -> Item:
     level = whole_units(_number(row.safety_stock))
     lead_time = _number(row.lead_time_days)
     target = _number(service_target)
+    shelf_days = whole_units(_number(shelf_life)) or None  # 0 days is as unusable as no value
     daily, demand_problem = _daily_demand(history, start, history_days)
     problem = (
         demand_problem
         or (None if level is not None else f"current level {row.safety_stock!r} is missing or not a whole, non-negative number")
         or (None if lead_time is not None and lead_time >= 0 else f"lead time {row.lead_time_days!r} is missing or negative")
         or (None if target is not None and 0.5 <= target < 1 else f"service target {service_target!r} is missing or not at least 0.5 and below 1")
+        or (None if shelf_days is not None else f"shelf life {shelf_life!r} in skus.csv is missing or not a whole number of at least 1")
         or (None if isinstance(row.channel, str) and row.channel else f"channel {row.channel!r} is missing")
     )
     return Item(str(row.sku_id), str(row.site_id), row.channel if isinstance(row.channel, str) else None,
-                level, lead_time, target, daily, problem)
+                level, lead_time, target, daily, shelf_days, problem)
 
 
 def _daily_demand(history: pd.DataFrame | None, start: date, days: int) -> tuple[np.ndarray | None, str | None]:
@@ -108,4 +117,4 @@ def _number(value: object) -> float | None:
 
 
 def _broken(row, problem: str) -> Item:
-    return Item(str(row.sku_id), str(row.site_id), None, None, None, None, None, problem)
+    return Item(str(row.sku_id), str(row.site_id), None, None, None, None, None, None, problem)
