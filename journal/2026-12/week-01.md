@@ -59,4 +59,10 @@ Claude's calls, Kish can change them:
 
 Next: day 4 is a risk card only. Day 5 is the approval threshold and audit log, where holding those 12 pairs for a person could be considered.
 
+### Day 4, Fri 25 Dec
+
+Risk card: Kish chose supplier messages over purchase orders and production slots. The control is written in `risk-cards.md` but not built. It needs the day 5 hold queue, so all supplier messages stay blocked until then.
+
+Next: day 5 is the approval threshold, hold queue and audit log.
+
 ## Week summary
