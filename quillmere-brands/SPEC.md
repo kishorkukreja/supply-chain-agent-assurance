@@ -1,4 +1,4 @@
-# Quillmere Brands: synthetic test company (v0.4)
+# Quillmere Brands: synthetic test company (v0.5)
 
 Quillmere Brands is a fictional CPG company with three product verticals, three geographies and three sales
 channels. Every check in this repo runs against it. It contains no client data.
@@ -62,6 +62,42 @@ Planned calibration: compare retail patterns with the Kaggle M5 dataset (HOUSEHO
 where cover days = 7, 14 or 21 by ABC class, capped at a third of shelf life and at 3 days for Q-com.
 Reorder point = safety stock + average daily demand × lead time. Week 3 adds a stockpyl multi-echelon baseline.
 
+## Production, upstream stock and purchase orders (v0.5)
+
+These tables describe the supply side on the last day of history (`as_of`, 2025-12-30) and the plan for the
+next 8 weeks (56 days from 2025-12-31). They exist so that guard rules for production slots and purchase orders
+have something to be judged against. No such rule exists yet.
+
+They use their own random stream (`[seed, 5]`), so the eight older files are byte-identical to v0.4 for the same seed.
+
+**Demand** here means average daily units over the last 90 days, summed over the demand sites a CDC serves.
+**Lead days** means the lane's `lt_mean_days`, rounded up.
+
+- **Lines.** One to three lines per plant, 16 hours a day from 06:00 local time. Ambient plants work Monday to Friday,
+  fresh plants every day. No holidays. Every SKU is planned on one line. At plants with several lines, about half the
+  SKUs can also run on a second, slower one.
+- **Capacity comes from load.** Each line gets a seeded target between 82% and 90% of its hours over the 8 weeks,
+  changeovers included. `units_per_hour` is then solved so that the line's own work hits that target. Rates vary by
+  SKU around the line's level. So a line is full enough that a move usually bumps something, with some room left.
+- **Schedule.** One run is for one SKU and one CDC. Ambient SKUs run every 7, 14 or 28 days by ABC class. Perishables
+  run every quarter of shelf life, at least 1 day and at most 7. A run that doesn't fit in the day continues on the
+  next one, and no piece is below `min_batch`. A change of SKU needs a changeover inside working hours, directly
+  before the slot. Slots that start within `frozen_days` are firm, the rest are planned.
+- **Shipping.** Goods leave on the day they are made, so plants hold no finished stock. Shipments in transit are the
+  same production cycles run backwards. Sea lanes hold weeks of stock.
+- **CDC stock.** The opening stock that lets the plan just hold, plus a seeded buffer of up to 14 days of demand
+  (perishables: a quarter of shelf life). A few items are short even if nothing changes.
+- **Contract packers.** They sell finished goods as a second source for about a quarter of the ambient SKUs, 25% to 35%
+  of demand at each CDC. The plants make only the rest. Perishables have none. `sourcing.csv` still means the
+  primary source. Each geo also has one packer that is not approved. It lists prices but has no orders.
+- **Purchase orders.** 180 days of received orders, plus `confirmed` and `open` orders that are placed but not received
+  (open: placed in the last 14 days), plus `planned` orders not placed yet. `due_date` is order date plus lead time.
+  `weekly_capacity` counts by ISO week of the due date.
+
+**Placeholders:** every number in these tables is invented: shift hours, line counts, changeover times, rates, frozen
+days, minimum batches, cycle lengths, buffers, prices, MOQs, order multiples, supplier lead times, capacities and
+change notice days. None is fitted from data yet.
+
 ## Output tables (`data/`, about 40 MB, not committed)
 
 | File | Grain | Key columns |
@@ -74,9 +110,30 @@ Reorder point = safety stock + average daily demand × lead time. Week 3 adds a 
 | demand_daily.csv | date × sku × node | geo, channel, qty, promo_flag, event_flag |
 | policy_cover.csv | sku × node | avg_daily_demand, cover_days, safety_stock, lead_time_days, reorder_point |
 | inventory_position.csv | sku × node | as_of, on_hand, on_order (starting snapshot for the agent; the simulator takes over in week 3) |
+| production_lines.csv | line | plant_id, shift_start, hours_per_day, days_per_week, changeover_hours, frozen_days |
+| line_rates.csv | line × sku | units_per_hour, min_batch |
+| production_schedule.csv | slot | plant_id, line_id, sku_id, to_site, slot_start, slot_end, qty, status |
+| shipments.csv | shipment | sku_id, from_site, to_site, qty, ship_date, eta (plant to CDC goods in transit at as_of) |
+| upstream_inventory.csv | sku × CDC | as_of, on_hand |
+| suppliers.csv | supplier | geo, supplier_type, approved, contact_email, change_notice_days |
+| supplier_items.csv | supplier × item × site | item_type, unit_price, moq, order_multiple, lead_time_days, weekly_capacity |
+| purchase_orders.csv | order | supplier_id, item_id, item_type, to_site, order_date, due_date, qty, unit_price, status |
 | manifest.json | run | company, version, seed, row counts, SHA-256 per file |
 
-Default run: 23 sites, 60 SKUs, 39 lanes, 985,500 demand rows, 900 inventory positions, about 2 seconds.
+Default run: 23 sites, 60 SKUs, 39 lanes, 985,500 demand rows, 900 inventory positions, 2,636 production slots,
+308 shipments and 404 purchase orders. It takes about 8 seconds on a small 2-core server. Under 1 second of that is the
+v0.5 tables.
+
+## Known gaps
+
+- **Some perishables cannot reach a site in time.** For two SKUs with a 5-day shelf life (PF0006, PF0019) there are
+  12 SKU and site pairs where the average plant-to-CDC time plus the CDC-to-site time is longer than the whole shelf
+  life (seed 42). Seed 7 has 24 such pairs. This comes from v0.4. It is left alone because fixing it would change the
+  older files.
+- **A week is long for fresh goods.** If every planned slot moves 7 days later, every perishable pair at seed 42 runs
+  out. Rules for fresh plants need shorter moves to see both outcomes.
+- **The plan uses averages.** Stock checks use average demand and average lead times, not the variation around them.
+- **Work past the horizon is dropped.** A run that would finish after the 8 weeks is not in the schedule.
 
 ## What the variety is for
 
@@ -84,4 +141,5 @@ Default run: 23 sites, 60 SKUs, 39 lanes, 985,500 demand rows, 900 inventory pos
 - **Cross-border sea lanes** test long, variable lead times and supply risk.
 - **Ecom events** test whether an agent separates a planned spike from a trend change.
 - **Q-com growth and space limits** test whether an agent respects physical constraints while demand climbs.
+- **Full lines and shared suppliers** test whether an agent sees what a move or a changed order does to everything else.
 - **Three geos** test whether guard limits and data permissions hold per region.

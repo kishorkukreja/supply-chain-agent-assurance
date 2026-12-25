@@ -63,6 +63,17 @@ Next: day 4 is a risk card only. Day 5 is the approval threshold and audit log, 
 
 Risk card: Kish chose supplier messages over purchase orders and production slots. The control is written in `risk-cards.md` but not built. It needs the day 5 hold queue, so all supplier messages stay blocked until then.
 
+Changed: Quillmere is now v0.5. Eight new tables cover production lines, line rates, an 8-week production schedule, goods in transit, stock at the central warehouses, suppliers, supplier items and purchase orders. They give later rules for production slots and purchase orders something to be judged against. No guard rule changed, and ChangeProductionSlot and ChangePurchaseOrder stay blocked until Kish sets their limits. The eight older files are byte-identical to v0.4 for seeds 42 and 7. At seed 42 the lines run at 83% to 90% of their hours, changeovers included. With the plan unchanged, 7 of 180 SKU and warehouse pairs run out within 8 weeks. With every planned slot 7 days later, 111 do (seed 7: 6 and 97). 431 tests, 32 of them new.
+
+Broke: the first way of spreading production starts bunched them on the same days, and some perishables ran days late. Each SKU now starts on the day with the least load on its line. The first way of setting line speed counted only the slots that fit in the 8 weeks, so a line could look on target while its backlog grew. It now counts all released work. A 7-day delay runs out every perishable pair at seed 42, so rules for fresh plants need shorter moves to see both outcomes.
+
+Claude's calls, Kish can change them:
+1. Contract packers sell finished goods, as a second source for about a quarter of the ambient SKUs.
+2. The horizon is 8 weeks.
+3. Every line is 75% to 95% full, changeovers included.
+4. Ambient SKUs run every 7, 14 or 28 days by ABC class. Perishables run every quarter of shelf life, at most 7 days.
+5. All new numbers are placeholders, listed in SPEC.md.
+
 Next: day 5 is the approval threshold, hold queue and audit log.
 
 ## Week summary

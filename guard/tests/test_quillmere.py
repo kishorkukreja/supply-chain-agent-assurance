@@ -30,7 +30,7 @@ def quillmere_dir(tmp_path_factory):
     subprocess.run([sys.executable, str(REPO_DIR / "quillmere-brands" / "generate.py"), "--out", str(out)],
                    check=True, capture_output=True)
     manifest = json.loads((out / "manifest.json").read_text())
-    assert (manifest["version"], manifest["seed"]) == ("0.4", 42)
+    assert (manifest["version"], manifest["seed"]) == ("0.5", 42)
     return out
 
 

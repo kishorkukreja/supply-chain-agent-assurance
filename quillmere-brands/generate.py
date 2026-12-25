@@ -1,5 +1,7 @@
 """Generate Quillmere Brands, a synthetic multi-vertical, multi-geo, multi-channel CPG company.
 See SPEC.md for the design. No client data: every value here is invented or drawn from a seeded RNG.
+Capacity, upstream stock and purchase orders use their own RNG stream, so the older tables do not move
+when these are changed.
 
 Usage:
     python generate.py                  # seed 42, 60 SKUs, 3 years from 2023-01-01
@@ -8,15 +10,20 @@ Usage:
 import argparse
 import hashlib
 import json
+import math
 from pathlib import Path
 
 import numpy as np
 import pandas as pd
 
 COMPANY = "Quillmere Brands"
-VERSION = "0.4"
+VERSION = "0.5"
 START = "2023-01-01"
 DAYS = 3 * 365
+AS_OF = pd.Timestamp(START) + pd.Timedelta(days=DAYS - 1)     # last day of history
+FIRST_DAY = AS_OF + pd.Timedelta(days=1)                      # day 0 of the planning horizon
+HORIZON_DAYS = 56
+DEMAND_WINDOW_DAYS = 90
 
 # --- Products ---------------------------------------------------------------------------------
 # peak_day: day of year with the highest seasonal demand. plant: where the vertical is made.
@@ -59,6 +66,43 @@ CHANNELS = {
     "QCOM": dict(node="QHUB_{geo}", dow={4: 0.30, 5: 0.35, 6: 0.30}, dispersion=1.5, node_scale=2.0,
                  affinity={"HOME_CARE": 0.6, "CANNED_FOODS": 0.8, "PERISHABLES": 1.5}, max_cover_days=3),
 }
+
+# --- Production -------------------------------------------------------------------------------
+PLANT_LINES = {"PL_HOMECARE_UK": 3, "PL_AMBIENT_IN": 2, "PL_FRESH_UK": 1, "PL_FRESH_IN": 2, "PL_FRESH_US": 2}
+SHIFT_START = "06:00"
+HOURS_PER_DAY = 16
+DAY_SECONDS = HOURS_PER_DAY * 3600
+# days_per_week counts from Monday. frozen_days: slots starting inside them are firm.
+PRODUCTION = {"ambient": dict(days_per_week=5, changeover_hours=(0.75, 1.5), frozen_days=7),
+              "chilled": dict(days_per_week=7, changeover_hours=(0.2, 0.35), frozen_days=2)}
+AMBIENT_CYCLE_DAYS = {"A": 7, "B": 14, "C": 28}  # perishables: a quarter of shelf life, 1 to 7 days
+MAX_FRESH_CYCLE_DAYS = 7
+LINE_USE = (0.82, 0.90)                          # run plus changeover hours over available hours
+SPEED_FACTOR = (0.8, 1.2)
+SECOND_LINE_SKUS = (0.4, 0.6)                    # share of a plant's SKUs that can also run elsewhere
+SECOND_LINE_RATE = (0.80, 0.95)
+MIN_BATCH_SHARE = (0.2, 0.4)                     # of the SKU's smallest run
+RATE_ITERATIONS = 8
+
+# --- Upstream stock ---------------------------------------------------------------------------
+BUFFER_FACTOR = (-0.04, 1.0)                     # below zero: short even if the plan holds
+AMBIENT_BUFFER_DAYS = 14
+FRESH_BUFFER_SHELF_SHARE = 0.25
+
+# --- Contract packers -------------------------------------------------------------------------
+APPROVED_PACKERS_PER_GEO, UNAPPROVED_PACKERS_PER_GEO = 2, 1
+UNAPPROVED_ITEMS_PER_PACKER = 3
+CHANGE_NOTICE_DAYS = (3, 14)
+SECOND_SOURCE_SKUS = 0.25                        # share of ambient SKUs
+SECOND_SOURCE_DEMAND = (0.25, 0.35)
+SUPPLIER_LEAD_DAYS = (14, 35)
+SUPPLIER_MARKUP = (1.05, 1.20)
+ORDER_CYCLE_DAYS = {"A": 7, "B": 14, "C": 28}
+ORDER_MULTIPLES_PER_ORDER = 10
+MOQ_SHARE = (0.4, 0.7)                           # of the usual order
+WEEKLY_CAPACITY_SHARE = (1.3, 1.8)               # of the usual order
+PO_HISTORY_DAYS = 180
+PO_OPEN_DAYS = 14                                # younger unreceived orders are not yet confirmed
 
 
 def plant_for(vertical, geo):
@@ -207,6 +251,385 @@ def inventory_position(rng, policy):
     return inv
 
 
+def round_half_up(x):
+    return math.floor(x + 0.5)
+
+
+def rounded_share(rate, k):
+    """Quantity of the k-th period at `rate` per period. Rounds the running total, so it does not drift."""
+    return round_half_up((k + 1) * rate) - round_half_up(k * rate)
+
+
+def day_offset(date):
+    return (date - FIRST_DAY).days
+
+
+def date_at(day):
+    return FIRST_DAY + pd.Timedelta(days=day)
+
+
+def is_working_day(day, days_per_week):
+    """Weeks start on Monday, so a 5-day week is Monday to Friday."""
+    return (FIRST_DAY.weekday() + day) % 7 < days_per_week
+
+
+def cdc_demand(demand):
+    """Mean daily units over the last 90 days for every (sku, geo): what each CDC has to cover."""
+    recent = demand[demand.date > AS_OF - pd.Timedelta(days=DEMAND_WINDOW_DAYS)]
+    return (recent.groupby(["sku_id", "geo"]).qty.sum() / DEMAND_WINDOW_DAYS).to_dict()
+
+
+def build_suppliers(rng):
+    rows = []
+    for geo in GEOS:
+        for n in range(1, APPROVED_PACKERS_PER_GEO + UNAPPROVED_PACKERS_PER_GEO + 1):
+            rows.append((f"CP_{geo}_{n:02d}", geo, "contract_packer", n <= APPROVED_PACKERS_PER_GEO,
+                         f"planning@cp-{geo.lower()}-{n:02d}.example",
+                         int(rng.integers(*CHANGE_NOTICE_DAYS, endpoint=True))))
+    return pd.DataFrame(rows, columns=["supplier_id", "geo", "supplier_type", "approved", "contact_email",
+                                       "change_notice_days"])
+
+
+def supplier_item(rng, supplier_id, sku, geo, usual_order):
+    """Terms for one SKU into one CDC, sized around the order the pair usually needs."""
+    multiple = max(1, int(usual_order / ORDER_MULTIPLES_PER_ORDER))
+    moq = multiple * max(1, int(usual_order * rng.uniform(*MOQ_SHARE) / multiple))
+    capacity = multiple * math.ceil(usual_order * rng.uniform(*WEEKLY_CAPACITY_SHARE) / multiple)
+    price = max(round(sku.unit_cost * rng.uniform(*SUPPLIER_MARKUP), 2), round(sku.unit_cost + 0.01, 2))
+    return {"supplier_id": supplier_id, "item_id": sku.sku_id, "item_type": "sku", "to_site": f"CDC_{geo}",
+            "unit_price": price, "moq": moq, "order_multiple": multiple,
+            "lead_time_days": int(rng.integers(*SUPPLIER_LEAD_DAYS, endpoint=True)),
+            "weekly_capacity": max(capacity, moq)}
+
+
+def build_supplier_items(rng, skus, suppliers, demand_per_day):
+    """Second source for some ambient SKUs. Also returns the share of demand bought per (sku, geo)."""
+    ambient = [s for s in skus.itertuples() if VERTICALS[s.vertical]["mode"] == "ambient"]
+    count = max(1, round_half_up(len(ambient) * SECOND_SOURCE_SKUS)) if ambient else 0
+    chosen = [ambient[i] for i in sorted(rng.choice(len(ambient), size=count, replace=False))]
+    rows, shares, usual = [], {}, {}
+    for sku in chosen:
+        for geo in GEOS:
+            approved = suppliers[(suppliers.geo == geo) & suppliers.approved].supplier_id.to_numpy()
+            shares[sku.sku_id, geo] = rng.uniform(*SECOND_SOURCE_DEMAND)
+            usual[sku.sku_id, geo] = (shares[sku.sku_id, geo] * demand_per_day[sku.sku_id, geo]
+                                      * ORDER_CYCLE_DAYS[sku.abc_class])
+            rows.append(supplier_item(rng, rng.choice(approved), sku, geo, usual[sku.sku_id, geo]))
+    for packer in suppliers[~suppliers.approved].itertuples():
+        listed = min(UNAPPROVED_ITEMS_PER_PACKER, len(chosen))
+        for i in sorted(rng.choice(len(chosen), size=listed, replace=False)):
+            sku = chosen[i]
+            rows.append(supplier_item(rng, packer.supplier_id, sku, packer.geo, usual[sku.sku_id, packer.geo]))
+    columns = ["supplier_id", "item_id", "item_type", "to_site", "unit_price", "moq", "order_multiple",
+               "lead_time_days", "weekly_capacity"]
+    return pd.DataFrame(rows, columns=columns), shares
+
+
+def build_purchase_orders(rng, skus, suppliers, items, shares, demand_per_day):
+    """Orders on Mondays with approved packers only.
+
+    Placed orders cover the last 180 days of receipts and everything still due. Planned orders continue the
+    same cadence past today while they still arrive inside the horizon.
+    """
+    approved = set(suppliers[suppliers.approved].supplier_id)
+    abc = dict(zip(skus.sku_id, skus.abc_class))
+    first_monday = pd.Timestamp(START) + pd.Timedelta(days=-pd.Timestamp(START).weekday() % 7)
+    horizon_end = date_at(HORIZON_DAYS - 1)
+    mondays = pd.date_range(first_monday, horizon_end, freq="7D")
+    rows = []
+    for item in items[items.supplier_id.isin(approved)].itertuples():
+        geo = item.to_site.removeprefix("CDC_")
+        cycle = ORDER_CYCLE_DAYS[abc[item.item_id]]
+        daily = shares[item.item_id, geo] * demand_per_day[item.item_id, geo]
+        weeks = cycle // 7
+        for k, ordered in enumerate(mondays[int(rng.integers(weeks))::weeks]):
+            due = ordered + pd.Timedelta(days=item.lead_time_days)
+            if due <= AS_OF - pd.Timedelta(days=PO_HISTORY_DAYS) or (ordered > AS_OF and due > horizon_end):
+                continue
+            qty = max(item.moq, item.order_multiple * rounded_share(daily * cycle / item.order_multiple, k))
+            if due <= AS_OF:
+                status = "received"
+            elif ordered > AS_OF:
+                status = "planned"
+            elif ordered > AS_OF - pd.Timedelta(days=PO_OPEN_DAYS):
+                status = "open"
+            else:
+                status = "confirmed"
+            rows.append((ordered.date(), item.supplier_id, item.item_id, item.item_type, item.to_site, due.date(),
+                         qty, item.unit_price, status))
+    columns = ["order_date", "supplier_id", "item_id", "item_type", "to_site", "due_date", "qty", "unit_price",
+               "status"]
+    orders = pd.DataFrame(sorted(rows), columns=columns)
+    orders.insert(0, "po_id", [f"PO_{i:06d}" for i in range(1, len(orders) + 1)])
+    return orders[["po_id", "supplier_id", "item_id", "item_type", "to_site", "order_date", "due_date", "qty",
+                   "unit_price", "status"]]
+
+
+def plant_items(skus, demand_per_day, shares):
+    """For every plant, what it makes: {plant: {sku: {"mode", "cycle", "daily": {cdc: units per day}}}}."""
+    plants = {plant: {} for plant in PLANT_LINES}
+    for sku in skus.itertuples():
+        mode = VERTICALS[sku.vertical]["mode"]
+        if mode == "ambient":
+            cycle = AMBIENT_CYCLE_DAYS[sku.abc_class]
+        else:
+            cycle = min(MAX_FRESH_CYCLE_DAYS, max(1, sku.shelf_life_days // 4))
+        for geo in GEOS:
+            item = plants[plant_for(sku.vertical, geo)].setdefault(
+                sku.sku_id, {"mode": mode, "cycle": cycle, "daily": {}})
+            item["daily"][f"CDC_{geo}"] = demand_per_day[sku.sku_id, geo] * (1 - shares.get((sku.sku_id, geo), 0))
+    return {plant: items for plant, items in plants.items() if items}
+
+
+def build_lines(rng, plants):
+    rows = []
+    for plant, items in plants.items():
+        cfg = PRODUCTION[next(iter(items.values()))["mode"]]
+        for n in range(1, min(PLANT_LINES[plant], len(items)) + 1):
+            rows.append((plant, f"{plant}_L{n}", SHIFT_START, HOURS_PER_DAY, cfg["days_per_week"],
+                         round(rng.uniform(*cfg["changeover_hours"]), 2), cfg["frozen_days"]))
+    return pd.DataFrame(rows, columns=["plant_id", "line_id", "shift_start", "hours_per_day", "days_per_week",
+                                       "changeover_hours", "frozen_days"])
+
+
+def assign_lines(items, line_ids):
+    """One primary line per SKU, heaviest first onto the lightest line."""
+    load = {sku: sum(item["daily"].values()) / item["speed"] for sku, item in items.items()}
+    totals = dict.fromkeys(line_ids, 0.0)
+    assigned = {line: [] for line in line_ids}
+    for sku in sorted(items, key=lambda s: (-load[s], s)):
+        line = min(line_ids, key=totals.get)
+        totals[line] += load[sku]
+        assigned[line].append(sku)
+    return assigned
+
+
+def next_working_day(day, days_per_week):
+    while not is_working_day(day, days_per_week):
+        day += 1
+    return day
+
+
+def set_phases(items, skus_on_line, days_per_week):
+    """Stagger first release days: biggest campaigns first, each onto the phase whose days carry the least load."""
+    daily_load = np.zeros(HORIZON_DAYS + 7)
+    size = {s: sum(items[s]["daily"].values()) * items[s]["cycle"] / items[s]["speed"] for s in skus_on_line}
+    for sku in sorted(skus_on_line, key=lambda s: (-size[s], s)):
+        cycle = items[sku]["cycle"]
+        # A release on a day off runs on the next working day, so that is where its load lands.
+        days = [[next_working_day(d, days_per_week) for d in range(phase, HORIZON_DAYS, cycle)]
+                for phase in range(cycle)]
+        phase = min(range(cycle), key=lambda p: (daily_load[days[p]].max(), daily_load[days[p]].mean()))
+        np.add.at(daily_load, days[phase], size[sku])
+        items[sku]["phase"] = phase
+
+
+def campaigns(items, skus_on_line, first_day, end_day):
+    """(release day, cycle, sku, [(cdc, qty)]) for releases in [first_day, end_day), in scheduling order."""
+    found = []
+    for sku in skus_on_line:
+        item = items[sku]
+        cycle, phase = item["cycle"], item["phase"]
+        for k in range((first_day - phase) // cycle, (end_day - phase) // cycle + 1):
+            release = phase + k * cycle
+            if not first_day <= release < end_day:
+                continue
+            runs = [(cdc, rounded_share(daily * cycle, k)) for cdc, daily in item["daily"].items()]
+            found.append((release, cycle, sku, [(cdc, qty) for cdc, qty in runs if qty > 0]))
+    return sorted(found)
+
+
+def batch_limit(min_batch, rate, changeover_s):
+    """Two minimum batches must fit in one day, or a split run could never finish (only matters on tiny lines)."""
+    return min(min_batch, max(1, int(rate * (DAY_SECONDS - changeover_s) / 3600) // 2))
+
+
+def schedule_line(queue, rates, min_batches, changeover_s, days_per_week):
+    """Place campaigns forward in shift time.
+
+    Returns (day, start second, end second, sku, cdc, qty, changeover seconds) per slot, seconds from shift start.
+    Runs that do not finish a piece inside the horizon are left out.
+    """
+    slots, day, second, last_sku = [], 0, 0, None
+    for release, _, sku, runs in queue:
+        if release > day:
+            day, second = release, 0
+        rate = rates[sku]
+        min_batch = batch_limit(min_batches[sku], rate, changeover_s)
+        for cdc, remaining in runs:
+            while remaining > 0:
+                if day >= HORIZON_DAYS:
+                    return slots
+                changeover = changeover_s if last_sku not in (None, sku) else 0
+                start = second + changeover
+                fits = int(max(0, DAY_SECONDS - start) * rate / 3600)
+                qty = remaining if remaining <= fits else min(fits, remaining - min_batch)
+                if not is_working_day(day, days_per_week) or qty < min(min_batch, remaining):
+                    day, second = day + 1, 0
+                    continue
+                second = start + round(qty / rate * 3600)
+                slots.append((day, start, second, sku, cdc, qty, changeover))
+                remaining -= qty
+                last_sku = sku
+    return slots
+
+
+def line_rates_for(base, items, skus_on_line):
+    return {sku: max(0.1, round(base * items[sku]["speed"], 1)) for sku in skus_on_line}
+
+
+def plan_line(items, skus_on_line, min_batches, line, target_use):
+    """Find the line's base rate that loads it to the target, then schedule at the published (rounded) rates.
+
+    The load counts every released campaign, not only the slots that made the horizon: otherwise a line that
+    loses time to minimum batches would look on target while its backlog grows.
+    """
+    queue = campaigns(items, skus_on_line, 0, HORIZON_DAYS)
+    changeover_s = round(line.changeover_hours * 3600)
+    working_days = sum(is_working_day(d, line.days_per_week) for d in range(HORIZON_DAYS))
+    wanted_s = target_use * working_days * DAY_SECONDS
+    released = dict.fromkeys(skus_on_line, 0)
+    for _, _, sku, runs in queue:
+        released[sku] += sum(qty for _, qty in runs)
+    base = sum(qty / items[sku]["speed"] for sku, qty in released.items()) / (wanted_s / 3600)
+    for _ in range(RATE_ITERATIONS):
+        rates = line_rates_for(base, items, skus_on_line)
+        slots = schedule_line(queue, rates, min_batches, changeover_s, line.days_per_week)
+        changing_s = sum(s[6] for s in slots)
+        if changing_s >= wanted_s:
+            raise ValueError(f"{line.line_id}: changeovers alone exceed the target use of {target_use:.0%}. "
+                             "Use fewer SKUs, shorter changeovers or longer cycles.")
+        running_s = sum(qty / rates[sku] * 3600 for sku, qty in released.items())
+        base *= running_s / (wanted_s - changing_s)
+    rates = line_rates_for(base, items, skus_on_line)
+    return rates, schedule_line(queue, rates, min_batches, changeover_s, line.days_per_week)
+
+
+def build_production(rng, plants):
+    """production_lines, line_rates, production_schedule."""
+    lines = build_lines(rng, plants)
+    rate_rows, slot_rows = [], []
+    for plant, items in plants.items():
+        plant_lines = lines[lines.plant_id == plant]
+        line_ids = list(plant_lines.line_id)
+        changeovers = {r.line_id: round(r.changeover_hours * 3600) for r in plant_lines.itertuples()}
+        for item in items.values():
+            item["speed"] = rng.uniform(*SPEED_FACTOR)
+        assigned = assign_lines(items, line_ids)
+        for skus_on_line in assigned.values():
+            set_phases(items, skus_on_line, int(plant_lines.days_per_week.iloc[0]))
+        min_batches = {}
+        for sku in items:
+            # One campaign either side of today is enough to see the smallest run (rounding moves it by 1).
+            cycle = items[sku]["cycle"]
+            runs = [qty for c in campaigns(items, [sku], -cycle, HORIZON_DAYS) for _, qty in c[3]]
+            min_batches[sku] = max(1, int(min(runs, default=1) * rng.uniform(*MIN_BATCH_SHARE)))
+        rates = {}
+        for line in plant_lines.itertuples():
+            rates[line.line_id], slots = plan_line(items, assigned[line.line_id], min_batches, line,
+                                                   rng.uniform(*LINE_USE))
+            for day, start, end, sku, cdc, qty, _ in slots:
+                shift = date_at(day) + pd.Timedelta(f"{SHIFT_START}:00")
+                slot_rows.append((plant, line.line_id, sku, cdc, shift + pd.Timedelta(seconds=start),
+                                  shift + pd.Timedelta(seconds=end), qty,
+                                  "firm" if day < line.frozen_days else "planned"))
+            for sku, rate in rates[line.line_id].items():
+                limit = batch_limit(min_batches[sku], rate, changeovers[line.line_id])
+                rate_rows.append((line.line_id, sku, rate, limit))
+        if len(line_ids) > 1:
+            names = sorted(items)
+            count = round_half_up(len(names) * rng.uniform(*SECOND_LINE_SKUS))
+            for i in sorted(rng.choice(len(names), size=count, replace=False)):
+                sku = names[i]
+                primary = next(line for line in line_ids if sku in assigned[line])
+                other = str(rng.choice([line for line in line_ids if line != primary]))
+                rate = max(0.1, round(rates[primary][sku] * rng.uniform(*SECOND_LINE_RATE), 1))
+                rate_rows.append((other, sku, rate, batch_limit(min_batches[sku], rate, changeovers[other])))
+    line_rates = pd.DataFrame(sorted(rate_rows), columns=["line_id", "sku_id", "units_per_hour", "min_batch"])
+    columns = ["plant_id", "line_id", "sku_id", "to_site", "slot_start", "slot_end", "qty", "status"]
+    schedule = pd.DataFrame(slot_rows, columns=columns)
+    schedule.insert(0, "slot_id", [f"SL_{i:06d}" for i in range(1, len(schedule) + 1)])
+    return lines, line_rates, schedule
+
+
+def lane_lead_days(lanes):
+    """Planning lead time in whole days for every (from_site, to_site, mode)."""
+    days = np.ceil(lanes.lt_mean_days).astype(int)
+    return dict(zip(zip(lanes.from_site, lanes.to_site, lanes["mode"]), days.tolist()))
+
+
+def build_shipments(plants, lead_days):
+    """The same campaigns, run backwards from the horizon: what left a plant and has not arrived yet."""
+    rows = []
+    for plant, items in plants.items():
+        for sku, item in items.items():
+            lead = {cdc: lead_days[plant, cdc, item["mode"]] for cdc in item["daily"]}
+            days_per_week = PRODUCTION[item["mode"]]["days_per_week"]
+            # The extra week covers releases that move back over a weekend.
+            for release, _, _, runs in campaigns(items, [sku], -max(lead.values()) - 7, 0):
+                ship = release
+                while not is_working_day(ship, days_per_week):
+                    ship -= 1
+                for cdc, qty in runs:
+                    eta = ship + lead[cdc]
+                    if eta >= 0:
+                        rows.append((date_at(ship).date(), sku, plant, cdc, qty, date_at(eta).date()))
+    columns = ["ship_date", "sku_id", "from_site", "to_site", "qty", "eta"]
+    shipments = pd.DataFrame(sorted(rows), columns=columns)
+    shipments.insert(0, "shipment_id", [f"SH_{i:06d}" for i in range(1, len(shipments) + 1)])
+    return shipments[["shipment_id", "sku_id", "from_site", "to_site", "qty", "ship_date", "eta"]]
+
+
+def horizon_arrivals(shipments, schedule, orders, skus, lead_days):
+    """{(sku, cdc): units arriving on each horizon day}."""
+    mode = {s.sku_id: VERTICALS[s.vertical]["mode"] for s in skus.itertuples()}
+    due = [(r.sku_id, r.to_site, day_offset(pd.Timestamp(r.eta)), r.qty) for r in shipments.itertuples()]
+    due += [(r.sku_id, r.to_site,
+             day_offset(r.slot_end.normalize()) + lead_days[r.plant_id, r.to_site, mode[r.sku_id]], r.qty)
+            for r in schedule.itertuples()]
+    due += [(r.item_id, r.to_site, day_offset(pd.Timestamp(r.due_date)), r.qty)
+            for r in orders[(orders.item_type == "sku") & (orders.status != "received")].itertuples()]
+    arrivals = {}
+    for sku, cdc, day, qty in due:
+        if day < HORIZON_DAYS:
+            arrivals.setdefault((sku, cdc), np.zeros(HORIZON_DAYS))[day] += qty
+    return arrivals
+
+
+def build_upstream_inventory(rng, skus, demand_per_day, arrivals):
+    """CDC stock: just enough for the plan to hold, plus a seeded buffer that is sometimes slightly negative."""
+    rows = []
+    elapsed = np.arange(1, HORIZON_DAYS + 1)
+    for sku in skus.itertuples():
+        fresh = VERTICALS[sku.vertical]["mode"] == "chilled"
+        max_buffer_days = sku.shelf_life_days * FRESH_BUFFER_SHELF_SHARE if fresh else AMBIENT_BUFFER_DAYS
+        for geo in GEOS:
+            cdc, daily = f"CDC_{geo}", demand_per_day[sku.sku_id, geo]
+            arrived = np.cumsum(arrivals.get((sku.sku_id, cdc), np.zeros(HORIZON_DAYS)))
+            needed = math.ceil(max(0.0, (daily * elapsed - arrived).max()))
+            buffer = rng.uniform(*BUFFER_FACTOR) * max_buffer_days * daily
+            rows.append((AS_OF.date(), sku.sku_id, cdc, max(0, round_half_up(needed + buffer))))
+    return pd.DataFrame(rows, columns=["as_of", "sku_id", "site_id", "on_hand"])
+
+
+def capacity_tables(rng, skus, lanes, demand):
+    demand_per_day = cdc_demand(demand)
+    suppliers = build_suppliers(rng)
+    items, shares = build_supplier_items(rng, skus, suppliers, demand_per_day)
+    orders = build_purchase_orders(rng, skus, suppliers, items, shares, demand_per_day)
+    plants = plant_items(skus, demand_per_day, shares)
+    lines, line_rates, schedule = build_production(rng, plants)
+    lead_days = lane_lead_days(lanes)
+    shipments = build_shipments(plants, lead_days)
+    arrivals = horizon_arrivals(shipments, schedule, orders, skus, lead_days)
+    return {
+        "production_lines": lines, "line_rates": line_rates, "production_schedule": schedule,
+        "shipments": shipments,
+        "upstream_inventory": build_upstream_inventory(rng, skus, demand_per_day, arrivals),
+        "suppliers": suppliers, "supplier_items": items, "purchase_orders": orders,
+    }
+
+
 def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -234,6 +657,7 @@ def main():
         "policy_cover": cover_policy(demand, skus, lanes),
     }
     tables["inventory_position"] = inventory_position(rng, tables["policy_cover"])
+    tables |= capacity_tables(np.random.default_rng([args.seed, 5]), skus, lanes, demand)
     manifest = {"company": COMPANY, "version": VERSION, "seed": args.seed, "skus": args.skus, "files": {}}
     for name, df in tables.items():
         path = out / f"{name}.csv"
