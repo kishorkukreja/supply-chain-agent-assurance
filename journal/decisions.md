@@ -19,7 +19,7 @@ in `guard/README.md`.
 |---|---|
 | Should a person approve raises on the 12 Ecom perishable pairs whose service floor is more than they sell in their whole shelf life? The hold queue on day 5 would make this possible | Day 3 |
 | Does [rstack](https://github.com/michaelshimeles/rstack) help this project, or distract from week 1? | 23 Dec |
-| Which agent action does the day 4 risk card cover? | Day 4 |
+| What limits should changes to production slots and purchase orders have? Both stay blocked until Kish decides | Day 4 |
 
 ## Day 0, 21 to 23 Dec 2026: setting up the project
 
@@ -149,6 +149,37 @@ The choices on linked values and the reference copy were made on the evening of 
 
 - The guard filling in the linked values itself, or only warning about a mismatch.
 - Shelf life and space winning over the floor, or blocking every clashing item until a person decides.
+
+## Day 4, 25 Dec 2026: supplier messages, and data for capacity and order limits
+
+**Kish decided**
+
+- **The day 4 risk card covers messages to suppliers,** chosen over purchase orders and production slots.
+- **Extend the generator with the data that capacity and purchase order limits need.** This became Quillmere v0.5.
+- **Add a simple, one-level bill of materials.** Kish spotted that production data without materials could not show an
+  order change stopping a production run.
+
+**Claude's calls**
+
+- The wording of the card's control: a person approves the exact recipient and text, any edit after that cancels the
+  approval, and the recipient comes only from the client's supplier list. It is not built yet and needs the day 5 hold
+  queue. Until then all supplier messages stay blocked.
+- Contract packers are a second source for about a quarter of the ambient items.
+- The production and order plan covers 8 weeks.
+- Production lines are 75% to 95% used, so a move usually affects something else but some room is left.
+- No scrap, substitute materials or semi-finished goods.
+- The eight older data files stay identical, so the numbers from days 2 and 3 still hold. This means a flaw in the older
+  data is documented, not fixed: for 12 item and site pairs (PF0006 and PF0019), the average trip from plant to site
+  takes longer than the whole shelf life.
+
+**Replaced or rejected**
+
+- Purchase orders for finished goods only. Orders now cover materials for the plants as well as finished goods from
+  contract packers.
+
+**Open**
+
+- The limits for production slots and purchase orders.
 
 ## Working rules
 
