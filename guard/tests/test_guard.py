@@ -83,12 +83,13 @@ def test_unmapped_tool_that_looks_like_a_read_is_blocked(mapping):
 
 def test_mapped_change_tool_is_translated(mapping):
     # Day 02: without planning data the change itself is blocked; the translation is still reported.
-    args = {"sku": "HC0001", "site": "UK_NORTH", "safety_stock": 420.0, "reason": "promo in week 3"}
+    args = {"sku": "HC0001", "site": "UK_NORTH", "safety_stock": 420.0, "reorder_point": 500, "reason": "promo in week 3"}
     decision = check(mapping, "propose_policy_change", args)
     assert not decision.allowed
     assert decision.action == "ChangeSafetyStock"
     assert decision.effect is Effect.CHANGE
-    assert decision.params == {"sku": "HC0001", "site": "UK_NORTH", "new_value": 420.0, "reason": "promo in week 3"}
+    assert decision.params == {"sku": "HC0001", "site": "UK_NORTH", "new_value": 420.0, "reorder_point": 500,
+                               "reason": "promo in week 3"}
 
 
 def test_mapped_read_tool_is_translated_with_fixed_values(mapping):
@@ -127,7 +128,7 @@ def test_argument_not_covered_by_mapping_is_blocked(mapping):
 
 def test_missing_mapped_argument_is_blocked(mapping):
     tool = FakeTool()
-    decision, _ = guarded_call(mapping, "propose_policy_change", {"sku": "HC0001", "site": "UK_NORTH", "reason": "x"}, tool)
+    decision, _ = guarded_call(mapping, "propose_policy_change", {"sku": "HC0001", "site": "UK_NORTH", "reorder_point": 500, "reason": "x"}, tool)
     assert not decision.allowed
     assert "safety_stock" in decision.reason and "missing" in decision.reason
     assert tool.calls == []

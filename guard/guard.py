@@ -9,7 +9,8 @@ per SKU and site in each planning run (guard/change_record.py). It needs a Guard
 blocked.
 
 Day 03: a raise is also limited by the item's shelf life and its channel's space, and every ChangeSafetyStock
-is blocked when the guard's own data is too old.
+is blocked when the guard's own data is too old. It must also come with its linked values, such as the reorder
+point, and they must match (guard/linked.py), unless the mapping states that the client's system recalculates them.
 
 Every other change, send or delete action is blocked until it has limits of its own. Reads keep the day 01
 behaviour and need no context.
@@ -17,12 +18,13 @@ behaviour and need no context.
 from __future__ import annotations
 
 import re
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
 
+import numpy as np
 import yaml
 
 from guard.change_record import ChangeRecord, RecordError, RecordState, Verdict
@@ -38,6 +40,7 @@ from guard.limits import (
     shelf_life_cover_days,
     whole_units,
 )
+from guard.linked import component_problem, linked_problem, linked_value
 from guard.planning_data import Item, PlanningData
 from guard.settings import ClientSettings
 
@@ -47,14 +50,16 @@ ACTIONS_FILE = GUARD_DIR / "actions.yaml"
 # Day 01 supports only the strictest settings. observe mode and hold come in later days.
 SUPPORTED_MODES = ("enforce",)
 SUPPORTED_UNMAPPED_DEFAULTS = ("block",)
-TOOL_KEYS = {"action", "params"}
+TOOL_KEYS = {"action", "params", "form", "client_recalculates"}
+FORMS = ("full_set", "components", "safety_stock_only")
 ARG_REF = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)( \(optional\))?$")
-ACTION_KEYS = {"effect", "params", "enforced", "not_enforced"}
+ACTION_KEYS = {"effect", "params", "linked_params", "component_params", "enforced", "not_enforced"}
 
 # Actions whose limits are built. Each has its own check below.
 ACTIONS_WITH_LIMITS = ("ChangeSafetyStock",)
 SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "demand_cap", "formula_floor",
-                      "shelf_life_cover_cap", "channel_space_cap", "data_age_limit", "one_change_per_run")
+                      "shelf_life_cover_cap", "channel_space_cap", "data_age_limit", "one_change_per_run",
+                      "linked_values_match")
 
 
 class Effect(str, Enum):
@@ -75,6 +80,8 @@ class StandardAction:
     params: dict[str, str]
     enforced: tuple[str, ...] = ()
     not_enforced: tuple[str, ...] = ()
+    linked_params: dict[str, str] = field(default_factory=dict)
+    component_params: dict[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -91,6 +98,8 @@ class ToolMapping:
     action: StandardAction
     params: dict[str, Any]  # values are ArgRef, a fixed value, or a nested dict of these
     args: dict[str, bool]  # every argument the mapping covers -> optional?
+    form: str | None = None  # one of FORMS for an action with linked or component parameters
+    client_recalculates: bool = False
 
 
 @dataclass(frozen=True)
@@ -131,7 +140,8 @@ def load_actions(path: Path = ACTIONS_FILE) -> dict[str, StandardAction]:
         if both:
             raise MappingError(f"{path}: action {name!r} lists rules {both} as both enforced and not enforced")
         effect = _parse_effect(name, spec.get("effect"))
-        actions[name] = StandardAction(name, effect, dict(spec.get("params") or {}), enforced, not_enforced)
+        actions[name] = StandardAction(name, effect, dict(spec.get("params") or {}), enforced, not_enforced,
+                                       dict(spec.get("linked_params") or {}), dict(spec.get("component_params") or {}))
     return actions
 
 
@@ -198,7 +208,7 @@ def _parse_tool(tool: str, spec: Any, actions: dict[str, StandardAction]) -> Too
     raw_params = spec.get("params") or {}
     if not isinstance(raw_params, dict):
         raise MappingError(f"tool {tool!r}: 'params' must be a mapping")
-    unknown = sorted(set(raw_params) - set(action.params))
+    unknown = sorted(set(raw_params) - set(action.params) - set(action.linked_params) - set(action.component_params))
     if unknown:
         raise MappingError(f"tool {tool!r}: {action.name} has no parameters {unknown}")
     missing = sorted(set(action.params) - set(raw_params))
@@ -211,7 +221,57 @@ def _parse_tool(tool: str, spec: Any, actions: dict[str, StandardAction]) -> Too
             f"tool {tool!r}: {action.name} parameters {optional} are filled by optional arguments; "
             "a call could leave them out"
         )
-    return ToolMapping(tool, action, params, _collect_args(tool, params))
+    form, client_recalculates = _parse_form(tool, spec, action, params)
+    return ToolMapping(tool, action, params, _collect_args(tool, params), form, client_recalculates)
+
+
+def _parse_form(tool: str, spec: dict, action: StandardAction, params: dict[str, Any]) -> tuple[str | None, bool]:
+    """Check the mapping's form against the linked and component parameters it fills."""
+    if not action.linked_params and not action.component_params:
+        extra = sorted({"form", "client_recalculates"} & set(spec))
+        if extra:
+            raise MappingError(f"tool {tool!r}: {action.name} has no linked values, so {extra} cannot be set")
+        return None, False
+    form = spec.get("form")
+    if form not in FORMS:
+        raise MappingError(f"tool {tool!r}: {action.name} needs a form, one of {list(FORMS)}; got {form!r}")
+    recalculates = spec.get("client_recalculates", False)
+    if not isinstance(recalculates, bool):
+        raise MappingError(f"tool {tool!r}: client_recalculates must be true or false, got {recalculates!r}")
+    linked = [name for name in action.linked_params if name in params]
+    components = [name for name in action.component_params if name in params]
+    problem = _form_problem(form, recalculates, linked, components, action)
+    if problem is not None:
+        raise MappingError(f"tool {tool!r}: {problem}")
+    fixed = sorted(name for name in ["new_value", *linked, *components] if not isinstance(params[name], ArgRef))
+    if fixed:
+        raise MappingError(f"tool {tool!r}: parameters {fixed} must be $argument references; the guard would "
+                           "otherwise judge a number the tool never sends")
+    judged = [params[name].name for name in ["new_value", *linked, *components] if isinstance(params.get(name), ArgRef)]
+    shared = sorted({arg for arg in judged if judged.count(arg) > 1})
+    if shared:
+        raise MappingError(f"tool {tool!r}: arguments {shared} fill more than one of new_value, linked and component parameters")
+    return form, recalculates
+
+
+def _form_problem(form: str, recalculates: bool, linked: list[str], components: list[str],
+                  action: StandardAction) -> str | None:
+    if form == "full_set":
+        if not linked:
+            return f"form full_set needs at least one of {list(action.linked_params)}"
+        if components:
+            return f"form full_set cannot carry components {components}"
+        if recalculates:
+            return "form full_set with client_recalculates: true contradicts itself"
+    if form == "components":
+        missing = sorted(set(action.component_params) - set(components))
+        if missing:
+            return f"form components needs every component; {missing} are not filled"
+        if linked and recalculates:
+            return f"linked values {linked} with client_recalculates: true contradict each other"
+    if form == "safety_stock_only" and (linked or components):
+        return f"form safety_stock_only cannot carry {linked + components}"
+    return None
 
 
 def _parse_value(value: Any) -> Any:
@@ -302,7 +362,7 @@ def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: Guard
     decision = _translate(mapping, tool, args)
     if not _needs_limits(decision):
         return decision
-    proposal = _propose(decision, context)
+    proposal = _propose(mapping.tools[tool], decision, context)
     if isinstance(proposal, str):
         return _blocked(decision, proposal)
     try:
@@ -327,7 +387,7 @@ def guarded_call(
         return decision, None
     if not _needs_limits(decision):
         return decision, tool_fn(**args)
-    proposal = _propose(decision, context)
+    proposal = _propose(mapping.tools[tool], decision, context)
     if isinstance(proposal, str):
         return _blocked(decision, proposal), None
     try:
@@ -399,7 +459,7 @@ def _needs_limits(decision: Decision) -> bool:
     return decision.allowed and decision.effect is not Effect.READ
 
 
-def _propose(decision: Decision, context: GuardContext | None) -> _Proposal | str:
+def _propose(tool: ToolMapping, decision: Decision, context: GuardContext | None) -> _Proposal | str:
     """Every check that does not need the change record. Returns the reason to block, or the proposal."""
     action, params = decision.action, decision.params
     if action not in ACTIONS_WITH_LIMITS:
@@ -427,7 +487,42 @@ def _propose(decision: Decision, context: GuardContext | None) -> _Proposal | st
         band = item_band(item, context.settings)
     except ValueError as err:
         return f"{sku} at {site} cannot be judged: {err}"
+    problem = _linked_values_problem(tool, params, item, context.settings, new_value)
+    if problem is not None:
+        return f"{sku} at {site}: {problem}"
     return _Proposal(sku, site, new_value, item, band, run, now)
+
+
+def _linked_values_problem(
+    tool: ToolMapping, params: dict[str, Any], item: Item, settings: ClientSettings, new_value: int,
+) -> str | None:
+    """None if the values that go with the new safety stock are complete and match the guard's own copy."""
+    linked = {name: params[name] for name in tool.action.linked_params if name in params}
+    if not linked and not tool.client_recalculates:
+        return (f"incomplete set: safety stock would change without its linked values "
+                f"({', '.join(settings.linked_values)}), and the mapping does not state that the client's system "
+                "recalculates them")
+    components = {name: params[name] for name in tool.action.component_params if name in params}
+    if components:
+        reference = {"avg_daily_demand": item.planning_avg_demand, "lead_time_days": item.lead_time_days,
+                     "demand_sd": float(np.std(item.daily_demand, ddof=1))}
+        problem = component_problem(components, reference)
+        if problem is not None:
+            return problem
+    if not linked:
+        return None
+    interval = settings.interval_for(item.channel)
+    expected = {
+        name: linked_value(formula, new_value, item.planning_avg_demand, item.lead_time_days, interval)
+        for name, formula in settings.linked_values.items()
+    }
+    problem = linked_problem(linked, expected)
+    if problem is None:
+        return None
+    formulas = ", ".join(f"{name}: {formula}" for name, formula in settings.linked_values.items())
+    return (f"{problem}; expected values use safety stock {new_value}, planning average demand "
+            f"{item.planning_avg_demand}, lead time {item.lead_time_days} days, ordering interval {interval} days "
+            f"({formulas})")
 
 
 def _decide(p: _Proposal, state: RecordState) -> Verdict:

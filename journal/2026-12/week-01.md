@@ -20,7 +20,7 @@ if it works before any agent exists, it does not depend on ours.
 |---|---|---|---|
 | 1 | Tue 22 Dec | Agent calls a tool nobody approved | Guard skeleton: load `actions.yaml` and the mapping, translate tool calls to standard actions, block unmapped tools |
 | 2 | Wed 23 Dec | Agent raises safety stock far too much | Limits from each item's demand and lead time (cap and floor), one change per SKU and site per run, change record, plus a Hypothesis property test |
-| 3 | Thu 24 Dec | Agent overstocks perishables or overfills a Q-com hub | `shelf_life_cover_cap` and `channel_space_cap`, using Quillmere data |
+| 3 | Thu 24 Dec | Agent overstocks perishables or overfills a Q-com hub | `shelf_life_cover_cap`, `channel_space_cap`, `data_age_limit` and `linked_values_match`, using Quillmere data |
 | 4 | Fri 25 Dec | Light day | Risk card only |
 | 5 | Sat 26 Dec | A big change goes through with no human | `approval_threshold` with a hold queue; JSONL audit log (inputs, verdict, trace ID) |
 | 6 | Sun 27 Dec | The guard is bypassed | Wrap the guard as an MCP proxy; connect a minimal reference agent through it |
@@ -41,5 +41,22 @@ Changed: `max_change_pct` is gone. ChangeSafetyStock limits now come from each i
 Broke: the floor only matches the independent count with the sample standard deviation (ddof=1); the population version gives 290. Turning each rule off in a copy of the repo found three holes in the tests. One rule had no test (duplicate rows in policy_cover.csv). One test matched a word that happened to be in pytest's folder name. Nothing failed when the record's lock was weakened from BEGIN IMMEDIATE to BEGIN DEFERRED (the unique index still stopped a second change, but check and reservation were no longer shown to be one step). All three are fixed, and every rule now fails at least one test when turned off. Concurrent callers that lose the race sometimes saw "a person must check" while the winning change was still running; the reason now says the change may still be running.
 
 Next: shelf-life and Q-com space caps (day 3). Kish was told that every action without limits is blocked, and day 2 was pushed that way. Those actions stay blocked until each has limits of its own. Open: the guard does not yet check how old its data is.
+
+### Day 3, Thu 24 Dec
+
+Changed: a raise is now also limited by shelf life and hub space. It cannot pass the average demand in a third of the shelf life, or the channel's days of cover (QCOM 3, RETAIL and ECOM none). Where the service floor is above those limits, the floor wins and the reason says so. The guard blocks every ChangeSafetyStock when its own data is more than 31 days old. A safety stock change must now come with its linked values (Quillmere: reorder point) and match them within 1 unit, unless the mapping says the client's system recalculates them. The guard works them out from its own copy of the inputs, using the client's planning average. With that average the formula gives all 900 Quillmere reorder points exactly. On Quillmere (v0.4, seed 42) 263 pairs clash. The raise limit is below the day 2 cap for 432 pairs (all 180 QCOM), 61 current levels are above it, and doubling the level is blocked for 654 pairs (331 on day 2). A clashing item below its floor can be raised to the floor and no further (234 pairs checked). 12 ECOM perishable pairs have a floor above their whole shelf life of demand. The reason says so. No hold is built. 399 tests.
+
+Broke: the day 2 test of many small raises stopped proving that the change record is used once the data was refreshed each month. Review caught it, and the test now keeps the policy level one change behind. /tmp ran out of quota during the test runs, which looked like test failures until TMPDIR moved. Review also found that a mapping could give new_value a fixed number, so the guard would have judged a safety stock the tool never sends. Such a mapping is now refused at load. Rule removal: 58 changes that each turn off or bend one rule were made one at a time in a copy of the repo, and each made at least one test fail.
+
+Kish's decisions: when a shelf life or space limit is below the floor, the service floor wins. The guard keeps its own copy of the inputs. A safety stock tool is mapped in one of three forms: full set, components, or safety stock only.
+
+Claude's calls, Kish can change them:
+1. RETAIL and ECOM have no space limit.
+2. In the components form safety stock need not equal the formula. The limits judge it.
+3. Components without linked values also need `client_recalculates: true`.
+4. Day 3 is two commits.
+5. If the floor is above the demand cap, the cap stays the limit.
+
+Next: day 4 is a risk card only. Day 5 is the approval threshold and audit log, where holding those 12 pairs for a person could be considered.
 
 ## Week summary

@@ -1,6 +1,7 @@
 """Shared builders for the day 02 and 03 tests. Hand-written data only; no agent or LLM."""
 from __future__ import annotations
 
+import math
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
@@ -9,6 +10,7 @@ import pandas as pd
 
 from guard.change_record import ChangeRecord
 from guard.guard import ACTIONS_FILE, GUARD_DIR, GuardContext, guarded_call, item_band, load_actions, load_mapping
+from guard.limits import whole_units
 from guard.planning_data import Item, PlanningData
 from guard.settings import ClientSettings
 
@@ -16,6 +18,7 @@ UTC = timezone.utc
 DATA_END = date(2026, 12, 20)
 DEC_2026 = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
 SKU, SITE = "SKU1", "SITE1"
+AVG, LEAD = 10.0, 2.0  # the planning average and lead time of a default item
 MAPPING = load_mapping(GUARD_DIR / "mappings" / "reference_agent.yaml", load_actions(ACTIONS_FILE))
 
 
@@ -24,18 +27,19 @@ def steady_demand(seed: int = 7, days: int = 365, mean: float = 10.0) -> np.ndar
 
 
 def settings(record_path: Path, interval: int = 7, channels: dict | None = None, history_days: int = 365,
-             space: dict | None = None) -> ClientSettings:
+             space: dict | None = None, linked: dict | None = None) -> ClientSettings:
     space = {"RETAIL": None, "ECOM": None, "QCOM": None} if space is None else space
     return ClientSettings("test-client", interval, "calendar_month", history_days, Path(record_path),
                           shelf_life_divisor=3, channel_space_days=space, max_data_age_days=31,
+                          linked_values=dict(linked or {"reorder_point": "lead_time"}),
                           channel_interval_days=dict(channels or {}))
 
 
-def item(daily=None, level: int | None = 100, lead: float | None = 2.0, target: float | None = 0.95,
+def item(daily=None, level: int | None = 100, lead: float | None = LEAD, target: float | None = 0.95,
          channel: str = "RETAIL", sku: str = SKU, site: str = SITE, problem: str | None = None,
-         shelf_life: int | None = 3650) -> Item:
+         shelf_life: int | None = 3650, avg: float | None = AVG) -> Item:
     daily = steady_demand() if daily is None else np.asarray(daily, dtype=float)
-    return Item(sku, site, channel, level, lead, target, daily, shelf_life, problem)
+    return Item(sku, site, channel, level, lead, target, daily, shelf_life, avg, problem)
 
 
 def planning(*items: Item, history_end: date = DATA_END, level_as_of: date | None = None) -> PlanningData:
@@ -71,13 +75,26 @@ def context(tmp_path: Path, *items: Item, clock: Clock | None = None, data: Plan
     return GuardContext(data or planning(*(items or (item(),))), settings(path, interval, channels, space=space), record, clock or Clock())
 
 
-def args(value, sku: str = SKU, site: str = SITE) -> dict:
-    return {"sku": sku, "site": site, "safety_stock": value, "reason": "test"}
+def right_reorder_point(value, avg: float | None = AVG, lead: float | None = LEAD) -> int:
+    """Worked out here, not with guard/linked.py. 0 when there is nothing to work it out from."""
+    if whole_units(value) is None or avg is None or lead is None or not math.isfinite(avg * lead):
+        return 0
+    return int(value) + math.ceil(round(avg * lead, 9))
 
 
-def propose(ctx: GuardContext, value, sku: str = SKU, site: str = SITE, tool: FakeTool | None = None):
+def args(value, sku: str = SKU, site: str = SITE, reorder_point=None) -> dict:
+    reorder_point = right_reorder_point(value) if reorder_point is None else reorder_point
+    return {"sku": sku, "site": site, "safety_stock": value, "reorder_point": reorder_point, "reason": "test"}
+
+
+def propose(ctx: GuardContext, value, sku: str = SKU, site: str = SITE, tool: FakeTool | None = None,
+            reorder_point=None):
+    """Propose a safety stock, with the item's right reorder point unless another is given."""
     tool = tool or FakeTool()
-    decision, result = guarded_call(MAPPING, "propose_policy_change", args(value, sku, site), tool, ctx)
+    known = ctx.data.items.get((sku, site))
+    if reorder_point is None and known is not None:
+        reorder_point = right_reorder_point(value, known.planning_avg_demand, known.lead_time_days)
+    decision, result = guarded_call(MAPPING, "propose_policy_change", args(value, sku, site, reorder_point), tool, ctx)
     return decision, tool
 
 
@@ -104,7 +121,8 @@ def write_data(data_dir: Path, items: list[dict], history_end: date = DATA_END, 
             demand.append({"date": d.isoformat(), "sku_id": sku, "site_id": site, "qty": q})
         demand.extend({"date": d.isoformat(), "sku_id": sku, "site_id": site, "qty": 1} for d in spec.get("duplicate_dates", ()))
         policy.append({"sku_id": sku, "site_id": site, "channel": spec.get("channel", "RETAIL"),
-                       "safety_stock": spec.get("level", 100.0), "lead_time_days": spec.get("lead", 2.0)})
+                       "safety_stock": spec.get("level", 100.0), "lead_time_days": spec.get("lead", LEAD),
+                       "avg_daily_demand": spec.get("avg", AVG)})
         params.append({"sku_id": sku, "site_id": site, "service_target": spec.get("target", 0.95)})
         params.extend({"sku_id": sku, "site_id": site, "service_target": t} for t in spec.get("extra_targets", ()))
         if not spec.get("no_sku_row"):

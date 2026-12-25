@@ -169,6 +169,7 @@ GOOD = {
     "client": "c", "ordering_interval_days": 7, "run_length": "calendar_month", "timezone": "UTC",
     "history_days": 365, "record_path": "r.sqlite", "shelf_life_divisor": 3,
     "channel_space_days": {"QCOM": 3, "RETAIL": "no_limit"}, "max_data_age_days": 31,
+    "linked_values": {"reorder_point": "lead_time"},
 }
 NEW_KEYS = ["shelf_life_divisor", "channel_space_days", "max_data_age_days"]
 BAD = [0, True, "three", -1, None, 1.5]

@@ -9,5 +9,6 @@ timezone: UTC                      # runs are counted on the guard's clock, in U
 shelf_life_divisor: 3              # safety stock cover may not exceed a third of shelf life
 channel_space_days: {QCOM: 3, RETAIL: no_limit, ECOM: no_limit}   # days of cover the channel has space for
 max_data_age_days: 31              # older data than this blocks every change
+linked_values: {reorder_point: lead_time}   # values that must change with safety stock, and each one's formula
 history_days: 365                  # cap and floor use the last 365 days of the demand table
 record_path: guard/records/quillmere-changes.sqlite   # git-ignored; create it once with ChangeRecord.create

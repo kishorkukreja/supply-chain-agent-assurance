@@ -6,6 +6,8 @@
 # A mapped tool inherits the effect of its action. A mapping file cannot set or override it,
 # and the guard never infers it from a tool's name or description.
 #
+# linked_params and component_params are only for actions that change a value others are worked out from. Which of
+#               them a tool must send depends on the form its mapping states (full_set, components, safety_stock_only).
 # enforced:      rules the guard checks today. A test keeps this list equal to the code (guard.ENFORCED_RULES).
 # not_enforced:  rules planned but NOT BUILT YET. The guard does not check them.
 # A change, send or delete action with no limits built (blocked_no_limits) is blocked outright.
@@ -19,7 +21,9 @@ actions:
   ChangeSafetyStock:
     effect: change
     params: {sku: str, site: str, new_value: int, reason: str}   # new_value: whole units; 420.0 is accepted
-    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, shelf_life_cover_cap, channel_space_cap, data_age_limit, one_change_per_run]
+    linked_params: {reorder_point: int, min_level: int, max_level: int, target_level: int}
+    component_params: {avg_daily_demand: float, lead_time_days: float, demand_sd: float}
+    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, shelf_life_cover_cap, channel_space_cap, data_age_limit, one_change_per_run, linked_values_match]
     not_enforced: [geo_channel_permission, reason_matches_trace, approval_threshold]
 
   ChangeReorderPoint:

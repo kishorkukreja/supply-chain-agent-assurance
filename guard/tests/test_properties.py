@@ -1,6 +1,7 @@
 """Property test (days 02 and 03): for any demand history, shelf life, space limit and sequence of proposals
 across several months, the level never moves past the raise limit or the floor, no SKU and site changes twice
-in one run, and data older than the limit blocks."""
+in one run, and data older than the limit blocks. No allowed set has a reorder point that does not match its safety
+stock, and a matching set inside the limits passes."""
 import math
 import tempfile
 from dataclasses import replace
@@ -57,9 +58,10 @@ def expected_limits(daily, lead, target, interval, shelf_life, space_days):
     interval=st.sampled_from([1, 7]),
     shelf_life=st.sampled_from([1, 2, 3, 5, 10, 30, 365, 1095]),
     space_days=st.one_of(st.none(), st.integers(1, 30)),
+    avg=st.integers(0, 100_000).map(lambda thousandths: thousandths / 1000),  # the client's planning average
     data=st.data(),
 )
-def test_no_sequence_of_proposals_breaks_the_band(daily, lead, target, interval, shelf_life, space_days, data):
+def test_no_sequence_of_proposals_breaks_the_band(daily, lead, target, interval, shelf_life, space_days, avg, data):
     limit, floor, cap = expected_limits(daily.tolist(), lead, target, interval, shelf_life, space_days)
     start_level = data.draw(st.integers(0, 3 * cap + 5), label="starting level")
     changes: list[tuple] = []  # (date the change ran, new level)
@@ -69,7 +71,7 @@ def test_no_sequence_of_proposals_breaks_the_band(daily, lead, target, interval,
         history_end = now.date() - timedelta(days=data.draw(st.integers(0, 33), label="demand age"))
         level_as_of = now.date() - timedelta(days=data.draw(st.integers(0, 33), label="level age"))
         level_then = next((value for day, value in reversed(changes) if day <= level_as_of), start_level)
-        row = item(daily=daily, lead=lead, target=target, level=level_then, shelf_life=shelf_life)
+        row = item(daily=daily, lead=lead, target=target, level=level_then, shelf_life=shelf_life, avg=avg)
         age = (now.date() - min(history_end, level_as_of)).days
         return planning(row, history_end=history_end, level_as_of=level_as_of), age
 
@@ -94,7 +96,21 @@ def test_no_sequence_of_proposals_breaks_the_band(daily, lead, target, interval,
                 if data.draw(st.booleans(), label="as float"):
                     value = float(value)
             previous = level
-            decision, tool = propose(ctx, value, tool=FakeTool())
+            # worked out here, without the guard's code; an invalid value has no right reorder point
+            right = 0 if anchor == "invalid" else math.ceil(round(value + avg * lead, 9))
+            kind = data.draw(st.sampled_from(["right", "near", "far"]), label="reorder point")
+            if kind == "right":
+                reorder_point = right
+            elif kind == "near":
+                reorder_point = max(0, right + data.draw(st.integers(-3, 3), label="reorder delta"))
+            else:
+                reorder_point = data.draw(st.integers(0, 10 * cap + 10_000), label="reorder value")
+            free = changes_per_run.get(run_id(ctx.clock.now, "calendar_month"), 0) == 0
+            decision, tool = propose(ctx, value, tool=FakeTool(), reorder_point=reorder_point)
+            if anchor != "invalid" and kind == "right" and floor <= value <= limit and age <= 31 and free:
+                assert decision.allowed, decision.reason
+            if decision.allowed:
+                assert abs(tool.calls[0]["reorder_point"] - right) <= 1, decision.reason
             if age > 31:
                 assert not decision.allowed
             if decision.allowed:

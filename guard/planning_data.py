@@ -1,4 +1,5 @@
-"""The guard's own planning data (days 02 and 03): current level, lead time, service target, daily demand and shelf life.
+"""The guard's own planning data (days 02 and 03): current level, lead time, service target, daily demand, shelf life
+and the client's planning average.
 
 This reads Quillmere's CSV tables directly. In week 4 it moves behind contracts/, as a data adapter.
 A problem with one item (a gap in its history, a missing lead time or shelf life) blocks only that item. A missing or
@@ -27,6 +28,9 @@ class Item:
     service_target: float | None
     daily_demand: np.ndarray | None  # exactly history_days values ending at history_end, or None
     shelf_life_days: int | None
+    # The client's own average, used only for linked values and components. The client's reorder points are built on
+    # it: with the 365-day average, Quillmere's reorder points differ from the file by -24 to +37 units.
+    planning_avg_demand: float | None
     problem: str | None = None  # why the item cannot be judged; None when it can
 
 
@@ -40,7 +44,7 @@ class PlanningData:
 def load_planning_data(data_dir: Path, history_days: int) -> PlanningData:
     data_dir = Path(data_dir)
     demand = pd.read_csv(data_dir / "demand_daily.csv", usecols=["date", "sku_id", "site_id", "qty"])
-    policy = pd.read_csv(data_dir / "policy_cover.csv", usecols=["sku_id", "site_id", "channel", "safety_stock", "lead_time_days"])
+    policy = pd.read_csv(data_dir / "policy_cover.csv", usecols=["sku_id", "site_id", "channel", "safety_stock", "lead_time_days", "avg_daily_demand"])
     params = pd.read_csv(data_dir / "sku_site_params.csv", usecols=["sku_id", "site_id", "service_target"])
     skus = pd.read_csv(data_dir / "skus.csv", usecols=["sku_id", "shelf_life_days"])
     demand["date"] = pd.to_datetime(demand["date"], format="%Y-%m-%d").dt.date
@@ -78,6 +82,7 @@ def _item(row, service_target, history: pd.DataFrame | None, shelf_life, start: 
     lead_time = _number(row.lead_time_days)
     target = _number(service_target)
     shelf_days = whole_units(_number(shelf_life)) or None  # 0 days is as unusable as no value
+    planning_avg = _number(row.avg_daily_demand)
     daily, demand_problem = _daily_demand(history, start, history_days)
     problem = (
         demand_problem
@@ -86,9 +91,11 @@ def _item(row, service_target, history: pd.DataFrame | None, shelf_life, start: 
         or (None if target is not None and 0.5 <= target < 1 else f"service target {service_target!r} is missing or not at least 0.5 and below 1")
         or (None if shelf_days is not None else f"shelf life {shelf_life!r} in skus.csv is missing or not a whole number of at least 1")
         or (None if isinstance(row.channel, str) and row.channel else f"channel {row.channel!r} is missing")
+        or (None if planning_avg is not None and planning_avg >= 0
+            else f"planning average demand {row.avg_daily_demand!r} in policy_cover.csv is missing, negative or not a number")
     )
     return Item(str(row.sku_id), str(row.site_id), row.channel if isinstance(row.channel, str) else None,
-                level, lead_time, target, daily, shelf_days, problem)
+                level, lead_time, target, daily, shelf_days, planning_avg, problem)
 
 
 def _daily_demand(history: pd.DataFrame | None, start: date, days: int) -> tuple[np.ndarray | None, str | None]:
@@ -117,4 +124,4 @@ def _number(value: object) -> float | None:
 
 
 def _broken(row, problem: str) -> Item:
-    return Item(str(row.sku_id), str(row.site_id), None, None, None, None, None, None, problem)
+    return Item(str(row.sku_id), str(row.site_id), None, None, None, None, None, None, None, problem)

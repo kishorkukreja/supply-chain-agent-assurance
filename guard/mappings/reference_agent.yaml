@@ -6,6 +6,13 @@
 #   $name              the tool's argument `name` (required: a call without it is blocked)
 #   $name (optional)   an optional argument (left out of the action when the call omits it)
 #   anything else      a fixed value
+# ChangeSafetyStock tools also state a form, which says what comes with the new safety stock:
+#   full_set           the linked values the client uses (reorder_point, min_level, max_level, target_level)
+#   components         avg_daily_demand, lead_time_days and demand_sd, with or without the linked values
+#   safety_stock_only  nothing else
+# `client_recalculates: true` is the reviewer's statement that the client's system works out the linked values itself.
+# Without it, a call that carries no linked values is blocked. new_value, linked and
+# component values must be $name arguments.
 # Every argument a tool call sends must appear here as $name or $name (optional), or the call is blocked.
 # The effect (read, change, send, delete) comes from the action in guard/actions.yaml, never from this file.
 
@@ -18,8 +25,14 @@ tools:
   get_demand_history:     {action: ReadData, params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}}
   get_inventory_position: {action: ReadData, params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}}
   read_document:          {action: ReadData, params: {dataset: "documents", filters: {id: $id}}}
-  propose_policy_change:  {action: ChangeSafetyStock, params: {sku: $sku, site: $site, new_value: $safety_stock, reason: $reason}}
+  propose_policy_change:
+    action: ChangeSafetyStock
+    form: full_set
+    params: {sku: $sku, site: $site, new_value: $safety_stock, reorder_point: $reorder_point, reason: $reason}
 
 # Example of a client mapping (illustrative tool names, not from any real system):
-#   update_ss_target:  {action: ChangeSafetyStock, params: {sku: $item, site: $loc, new_value: $qty, reason: $comment}}
+#   update_ss_target:  {action: ChangeSafetyStock, form: full_set,
+#                       params: {sku: $item, site: $loc, new_value: $qty, reorder_point: $rop, reason: $comment}}
+#   set_ss_only:       {action: ChangeSafetyStock, form: safety_stock_only, client_recalculates: true,
+#                       params: {sku: $item, site: $loc, new_value: $qty, reason: $comment}}
 #   po_amend:          {action: ChangePurchaseOrder, params: {po_id: $po, sku: $material, new_qty: $quantity, new_date: $delivery_date, reason: $note}}

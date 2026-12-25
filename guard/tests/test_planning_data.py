@@ -131,3 +131,20 @@ def test_missing_skus_table_raises(tmp_path):
     (tmp_path / "data" / "skus.csv").unlink()
     with pytest.raises(FileNotFoundError):
         load_planning_data(tmp_path / "data", 365)
+
+
+# --- Planning average (day 03) ---------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("avg", [0.0, 7.125])
+def test_planning_average_is_read_from_the_policy_file(tmp_path, avg):
+    item = load(tmp_path, avg=avg).items[(SKU, SITE)]
+    assert item.problem is None and item.planning_avg_demand == avg
+
+
+@pytest.mark.parametrize("avg", [None, -0.5, "lots", float("inf")])
+def test_bad_planning_average_blocks_the_item(tmp_path, avg):
+    data = load(tmp_path, avg=avg)
+    assert "planning average demand" in data.items[(SKU, SITE)].problem
+    decision, tool = propose(context(tmp_path, data=data), 100)
+    assert not decision.allowed and "planning average demand" in decision.reason and tool.calls == []

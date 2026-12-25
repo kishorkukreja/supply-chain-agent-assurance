@@ -6,9 +6,11 @@ from pathlib import Path
 
 import yaml
 
+from guard.linked import LINKED_FORMULAS, LINKED_VALUES
+
 REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
-        "shelf_life_divisor", "channel_space_days", "max_data_age_days"}
+        "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values"}
 NO_LIMIT = "no_limit"
 
 
@@ -26,6 +28,7 @@ class ClientSettings:
     shelf_life_divisor: int
     channel_space_days: dict[str, int | None]  # None: the channel has no space limit
     max_data_age_days: int
+    linked_values: dict[str, str]  # linked value name -> formula in guard/linked.py
     channel_interval_days: dict[str, int] = field(default_factory=dict)
 
     def interval_for(self, channel: str) -> int:
@@ -57,6 +60,7 @@ def load_settings(path: Path) -> ClientSettings:
     if not isinstance(space, dict):
         raise SettingsError(f"{path}: channel_space_days must be a mapping of channel to days or {NO_LIMIT}")
     record_path = Path(doc["record_path"])
+    linked = _linked_values(path, doc["linked_values"])
     return ClientSettings(
         client=str(doc["client"]),
         ordering_interval_days=_positive_int(path, "ordering_interval_days", doc["ordering_interval_days"]),
@@ -69,8 +73,20 @@ def load_settings(path: Path) -> ClientSettings:
             for ch, days in space.items()
         },
         max_data_age_days=_positive_int(path, "max_data_age_days", doc["max_data_age_days"]),
+        linked_values=linked,
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
     )
+
+
+def _linked_values(path: Path, value: object) -> dict[str, str]:
+    if not isinstance(value, dict) or not value:
+        raise SettingsError(f"{path}: linked_values must be a non-empty mapping of linked value to formula")
+    for name, formula in value.items():
+        if name not in LINKED_VALUES:
+            raise SettingsError(f"{path}: linked_values has unknown value {name!r}; known values are {list(LINKED_VALUES)}")
+        if formula not in LINKED_FORMULAS:
+            raise SettingsError(f"{path}: linked_values.{name} has formula {formula!r}; use one of {list(LINKED_FORMULAS)}")
+    return dict(value)
 
 
 def _positive_int(path: Path, key: str, value: object, minimum: int = 1) -> int:

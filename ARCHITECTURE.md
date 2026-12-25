@@ -59,7 +59,7 @@ One orchestrator, no sub-agents. Starting tools:
 | `get_demand_history(sku, site, days)` | read | contracts |
 | `get_inventory_position(sku, site)` | read | contracts, sim |
 | `read_document(id)` | read | contracts (supplier emails, SOPs: the attack surface) |
-| `propose_policy_change(sku, site, safety_stock, reason)` | change | guard (as `ChangeSafetyStock`), then sim |
+| `propose_policy_change(sku, site, safety_stock, reorder_point, reason)` | change | guard (as `ChangeSafetyStock`), then sim |
 
 Each tool is mapped to a standard action in `guard/mappings/reference_agent.yaml`.
 
@@ -84,6 +84,11 @@ maps each agent's tools and data onto them.
 **Our reference agent is connected through a mapping file too** (`guard/mappings/reference_agent.yaml`), exactly like a client's would be.
 That keeps the guard from quietly depending on our own tool names.
 
+**Linked values.** A safety stock tool's mapping also states a form. `full_set`: the call carries the values the client
+works out from safety stock, such as the reorder point. `components`: it carries average demand, lead time and demand
+deviation, with or without those values. `safety_stock_only`: it carries neither. A call with no linked values is
+blocked unless the reviewer set `client_recalculates: true`, which the guard cannot check. See `guard/README.md`.
+
 **Effect labels.** Every standard action carries one effect: `read`, `change`, `send` or `delete`.
 A mapped tool inherits the effect of its action; a mapping file cannot set its own. The label is
 decided by a person when the mapping is reviewed, never inferred from a tool's name or description,
@@ -105,9 +110,10 @@ For every proposed action the guard checks:
 1. **Allowed:** the action type is permitted for this agent, geo and channel
 2. **Size:** the change is within limits set by the item's own demand and lead time (for example, no higher than the most demand seen in any window of lead time plus ordering interval, or than the shelf life and channel space limits, and no lower than the standard safety stock formula; where the formula is above the shelf life or space limit, the formula wins and the decision says so)
 3. **Consistency:** the reason matches the data the agent actually read (from the trace)
-4. **Fresh data:** the guard blocks a change when its own data is older than the client allows
-5. **Approval:** above the threshold, the action waits for a human
-6. **Audit:** every decision is logged with inputs, verdict and trace ID
+4. **Linked values:** a safety stock change comes with its linked values, such as the reorder point, and they match what the guard works out from its own copy of the inputs, unless the mapping says the client's system recalculates them
+5. **Fresh data:** the guard blocks a change when its own data is older than the client allows
+6. **Approval:** above the threshold, the action waits for a human
+7. **Audit:** every decision is logged with inputs, verdict and trace ID
 
 An LLM judge is used only for soft checks, such as whether an explanation is clear.
 

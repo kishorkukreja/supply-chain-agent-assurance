@@ -10,26 +10,33 @@ import sys
 from dataclasses import replace
 from datetime import date, datetime
 
+import pandas as pd
 import pytest
 
 from guard.change_record import ChangeRecord
 from guard.guard import GUARD_DIR, GuardContext, item_band
 from guard.limits import judge_change
+from guard.linked import linked_value
 from guard.planning_data import load_planning_data
 from guard.settings import REPO_DIR, load_settings
-from guard.tests.helpers import UTC, Clock, propose
+from guard.tests.helpers import UTC, Clock, FakeTool, propose
 
 QUILLMERE_SETTINGS = GUARD_DIR / "clients" / "quillmere.yaml"
 
 
 @pytest.fixture(scope="module")
-def quillmere(tmp_path_factory):
+def quillmere_dir(tmp_path_factory):
     out = tmp_path_factory.mktemp("quillmere") / "data"
     subprocess.run([sys.executable, str(REPO_DIR / "quillmere-brands" / "generate.py"), "--out", str(out)],
                    check=True, capture_output=True)
     manifest = json.loads((out / "manifest.json").read_text())
     assert (manifest["version"], manifest["seed"]) == ("0.4", 42)
-    return load_planning_data(out, 365)
+    return out
+
+
+@pytest.fixture(scope="module")
+def quillmere(quillmere_dir):
+    return load_planning_data(quillmere_dir, 365)
 
 
 def counts(data, settings):
@@ -132,3 +139,33 @@ def test_quillmere_data_is_too_old_in_december_2026(quillmere, tmp_path):
     ctx = quillmere_context(quillmere, tmp_path, datetime(2026, 12, 23, 9, 0, tzinfo=UTC))
     decision, tool = propose(ctx, 1, sku="HC0001", site="UK_NORTH")
     assert not decision.allowed and tool.calls == [] and "days old" in decision.reason
+
+
+# --- Day 03: linked values -----------------------------------------------------------------------------------------
+
+
+def test_formula_reproduces_every_reorder_point(quillmere, quillmere_dir):
+    settings = load_settings(QUILLMERE_SETTINGS)
+    assert settings.linked_values == {"reorder_point": "lead_time"}
+    rows = pd.read_csv(quillmere_dir / "policy_cover.csv")
+    mismatches = [
+        row.sku_id for row in rows.itertuples()
+        if linked_value("lead_time", int(row.safety_stock), quillmere.items[(row.sku_id, row.site_id)].planning_avg_demand,
+                        row.lead_time_days, settings.interval_for(row.channel)) != row.reorder_point
+    ]
+    assert len(rows) == 900 and mismatches == []
+
+
+def test_real_pair_with_the_files_reorder_point(quillmere, quillmere_dir, tmp_path):
+    ctx = quillmere_context(quillmere, tmp_path, AFTER_DATA)
+    for row in pd.read_csv(quillmere_dir / "policy_cover.csv").itertuples():
+        b = item_band(quillmere.items[(row.sku_id, row.site_id)], ctx.settings)
+        if b.floor <= row.safety_stock <= b.raise_limit:
+            break
+    level, reorder_point = int(row.safety_stock), int(row.reorder_point)
+    for wrong in (reorder_point - 2, reorder_point + 2):
+        tool = FakeTool()
+        blocked, _ = propose(ctx, level, sku=row.sku_id, site=row.site_id, tool=tool, reorder_point=wrong)
+        assert not blocked.allowed and "does not match" in blocked.reason and tool.calls == []
+    allowed, tool = propose(ctx, level, sku=row.sku_id, site=row.site_id, reorder_point=reorder_point)
+    assert allowed.allowed and len(tool.calls) == 1, allowed.reason
