@@ -1,0 +1,159 @@
+# Decision log
+
+What we decided each day, and why, so we can come back to it later. Add each day's decisions when that day's work is
+committed. When a decision changes, keep the old one and say what replaced it. No client names or client data.
+
+Each day has up to four parts:
+
+- **Kish decided:** Kish said it, or picked it on a decision card.
+- **Claude's calls:** Claude chose it and Kish has not confirmed it. Kish can change any of these.
+- **Replaced or rejected:** ideas we dropped, and what took their place.
+- **Open:** not decided yet.
+
+What was built and tested each day is in the weekly log, for example `2026-12/week-01.md`. Exact rules and numbers are
+in `guard/README.md`.
+
+## Open now
+
+| Question | Raised |
+|---|---|
+| Should a person approve raises on the 12 Ecom perishable pairs whose service floor is more than they sell in their whole shelf life? The hold queue on day 5 would make this possible | Day 3 |
+| Does [rstack](https://github.com/michaelshimeles/rstack) help this project, or distract from week 1? | 23 Dec |
+| Which agent action does the day 4 risk card cover? | Day 4 |
+
+## Day 0, 21 to 23 Dec 2026: setting up the project
+
+**Kish decided**
+
+- **One project with no client data.** Kish can't use client data, so everything runs on a made-up company.
+- **A new public repo, `supply-chain-agent-assurance`,** kept separate from the awesome-supply-chain catalogue. It has
+  a journal folder for each month and a post every week.
+- **The made-up company** is a consumer goods company with home care, canned foods and perishables, in several
+  countries and channels, including ecom and quick commerce.
+- **A review on the last Saturday evening of each month** to plan the next month.
+- **The product is the assurance layer, not the agent.** The agent is what we test it on. Approved together with this:
+  - One simple reference agent with one orchestrator and no sub-agents.
+  - It runs on Pi, still to be confirmed. The guard, evals and contracts don't depend on Pi and connect only through
+    MCP and OpenTelemetry.
+  - Traces go to Langfuse.
+  - Checks are fixed code outside the agent. The agent never checks its own work.
+  - Unit, regression and property tests from week 1, mutation tests in week 2, end-to-end tests in week 4, and formal
+    proof in cycle 2.
+  - An inventory simulator in week 3, because a decision can only be judged by what happens after it.
+- **Rules are written for standard actions, not for any agent's own tools.** Each agent gets a mapping file, ours
+  included, so the same guard can check a client's agent.
+- **The week 1 plan adds one guard rule a day.** Each rule comes from a risk card and has a test.
+- **A starting stock table in the generator** (v0.4), so the agent has stock to read on day 6.
+
+**Claude's calls**
+
+- The name Quillmere Brands, and the UK, India and US as its countries.
+- The guard comes before the agent. Hand-written requests can test it, and that shows it doesn't depend on our agent.
+- Agents that work through a screen (NVIDIA NOCA) wait for the February 2027 release. Kish asked whether to add it now
+  or keep it for February. Claude parked it because week 1 was already full.
+
+**Replaced or rejected**
+
+- The first company, Northwind Foods, became Quillmere Brands. Northwind is already the name of a well-known Microsoft
+  sample database, and "Foods" didn't fit home care.
+
+## Day 1, 23 Dec 2026: tools nobody approved
+
+**Kish decided**
+
+- **Worst failure:** the agent creates or changes orders (purchase, planned, stock transfer, production or process
+  orders). The risk depends on what a tool can do.
+- **A tool that isn't approved is blocked,** and the agent gets a reason.
+- **How severe a call is should decide what happens to it.** Reading is fine. Changing something, sending data outside,
+  or reading outside the approved schema should be blocked. Some cases can go to a person.
+- **Risk cards are built from choices.** Claude shows options and Kish picks. Repo files are written through T3 Code,
+  not by hand.
+- **Fix before pushing:** a mapping that leaves out a value the guard needs, such as the new safety stock level, is
+  rejected.
+
+**Claude's calls**
+
+- A person labels each tool as read, change, send or delete when the mapping is reviewed. The guard never works it out
+  during a call, because a tool's name can be wrong. This changes how Kish's severity idea is applied.
+- A tool with no label is blocked, even if it looks like a read.
+- A call with extra or missing arguments is blocked, so the guard never approves something different from what runs.
+- For now, a mapping can't switch off the block for unmapped tools.
+
+**Replaced or rejected**
+
+- "Agent cancels a live order" as the worst failure. Kish's version covers creating and changing orders.
+- Changing supplier bank details as the worst failure. Kish: an agent shouldn't have a tool for that at all.
+
+## Day 2, 23 Dec 2026: safety stock limits
+
+**Kish decided**
+
+- **No percentage limits.** They mean nothing for slow movers: if an item sold 1 unit in a year, 25% of that is 0.25,
+  and you can only add 0 or 1. Limits come from the item's own demand and lead time.
+- **The guard remembers recent changes,** and small repeated changes must not get through.
+- **How often a level may change follows the client's planning pipeline,** not a fixed rule. Quillmere plans monthly,
+  so each item and site gets one change a month.
+- **Cuts stop at the standard safety stock formula** (the service floor).
+- **Quick commerce hubs order daily,** and everywhere else orders weekly.
+- **Push day 2 as built,** with changes to reorder points, purchase orders and production slots, and messages to
+  suppliers, all blocked. Claude reads this as: each stays blocked until it has limits of its own.
+
+**Claude's calls**
+
+- The cap on a raise is the highest demand seen in any window of lead time plus the ordering interval, over the last
+  12 months. It is never below 1 unit.
+- Whole units only. Missing data or too little history blocks the change.
+- If a change fails partway, that item stays blocked until a person checks it.
+
+**Replaced or rejected**
+
+- A limit of 25%, 50% or 100% per change, and the planned `max_change_pct` rule.
+- A 7-day running total, and a fixed "one change a week".
+- Kish's first idea for the cap, average demand during lead time. On older test data it would have blocked every
+  current level and 70% of the levels the standard formula gives. The cap above took its place.
+- Weekly ordering everywhere. All 180 hub items would have been below the floor, against 116 with daily ordering.
+
+**Good to know:** the cap blocks 37% of attempts to double a level on Quillmere v0.4. Claude first quoted 80%, which
+came from older data.
+
+## Day 3, 24 Dec 2026: linked values, shelf life and hub space
+
+The choices on linked values and the reference copy were made on the evening of 23 Dec.
+
+**Kish decided**
+
+- **Linked values can't be changed alone.** Safety stock feeds the reorder point, min, max, target and days of cover,
+  so changing only one causes a problem.
+- **The guard judges, it doesn't plan.** It must give the same answer every time. The tool sends either the full set of
+  values or the base components, so the guard can check them.
+- **The guard keeps its own reference copy of the inputs,** read from the dataset or through the client's MCP server,
+  command line or tool.
+- **The service floor wins** when shelf life or hub space allows less stock than the floor asks for. Claude had
+  recommended the opposite, because stock that expires or doesn't fit can't protect service.
+
+**Claude's calls**
+
+- "The floor wins" means stock can rise to the floor and no further. This affects 263 of 900 item and site pairs.
+- If the floor is above the day 2 cap, the cap stays the limit. No Quillmere item is in this position today.
+- Shelf life limit: no more than a third of the item's shelf life, in days of demand.
+- Space limit: 3 days of demand for quick commerce hubs. Retail and ecom have none.
+- Planning data more than 31 days old blocks the change.
+- The guard fetches its copy itself, and the agent must not be able to write to that source. The code can't check the
+  second part, so whoever sets up the guard has to make sure of it.
+- A tool that sends only safety stock is allowed if a person has recorded that the client's system recalculates the
+  rest. Otherwise it is blocked as incomplete.
+- A tool that sends the base components is checked against the guard's copy. Its safety stock doesn't have to equal the
+  formula, because the limits judge it.
+
+**Replaced or rejected**
+
+- The guard filling in the linked values itself, or only warning about a mismatch.
+- Shelf life and space winning over the floor, or blocking every clashing item until a person decides.
+
+## Working rules
+
+| Rule | Decided by | Date |
+|---|---|---|
+| Nothing is pushed to `main` without Kish's yes | Working practice since day 1 | 23 Dec 2026 |
+| Opus only plans and checks. Sonnet, Kimi or DeepSeek build, as subagents of the thread that plans the work | Kish | 23 Dec 2026 |
+| Each day's decisions are written in this file | Kish | 25 Dec 2026 |
