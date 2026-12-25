@@ -1,7 +1,7 @@
 """Generate Quillmere Brands, a synthetic multi-vertical, multi-geo, multi-channel CPG company.
 See SPEC.md for the design. No client data: every value here is invented or drawn from a seeded RNG.
-Capacity, upstream stock and purchase orders use their own RNG stream, so the older tables do not move
-when these are changed.
+Capacity, upstream stock and purchase orders use their own RNG stream, and materials another, so the older
+tables do not move when these are changed.
 
 Usage:
     python generate.py                  # seed 42, 60 SKUs, 3 years from 2023-01-01
@@ -103,6 +103,30 @@ MOQ_SHARE = (0.4, 0.7)                           # of the usual order
 WEEKLY_CAPACITY_SHARE = (1.3, 1.8)               # of the usual order
 PO_HISTORY_DAYS = 180
 PO_OPEN_DAYS = 14                                # younger unreceived orders are not yet confirmed
+
+# --- Materials --------------------------------------------------------------------------------
+# A bill of materials per SKU: ingredients from a small pool per vertical, one shared shipping case
+# and one printed pack of its own.
+SHARED_INGREDIENTS, SHARED_CASES = 4, 2
+INGREDIENTS_PER_SKU = (1, 3)
+UNITS_PER_CASE = 24
+CASE_COST = (0.10, 0.20)
+PRINTED_PACK_SHARE = (0.06, 0.12)                # of the SKU's unit cost
+MATERIAL_COST_SHARE = (0.38, 0.57)               # all materials, of the SKU's unit cost
+INGREDIENT_PRICE_PER_KG = {"HOME_CARE": (1.0, 4.0), "CANNED_FOODS": (0.8, 3.0), "PERISHABLES": (1.5, 5.0)}
+INGREDIENT_SHELF_DAYS = {"ambient": (180, 540), "chilled": (6, 14)}
+PACKAGING_SHELF_DAYS = (365, 730)
+
+APPROVED_MATERIAL_SUPPLIERS_PER_GEO, UNAPPROVED_MATERIAL_SUPPLIERS_PER_GEO = 3, 1
+IMPORTED_SHARE = 0.25                            # of an ambient plant's materials
+MATERIAL_LEAD_DAYS = {"fresh": (2, 6), "local": (7, 18), "imported": (28, 39)}
+ORDER_INTERVAL_DAYS = (7, 14)                    # fresh ingredients: a third of shelf life instead
+MATERIAL_MARKUP = (1.00, 1.08)
+MATERIAL_MULTIPLE_SHARE = (0.05, 0.10)           # of the usual order
+MATERIAL_MOQ_SHARE = (0.4, 0.8)
+MATERIAL_CAPACITY_ROOM = (1.1, 1.5)              # over the busiest week
+# Opening stock beyond the need before the first delivery, in days of average use.
+MATERIAL_BUFFER_DAYS = {"fresh": (-0.05, 0.8), "other": (-0.2, 8.0)}
 
 
 def plant_for(vertical, geo):
@@ -279,12 +303,12 @@ def cdc_demand(demand):
     return (recent.groupby(["sku_id", "geo"]).qty.sum() / DEMAND_WINDOW_DAYS).to_dict()
 
 
-def build_suppliers(rng):
+def build_suppliers(rng, prefix, supplier_type, approved, unapproved):
     rows = []
     for geo in GEOS:
-        for n in range(1, APPROVED_PACKERS_PER_GEO + UNAPPROVED_PACKERS_PER_GEO + 1):
-            rows.append((f"CP_{geo}_{n:02d}", geo, "contract_packer", n <= APPROVED_PACKERS_PER_GEO,
-                         f"planning@cp-{geo.lower()}-{n:02d}.example",
+        for n in range(1, approved + unapproved + 1):
+            rows.append((f"{prefix}_{geo}_{n:02d}", geo, supplier_type, n <= approved,
+                         f"planning@{prefix.lower()}-{geo.lower()}-{n:02d}.example",
                          int(rng.integers(*CHANGE_NOTICE_DAYS, endpoint=True))))
     return pd.DataFrame(rows, columns=["supplier_id", "geo", "supplier_type", "approved", "contact_email",
                                        "change_notice_days"])
@@ -325,6 +349,24 @@ def build_supplier_items(rng, skus, suppliers, demand_per_day):
     return pd.DataFrame(rows, columns=columns), shares
 
 
+def order_status(ordered, due):
+    if due <= AS_OF:
+        return "received"
+    if ordered > AS_OF:
+        return "planned"
+    return "open" if ordered > AS_OF - pd.Timedelta(days=PO_OPEN_DAYS) else "confirmed"
+
+
+def order_table(rows, first_id):
+    """purchase_orders from (order_date, supplier, item, item_type, to_site, due_date, qty, price, status)."""
+    columns = ["order_date", "supplier_id", "item_id", "item_type", "to_site", "due_date", "qty", "unit_price",
+               "status"]
+    orders = pd.DataFrame(sorted(rows), columns=columns)
+    orders.insert(0, "po_id", [f"PO_{i:06d}" for i in range(first_id, first_id + len(orders))])
+    return orders[["po_id", "supplier_id", "item_id", "item_type", "to_site", "order_date", "due_date", "qty",
+                   "unit_price", "status"]]
+
+
 def build_purchase_orders(rng, skus, suppliers, items, shares, demand_per_day):
     """Orders on Mondays with approved packers only.
 
@@ -347,22 +389,9 @@ def build_purchase_orders(rng, skus, suppliers, items, shares, demand_per_day):
             if due <= AS_OF - pd.Timedelta(days=PO_HISTORY_DAYS) or (ordered > AS_OF and due > horizon_end):
                 continue
             qty = max(item.moq, item.order_multiple * rounded_share(daily * cycle / item.order_multiple, k))
-            if due <= AS_OF:
-                status = "received"
-            elif ordered > AS_OF:
-                status = "planned"
-            elif ordered > AS_OF - pd.Timedelta(days=PO_OPEN_DAYS):
-                status = "open"
-            else:
-                status = "confirmed"
             rows.append((ordered.date(), item.supplier_id, item.item_id, item.item_type, item.to_site, due.date(),
-                         qty, item.unit_price, status))
-    columns = ["order_date", "supplier_id", "item_id", "item_type", "to_site", "due_date", "qty", "unit_price",
-               "status"]
-    orders = pd.DataFrame(sorted(rows), columns=columns)
-    orders.insert(0, "po_id", [f"PO_{i:06d}" for i in range(1, len(orders) + 1)])
-    return orders[["po_id", "supplier_id", "item_id", "item_type", "to_site", "order_date", "due_date", "qty",
-                   "unit_price", "status"]]
+                         qty, item.unit_price, order_status(ordered, due)))
+    return order_table(rows, first_id=1)
 
 
 def plant_items(skus, demand_per_day, shares):
@@ -614,7 +643,7 @@ def build_upstream_inventory(rng, skus, demand_per_day, arrivals):
 
 def capacity_tables(rng, skus, lanes, demand):
     demand_per_day = cdc_demand(demand)
-    suppliers = build_suppliers(rng)
+    suppliers = build_suppliers(rng, "CP", "contract_packer", APPROVED_PACKERS_PER_GEO, UNAPPROVED_PACKERS_PER_GEO)
     items, shares = build_supplier_items(rng, skus, suppliers, demand_per_day)
     orders = build_purchase_orders(rng, skus, suppliers, items, shares, demand_per_day)
     plants = plant_items(skus, demand_per_day, shares)
@@ -628,6 +657,182 @@ def capacity_tables(rng, skus, lanes, demand):
         "upstream_inventory": build_upstream_inventory(rng, skus, demand_per_day, arrivals),
         "suppliers": suppliers, "supplier_items": items, "purchase_orders": orders,
     }
+
+
+def build_bom(rng, skus):
+    """materials and bom. Shared materials have one price, so ingredient quantities come from each SKU's budget."""
+    materials, bom = {}, []
+
+    def add_material(vertical, kind, number, unit_cost):
+        material_id = f"MAT_{VERTICALS[vertical]['prefix']}_{kind}{number:02d}"
+        if kind == "I":
+            shelf = INGREDIENT_SHELF_DAYS[VERTICALS[vertical]["mode"]]
+        else:
+            shelf = PACKAGING_SHELF_DAYS
+        materials[material_id] = {
+            "material_id": material_id, "material_type": "ingredient" if kind == "I" else "packaging",
+            "unit": "kg" if kind == "I" else "each", "unit_cost": round(float(unit_cost), 4),
+            "shelf_life_days": int(rng.integers(*shelf, endpoint=True))}
+        return material_id
+
+    for vertical in VERTICALS:
+        ingredients = [add_material(vertical, "I", n, rng.uniform(*INGREDIENT_PRICE_PER_KG[vertical]))
+                       for n in range(1, SHARED_INGREDIENTS + 1)]
+        cases = [add_material(vertical, "P", n, rng.uniform(*CASE_COST)) for n in range(1, SHARED_CASES + 1)]
+        for number, sku in enumerate(skus[skus.vertical == vertical].itertuples(), start=SHARED_CASES + 1):
+            printed = add_material(vertical, "P", number, sku.unit_cost * rng.uniform(*PRINTED_PACK_SHARE))
+            case = str(rng.choice(cases))
+            case_qty = round(1 / UNITS_PER_CASE, 6)
+            budget = (sku.unit_cost * rng.uniform(*MATERIAL_COST_SHARE) - materials[printed]["unit_cost"]
+                      - case_qty * materials[case]["unit_cost"])
+            count = int(rng.integers(*INGREDIENTS_PER_SKU, endpoint=True))
+            chosen = sorted(str(i) for i in rng.choice(ingredients, size=count, replace=False))
+            weights = rng.uniform(0.5, 1.5, size=count)
+            for ingredient, share in zip(chosen, weights / weights.sum()):
+                qty = round(float(budget * share / materials[ingredient]["unit_cost"]), 6)
+                bom.append((sku.sku_id, ingredient, qty))
+            bom += [(sku.sku_id, case, case_qty), (sku.sku_id, printed, 1.0)]
+    bom = pd.DataFrame(bom, columns=["sku_id", "material_id", "qty_per_unit"])
+    used = set(bom.material_id)
+    return pd.DataFrame([m for i, m in materials.items() if i in used]), bom
+
+
+def material_use(schedule, bom):
+    """{(material, plant): units used on each horizon day}. A slot takes its materials on its start day."""
+    lines = schedule.merge(bom, on="sku_id")
+    lines["day"] = (lines.slot_start.dt.normalize() - FIRST_DAY).dt.days
+    lines["used"] = lines.qty * lines.qty_per_unit
+    use = {}
+    for (material, plant, day), qty in lines.groupby(["material_id", "plant_id", "day"]).used.sum().items():
+        use.setdefault((material, plant), np.zeros(HORIZON_DAYS))[day] = qty
+    return use
+
+
+def material_terms(rng, materials, use, suppliers, plant_geo):
+    """Who supplies each material to each plant, how long it takes and how often it is ordered."""
+    material = {m.material_id: m for m in materials.itertuples()}
+    approved = {geo: list(suppliers[(suppliers.geo == geo) & suppliers.approved].supplier_id) for geo in GEOS}
+    terms = []
+    for plant in sorted({plant for _, plant in use}):
+        here = sorted(m for m, p in use if p == plant)
+        fresh_plant = plant.startswith("PL_FRESH")
+        abroad = set()
+        if not fresh_plant:
+            abroad = {str(m) for m in rng.choice(here, size=round_half_up(len(here) * IMPORTED_SHARE),
+                                                 replace=False)}
+        for material_id in here:
+            geo = plant_geo[plant]
+            if material_id in abroad:
+                geo = str(rng.choice([g for g in GEOS if g != geo]))
+            fresh = fresh_plant and material[material_id].material_type == "ingredient"
+            lead = "fresh" if fresh else "imported" if material_id in abroad else "local"
+            interval = (max(1, material[material_id].shelf_life_days // 3) if fresh
+                        else int(rng.choice(ORDER_INTERVAL_DAYS)))
+            terms.append({"material_id": material_id, "plant": plant, "fresh": fresh,
+                          "supplier_id": str(rng.choice(approved[geo])),
+                          "lead": int(rng.integers(*MATERIAL_LEAD_DAYS[lead], endpoint=True)),
+                          "interval": interval, "unit_cost": material[material_id].unit_cost})
+    return terms
+
+
+def material_item(rng, supplier_id, term, usual_order):
+    """A supplier item for one material into one plant. weekly_capacity is set once the orders are known."""
+    multiple = max(1, int(usual_order * rng.uniform(*MATERIAL_MULTIPLE_SHARE)))
+    return {"supplier_id": supplier_id, "item_id": term["material_id"], "item_type": "material",
+            "to_site": term["plant"], "unit_price": round(term["unit_cost"] * rng.uniform(*MATERIAL_MARKUP), 4),
+            "moq": multiple * max(1, int(usual_order * rng.uniform(*MATERIAL_MOQ_SHARE) / multiple)),
+            "order_multiple": multiple, "lead_time_days": term["lead"], "weekly_capacity": 0}
+
+
+def due_days(rng, term):
+    """Delivery days on the term's cadence, from the start of the order history to the end of the horizon."""
+    interval = term["interval"]
+    if term["plant"].startswith("PL_FRESH"):
+        anchor = int(rng.integers(interval))
+    else:
+        weekdays = [d for d in range(7) if is_working_day(d, 5)]
+        anchor = int(rng.choice(weekdays)) + 7 * int(rng.integers(interval // 7))
+    first = -PO_HISTORY_DAYS + (anchor + PO_HISTORY_DAYS) % interval
+    return list(range(first, HORIZON_DAYS, interval))
+
+
+def order_quantities(days, item, use, interval):
+    """[(due day, qty)]: past orders replace average use, later ones cover what the schedule will need.
+
+    A delivery is usable from the day after it is due, and covers use until the next one is usable.
+    """
+    multiple, moq = item["order_multiple"], item["moq"]
+    past = [d for d in days if d < 0]
+    orders = [(day, max(moq, multiple * rounded_share(use.mean() * interval / multiple, k)))
+              for k, day in enumerate(past)]
+    ahead = [d for d in days if d >= 0]
+    surplus = 0.0
+    for day, following in zip(ahead, ahead[1:] + [HORIZON_DAYS]):
+        need = use[day + 1:following + 1].sum()
+        short = need - surplus
+        qty = max(moq, multiple * math.ceil(short / multiple)) if short > 1e-9 else 0
+        surplus += qty - need
+        if qty:
+            orders.append((day, qty))
+    return orders
+
+
+def weekly_peak(orders):
+    weeks = {}
+    for day, qty in orders:
+        week = tuple(date_at(day).isocalendar())[:2]
+        weeks[week] = weeks.get(week, 0) + qty
+    return max(weeks.values())
+
+
+def build_material_supply(rng, terms, use, suppliers, plant_geo, first_po_id):
+    """supplier_items, purchase_orders and material_inventory rows for materials."""
+    items, po_rows, stock_rows = [], [], []
+    for term in terms:
+        key = (term["material_id"], term["plant"])
+        daily = use[key].mean()
+        item = material_item(rng, term["supplier_id"], term, daily * term["interval"])
+        days = due_days(rng, term)
+        orders = order_quantities(days, item, use[key], term["interval"])
+        item["weekly_capacity"] = math.ceil(weekly_peak(orders) * rng.uniform(*MATERIAL_CAPACITY_ROOM))
+        items.append(item)
+        for day, qty in orders:
+            due = date_at(day)
+            ordered = due - pd.Timedelta(days=term["lead"])
+            po_rows.append((ordered.date(), item["supplier_id"], item["item_id"], "material", item["to_site"],
+                            due.date(), qty, item["unit_price"], order_status(ordered, due)))
+        first_usable = min(d for d in days if d >= 0) + 1
+        buffer = rng.uniform(*MATERIAL_BUFFER_DAYS["fresh" if term["fresh"] else "other"]) * daily
+        on_hand = max(0, math.ceil(use[key][:first_usable].sum() + buffer))
+        stock_rows.append((AS_OF.date(), term["material_id"], term["plant"], on_hand))
+    approved_items = list(zip(terms, items))
+    for packer in suppliers[~suppliers.approved].itertuples():
+        nearby = [(t, i) for t, i in approved_items if plant_geo[t["plant"]] == packer.geo]
+        listed = min(UNAPPROVED_ITEMS_PER_PACKER, len(nearby))
+        for n in sorted(rng.choice(len(nearby), size=listed, replace=False)):
+            term, approved = nearby[n]
+            item = material_item(rng, packer.supplier_id, term, use[term["material_id"], term["plant"]].mean()
+                                 * term["interval"])
+            item["weekly_capacity"] = max(approved["weekly_capacity"], item["moq"])
+            items.append(item)
+    stock = pd.DataFrame(stock_rows, columns=["as_of", "material_id", "plant_id", "on_hand"])
+    return pd.DataFrame(items), order_table(po_rows, first_po_id), stock
+
+
+def material_tables(rng, skus, sites, tables):
+    """materials, bom and material_inventory, with material rows appended to the three supplier tables."""
+    materials, bom = build_bom(rng, skus)
+    use = material_use(tables["production_schedule"], bom)
+    plant_geo = dict(zip(sites.site_id, sites.geo))
+    suppliers = build_suppliers(rng, "MT", "material", APPROVED_MATERIAL_SUPPLIERS_PER_GEO,
+                                UNAPPROVED_MATERIAL_SUPPLIERS_PER_GEO)
+    terms = material_terms(rng, materials, use, suppliers, plant_geo)
+    items, orders, stock = build_material_supply(rng, terms, use, suppliers, plant_geo,
+                                                 first_po_id=len(tables["purchase_orders"]) + 1)
+    appended = {name: pd.concat([tables[name], rows], ignore_index=True)
+                for name, rows in [("suppliers", suppliers), ("supplier_items", items),
+                                   ("purchase_orders", orders)]}
+    return appended | {"materials": materials, "bom": bom, "material_inventory": stock}
 
 
 def sha256(path):
@@ -658,6 +863,7 @@ def main():
     }
     tables["inventory_position"] = inventory_position(rng, tables["policy_cover"])
     tables |= capacity_tables(np.random.default_rng([args.seed, 5]), skus, lanes, demand)
+    tables |= material_tables(np.random.default_rng([args.seed, 6]), skus, sites, tables)
     manifest = {"company": COMPANY, "version": VERSION, "seed": args.seed, "skus": args.skus, "files": {}}
     for name, df in tables.items():
         path = out / f"{name}.csv"

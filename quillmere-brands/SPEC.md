@@ -94,9 +94,43 @@ They use their own random stream (`[seed, 5]`), so the eight older files are byt
   (open: placed in the last 14 days), plus `planned` orders not placed yet. `due_date` is order date plus lead time.
   `weekly_capacity` counts by ISO week of the due date.
 
-**Placeholders:** every number in these tables is invented: shift hours, line counts, changeover times, rates, frozen
-days, minimum batches, cycle lengths, buffers, prices, MOQs, order multiples, supplier lead times, capacities and
-change notice days. None is fitted from data yet.
+## Materials and bill of materials (v0.5)
+
+An order change can stop a production run, and a slot move can leave a run without materials. These tables make both
+visible. They use a third random stream (`[seed, 6]`).
+
+- **Bill of materials.** One level, 3 to 5 rows per SKU: one to three ingredients (kg), one shared shipping case and one
+  printed pack of its own. `qty_per_unit` is per unit of the SKU. Materials cost 38% to 57% of the SKU's unit cost.
+  Ingredients and cases are shared within a vertical. Printed packs belong to one SKU.
+- **Suppliers.** `supplier_type` is `material`. Each geo has three approved suppliers and one that is not approved. The
+  unapproved ones list prices but have no orders. Fresh plants buy only in their own geo. Ambient plants import about a
+  quarter of their materials, with a lead time of 28 to 39 days.
+- **One order table for both kinds of item.** `item_type` is `sku` (contract packer to CDC) or `material` (material
+  supplier to plant), and `item_id` is the SKU or the material.
+- **Timing.** A slot takes its materials on its start day. A delivery can be used from the day after its `due_date`.
+- **Orders.** Fresh ingredients keep for 6 to 14 days, so they are ordered every third of shelf life. Everything else is
+  ordered every 7 or 14 days. Orders due in the 8 weeks cover what the schedule needs. Received orders follow average
+  use, because there is no past schedule.
+- **Plant stock.** `material_inventory.csv` holds what is needed until the first delivery, plus a seeded buffer (under a
+  day for fresh ingredients, up to 8 days for the rest).
+
+What a change does, one change at a time with everything else as planned:
+
+| Change | Seed 42 | Seed 7 |
+|---|---|---|
+| None: slots with all their materials | 2,634 of 2,636 | 1,937 of 1,938 |
+| Slot moved 7 days earlier is itself short | 240 of 2,304 | 340 of 1,694 |
+| Placed material order 7 days late leaves a slot short | 169 of 198 | 143 of 165 |
+| Placed material order cut by half leaves a slot short | 140 of 198 | 103 of 165 |
+
+No fresh ingredient passes its shelf life in the unchanged plan, used first in, first out.
+
+**Left out on purpose:** semi-finished goods and multi-level bills, scrap and yield loss, substitute materials, and lanes
+for materials (the supplier's lead time covers transport).
+
+**Placeholders:** every number in the v0.5 tables is invented: shift hours, line counts, changeover times, rates, frozen
+days, minimum batches, cycle lengths, buffers, prices, MOQs, order multiples, supplier lead times, capacities,
+change notice days, material costs, quantities per unit and material shelf lives. None is fitted from data yet.
 
 ## Output tables (`data/`, about 40 MB, not committed)
 
@@ -118,10 +152,13 @@ change notice days. None is fitted from data yet.
 | suppliers.csv | supplier | geo, supplier_type, approved, contact_email, change_notice_days |
 | supplier_items.csv | supplier × item × site | item_type, unit_price, moq, order_multiple, lead_time_days, weekly_capacity |
 | purchase_orders.csv | order | supplier_id, item_id, item_type, to_site, order_date, due_date, qty, unit_price, status |
+| materials.csv | material | material_type, unit, unit_cost, shelf_life_days |
+| bom.csv | sku × material | qty_per_unit |
+| material_inventory.csv | material × plant | as_of, on_hand |
 | manifest.json | run | company, version, seed, row counts, SHA-256 per file |
 
 Default run: 23 sites, 60 SKUs, 39 lanes, 985,500 demand rows, 900 inventory positions, 2,636 production slots,
-308 shipments and 404 purchase orders. It takes about 8 seconds on a small 2-core server. Under 1 second of that is the
+308 shipments, 78 materials and 4,553 purchase orders (404 for finished goods, 4,149 for materials). It takes about 8 seconds on a small 2-core server. Under 1 second of that is the
 v0.5 tables.
 
 ## Known gaps
@@ -131,7 +168,8 @@ v0.5 tables.
   life (seed 42). Seed 7 has 24 such pairs. This comes from v0.4. It is left alone because fixing it would change the
   older files.
 - **A week is long for fresh goods.** If every planned slot moves 7 days later, every perishable pair at seed 42 runs
-  out. Rules for fresh plants need shorter moves to see both outcomes.
+  out. Rules for fresh plants need shorter moves to see both outcomes. Late material orders are similar: 108 of 126
+  placed orders at fresh plants leave a slot short when they come a week late.
 - **The plan uses averages.** Stock checks use average demand and average lead times, not the variation around them.
 - **Work past the horizon is dropped.** A run that would finish after the 8 weeks is not in the schedule.
 

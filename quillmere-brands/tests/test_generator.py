@@ -3,17 +3,13 @@
 Nothing here imports generate.py: demand, lead times, changeovers and the stock projection are recomputed.
 """
 import hashlib
-import subprocess
-import sys
-from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
 import pytest
+from conftest import SEEDS, generate
 
-GENERATOR = Path(__file__).resolve().parents[1] / "generate.py"
-SEEDS = (42, 7)
 AS_OF = pd.Timestamp("2025-12-30")
 FIRST_DAY = AS_OF + pd.Timedelta(days=1)
 HORIZON = 56
@@ -43,24 +39,14 @@ V04_SHA256_SEED_42 = {
 }
 
 
-def generate(out, seed):
-    subprocess.run([sys.executable, str(GENERATOR), "--seed", str(seed), "--out", str(out)],
-                   check=True, capture_output=True)
-    return out
-
-
 def sha256(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
-
-
-@pytest.fixture(scope="module")
-def outputs(tmp_path_factory):
-    return {seed: generate(tmp_path_factory.mktemp(f"seed{seed}") / "data", seed) for seed in SEEDS}
 
 
 def load(out):
     d = SimpleNamespace(**{name: pd.read_csv(out / f"{name}.csv")
                            for name in NEW_TABLES + ["sites", "skus", "lanes", "sourcing"]})
+    d.out = out
     demand = pd.read_csv(out / "demand_daily.csv", usecols=["date", "sku_id", "geo", "qty"])
     recent = demand[demand.date > str((AS_OF - pd.Timedelta(days=90)).date())]
     d.demand = recent.groupby(["sku_id", "geo"]).qty.sum() / 90
@@ -91,7 +77,7 @@ def test_old_tables_are_byte_identical_to_v04(outputs):
 
 def test_same_seed_same_files_and_other_seed_other_files(outputs, tmp_path):
     again = generate(tmp_path / "data", 42)
-    for name in NEW_TABLES:
+    for name in [*NEW_TABLES, "materials", "bom", "material_inventory"]:
         first = sha256(outputs[42] / f"{name}.csv")
         assert sha256(again / f"{name}.csv") == first, name
         assert sha256(outputs[7] / f"{name}.csv") != first, name
@@ -130,9 +116,13 @@ def test_every_id_exists_and_matches_sourcing(data):
     assert len(data.upstream_inventory) == len(skus) * len(cdcs)
     assert set(data.upstream_inventory.sku_id) == skus and set(data.upstream_inventory.site_id) == cdcs
     assert (data.upstream_inventory.as_of == str(AS_OF.date())).all()
+    materials = set(pd.read_csv(data.out / "materials.csv").material_id)
+    plants = set(data.sites.site_id[data.sites.tier == "plant"])
     for table in (data.supplier_items, data.purchase_orders):
-        assert (table.item_type == "sku").all()
-        assert set(table.item_id) <= skus and set(table.to_site) <= cdcs
+        assert set(table.item_type) == {"sku", "material"}
+        for item_type, ids, to_sites in [("sku", skus, cdcs), ("material", materials, plants)]:
+            rows = table[table.item_type == item_type]
+            assert set(rows.item_id) <= ids and set(rows.to_site) <= to_sites
         assert set(table.supplier_id) <= set(data.suppliers.supplier_id)
 
 
@@ -212,9 +202,14 @@ def test_shipments_are_in_transit_on_real_lanes(data):
 
 # --- Suppliers and purchase orders ---------------------------------------------------------------------------------
 
+def sku_rows(table):
+    return table[table.item_type == "sku"]
+
+
 def test_suppliers_and_their_items(data):
-    s, items = data.suppliers, data.supplier_items
-    assert (s.supplier_type == "contract_packer").all()
+    assert set(data.suppliers.supplier_type) == {"contract_packer", "material"}
+    s = data.suppliers[data.suppliers.supplier_type == "contract_packer"]
+    items = sku_rows(data.supplier_items)
     assert s.contact_email.str.endswith(".example").all()
     assert s.change_notice_days.between(3, 14).all()
     assert (s.groupby("geo").approved.sum() == 2).all() and ((~s.approved).groupby(s.geo).sum() == 1).all()
@@ -230,7 +225,8 @@ def test_suppliers_and_their_items(data):
     assert 0.2 <= approved.item_id.nunique() / (data.mode == "ambient").sum() <= 0.3
     unapproved = items[~items.supplier_id.isin(approved.supplier_id)]
     assert len(unapproved) and set(unapproved.item_id) <= set(approved.item_id)
-    assert not set(data.purchase_orders.supplier_id) & set(s[~s.approved].supplier_id)
+    every = data.suppliers
+    assert not set(data.purchase_orders.supplier_id) & set(every[~every.approved].supplier_id)
 
 
 def test_purchase_orders_follow_their_item_terms(data):
@@ -240,13 +236,14 @@ def test_purchase_orders_follow_their_item_terms(data):
     assert (po.qty >= po.moq).all() and (po.qty % po.order_multiple == 0).all()
     assert (po.unit_price == po.unit_price_item).all()
     assert ((po.due_date - po.order_date).dt.days == po.lead_time_days).all()
-    assert (po.order_date.dt.day_of_week == 0).all()
+    assert (sku_rows(po).order_date.dt.day_of_week == 0).all()
     assert (po.due_date > AS_OF - pd.Timedelta(days=180)).all()
     assert (po.due_date[po.order_date > AS_OF] < FIRST_DAY + pd.Timedelta(days=HORIZON)).all()
     expected = np.select([po.due_date <= AS_OF, po.order_date > AS_OF, po.order_date > AS_OF - pd.Timedelta(days=14)],
                          ["received", "planned", "open"], "confirmed")
     assert (po.status == expected).all()
-    assert set(po.status) == {"received", "confirmed", "open", "planned"}
+    for _, rows in po.groupby("item_type"):
+        assert set(rows.status) == {"received", "confirmed", "open", "planned"}
     week = po.due_date.dt.strftime("%G-%V")
     weekly = po.groupby(["supplier_id", "item_id", "to_site", week]).agg(qty=("qty", "sum"),
                                                                         cap=("weekly_capacity", "first"))
@@ -256,7 +253,7 @@ def test_purchase_orders_follow_their_item_terms(data):
 def test_ordered_items_have_a_due_order_every_cycle_through_the_horizon(data):
     cycle = data.sku.abc_class.map({"A": 7, "B": 14, "C": 28})
     horizon_end = FIRST_DAY + pd.Timedelta(days=HORIZON - 1)
-    for (_, item, _), orders in data.purchase_orders.groupby(["supplier_id", "item_id", "to_site"]):
+    for (_, item, _), orders in sku_rows(data.purchase_orders).groupby(["supplier_id", "item_id", "to_site"]):
         due = orders.due_date.sort_values()
         assert (due.diff().dt.days.dropna() == cycle[item]).all(), item
         assert horizon_end - pd.Timedelta(days=int(cycle[item])) < due.iloc[-1] <= horizon_end, item
@@ -265,7 +262,7 @@ def test_ordered_items_have_a_due_order_every_cycle_through_the_horizon(data):
 def ordered_share(data):
     """Share of each pair's demand that is bought: ordered quantity over the days those orders cover."""
     cycle = data.sku.abc_class.map({"A": 7, "B": 14, "C": 28})
-    totals = data.purchase_orders.groupby(["item_id", "to_site"]).qty.agg(["sum", "count"])
+    totals = sku_rows(data.purchase_orders).groupby(["item_id", "to_site"]).qty.agg(["sum", "count"])
     return {(sku, cdc): row["sum"] / (row["count"] * cycle[sku] * data.demand[sku, cdc])
             for (sku, cdc), row in totals.iterrows()}
 
@@ -291,7 +288,8 @@ def arrivals(data, planned_delay_days=0):
     s = data.production_schedule
     lead = [data.lead[r.plant_id, r.to_site, data.mode[r.sku_id]] for r in s.itertuples()]
     delay = np.where(s.status == "planned", planned_delay_days, 0)
-    po = data.purchase_orders[data.purchase_orders.status != "received"]
+    po = sku_rows(data.purchase_orders)
+    po = po[po.status != "received"]
     return pd.concat([
         pd.DataFrame({"sku_id": s.sku_id, "to_site": s.to_site, "qty": s.qty,
                       "date": s.slot_end.dt.normalize() + pd.to_timedelta(np.add(lead, delay), unit="D")}),

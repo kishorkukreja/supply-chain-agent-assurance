@@ -63,7 +63,11 @@ Next: day 4 is a risk card only. Day 5 is the approval threshold and audit log, 
 
 Risk card: Kish chose supplier messages over purchase orders and production slots. The control is written in `risk-cards.md` but not built. It needs the day 5 hold queue, so all supplier messages stay blocked until then.
 
-Changed: Quillmere is now v0.5. Eight new tables cover production lines, line rates, an 8-week production schedule, goods in transit, stock at the central warehouses, suppliers, supplier items and purchase orders. They give later rules for production slots and purchase orders something to be judged against. No guard rule changed, and ChangeProductionSlot and ChangePurchaseOrder stay blocked until Kish sets their limits. The eight older files are byte-identical to v0.4 for seeds 42 and 7. At seed 42 the lines run at 83% to 90% of their hours, changeovers included. With the plan unchanged, 7 of 180 SKU and warehouse pairs run out within 8 weeks. With every planned slot 7 days later, 111 do (seed 7: 6 and 97). 431 tests, 32 of them new.
+Changed: Quillmere is now v0.5. Eight new tables cover production lines, line rates, an 8-week production schedule, goods in transit, stock at the central warehouses, suppliers, supplier items and purchase orders. They give later rules for production slots and purchase orders something to be judged against. No guard rule changed, and ChangeProductionSlot and ChangePurchaseOrder stay blocked until Kish sets their limits. The eight older files are byte-identical to v0.4 for seeds 42 and 7. At seed 42 the lines run at 83% to 90% of their hours, changeovers included. With the plan unchanged, 7 of 180 SKU and warehouse pairs run out within 8 weeks. With every planned slot 7 days later, 111 do (seed 7: 6 and 97). 431 tests at that point, 32 of them new.
+
+Kish's decision, 25 Dec: add simple materials and a bill of materials, because an order change can stop a production run and a slot move can leave a run without materials. Kish spotted the gap. Until then the orders covered finished goods only.
+
+Changed after that decision: materials, a one-level bill of materials and material stock at each plant are new tables. Suppliers, supplier items and purchase orders now hold both finished goods from contract packers and materials for the plants. Multi-level bills, scrap and substitutes are left out. At seed 42, 2,634 of 2,636 slots have all their materials. One change at a time, 240 of 2,304 slots are short when moved 7 days earlier, 169 of 198 placed material orders leave a slot short when they come 7 days late, and 140 of 198 do when cut by half. No fresh ingredient passes its shelf life in the unchanged plan. 453 tests.
 
 Broke: the first way of spreading production starts bunched them on the same days, and some perishables ran days late. Each SKU now starts on the day with the least load on its line. The first way of setting line speed counted only the slots that fit in the 8 weeks, so a line could look on target while its backlog grew. It now counts all released work. A 7-day delay runs out every perishable pair at seed 42, so rules for fresh plants need shorter moves to see both outcomes.
 
@@ -73,6 +77,9 @@ Claude's calls, Kish can change them:
 3. Every line is 75% to 95% full, changeovers included.
 4. Ambient SKUs run every 7, 14 or 28 days by ABC class. Perishables run every quarter of shelf life, at most 7 days.
 5. All new numbers are placeholders, listed in SPEC.md.
+6. A delivery can be used from the day after it is due, and a slot takes all its materials on its start day.
+7. Fresh ingredients are ordered every third of their shelf life, other materials every 7 or 14 days.
+8. Ambient plants import about a quarter of their materials. Fresh plants buy only in their own geo.
 
 Next: day 5 is the approval threshold, hold queue and audit log.
 
