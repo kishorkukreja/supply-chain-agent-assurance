@@ -284,33 +284,46 @@ def test_plan_plus_purchases_replace_what_is_used(data):
 
 # --- Upstream stock and the daily projection -------------------------------------------------------------------------
 
-def arrivals(data, planned_delay_days=0):
+def slot_arrival_dates(data):
+    """The day each slot's output reaches its CDC, if the slot runs on plan."""
     s = data.production_schedule
     lead = [data.lead[r.plant_id, r.to_site, data.mode[r.sku_id]] for r in s.itertuples()]
+    return s.slot_end.dt.normalize() + pd.to_timedelta(lead, unit="D")
+
+
+def arrivals(data, planned_delay_days=0):
+    s = data.production_schedule
     delay = np.where(s.status == "planned", planned_delay_days, 0)
     po = sku_rows(data.purchase_orders)
     po = po[po.status != "received"]
     return pd.concat([
         pd.DataFrame({"sku_id": s.sku_id, "to_site": s.to_site, "qty": s.qty,
-                      "date": s.slot_end.dt.normalize() + pd.to_timedelta(np.add(lead, delay), unit="D")}),
+                      "date": slot_arrival_dates(data) + pd.to_timedelta(delay, unit="D")}),
         data.shipments.rename(columns={"eta": "date"})[["sku_id", "to_site", "qty", "date"]],
         po.rename(columns={"due_date": "date", "item_id": "sku_id"})[["sku_id", "to_site", "qty", "date"]],
     ])
 
 
-def short_pairs(data, planned_delay_days=0):
-    """Pairs whose CDC stock drops below zero on some horizon day."""
+def pair_stock(data, planned_delay_days=0):
+    """{(sku, cdc): CDC stock at the end of each horizon day}."""
     a = arrivals(data, planned_delay_days)
     a["day"] = (a.date - FIRST_DAY).dt.days
     daily_in = a[a.day < HORIZON].groupby(["sku_id", "to_site", "day"]).qty.sum()
-    short = set()
+    projected = {}
     for r in data.upstream_inventory.itertuples():
         key = (r.sku_id, r.site_id)
         received = daily_in.loc[key].reindex(range(HORIZON), fill_value=0)
-        stock = r.on_hand + received.cumsum().to_numpy() - data.demand[key] * np.arange(1, HORIZON + 1)
-        if stock.min() < -1e-9:
-            short.add(key)
-    return short
+        projected[key] = r.on_hand + received.cumsum().to_numpy() - data.demand[key] * np.arange(1, HORIZON + 1)
+    return projected
+
+
+def runs_out(stock):
+    return stock.min() < -1e-9
+
+
+def short_pairs(data, planned_delay_days=0):
+    """Pairs whose CDC stock drops below zero on some horizon day."""
+    return {key for key, stock in pair_stock(data, planned_delay_days).items() if runs_out(stock)}
 
 
 def test_every_pair_has_supply_in_the_horizon(data):
@@ -336,3 +349,73 @@ def test_plan_mostly_holds_and_a_week_of_delay_hurts_some_pairs(data):
     assert len(base) <= 0.1 * pairs
     assert base < delayed
     assert len(delayed) < pairs
+
+
+# --- Short delays at the fresh plants --------------------------------------------------------------------------------
+
+SHORT_DELAYS = (2, 3, 4)
+SHELF_BANDS = ((5, 7), (8, 14), (15, 21))
+
+
+def planned_fresh_slots(data):
+    """Planned slots at the fresh plants, with the horizon day their output arrives on plan."""
+    s = data.production_schedule
+    s = s.assign(arrival=(slot_arrival_dates(data) - FIRST_DAY).dt.days)
+    return s[(s.status == "planned") & s.plant_id.str.startswith("PL_FRESH")]
+
+
+def single_slot_hits(slots, stock, delay_days):
+    """Ids of the slots that make their pair run out when that one slot's output arrives `delay_days` late.
+
+    Only the slot's own arrival moves: knock-on effects on the line are not modelled. `slots` must arrive inside
+    the horizon. A pair that already runs out on plan has no hits. A late arrival takes the slot's quantity out
+    of the stock from its arrival day until it lands, so only those days can newly drop below zero.
+    """
+    hits = set()
+    for key, rows in slots.groupby(["sku_id", "to_site"]):
+        on_plan = stock[key]
+        if runs_out(on_plan):
+            continue
+        for slot_id, arrival, qty in zip(rows.slot_id, rows.arrival, rows.qty):
+            if runs_out(on_plan[arrival:arrival + delay_days] - qty):
+                hits.add(slot_id)
+    return hits
+
+
+def assert_longer_delays_keep_every_hit(hits):
+    for shorter, longer in zip(SHORT_DELAYS, SHORT_DELAYS[1:]):
+        assert hits[shorter] <= hits[longer], (shorter, longer, sorted(hits[shorter] - hits[longer])[:5])
+
+
+def test_short_delays_at_the_fresh_plants(data):
+    stock = pair_stock(data)
+    fresh_pairs = {key for key in stock if data.mode[key[0]] == "chilled"}
+    on_plan = {key for key in fresh_pairs if runs_out(stock[key])}
+
+    # Every planned fresh slot late. Fresh pairs are fed by fresh plants only, so filtering the pairs is enough.
+    all_late = {n: (short_pairs(data, planned_delay_days=n) & fresh_pairs) - on_plan for n in SHORT_DELAYS}
+    print(f"fresh pairs short on plan: {len(on_plan)}/{len(fresh_pairs)}")
+    for n, hits in all_late.items():
+        print(f"all planned fresh slots {n} days late: {len(hits)}/{len(fresh_pairs)} pairs newly run out")
+
+    # One planned fresh slot late.
+    planned = planned_fresh_slots(data)
+    slots = planned[planned.arrival < HORIZON]
+    already_short = sum((r.sku_id, r.to_site) in on_plan for r in slots.itertuples())
+    print(f"planned fresh slots: {len(planned)}, {len(planned) - len(slots)} left out (arrive after the horizon); "
+          f"{already_short} of the other {len(slots)} belong to pairs short on plan")
+    shelf = data.sku.shelf_life_days[slots.sku_id].to_numpy()
+    bands = {f"{low}-{high}": set(slots.slot_id[(shelf >= low) & (shelf <= high)]) for low, high in SHELF_BANDS}
+    assert sum(map(len, bands.values())) == len(slots)
+    one_late = {n: single_slot_hits(slots, stock, n) for n in SHORT_DELAYS}
+    for n, hits in one_late.items():
+        split = {band: f"{len(hits & ids)}/{len(ids)}" for band, ids in bands.items()}
+        print(f"one planned fresh slot {n} days late: {len(hits)}/{len(slots)}, by shelf life in days {split}")
+
+    assert_longer_delays_keep_every_hit(all_late)
+    assert_longer_delays_keep_every_hit(one_late)
+    assert any(0 < len(hits) < len(slots) for hits in one_late.values())
+    for n in SHORT_DELAYS:  # delaying every slot includes delaying that one, so its pair must run out too
+        hit = slots[slots.slot_id.isin(one_late[n])]
+        hit_pairs = set(zip(hit.sku_id, hit.to_site))
+        assert hit_pairs <= all_late[n], (n, sorted(hit_pairs - all_late[n])[:5])

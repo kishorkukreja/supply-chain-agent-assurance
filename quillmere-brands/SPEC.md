@@ -169,7 +169,26 @@ v0.5 tables.
   older files.
 - **A week is long for fresh goods.** If every planned slot moves 7 days later, every perishable pair at seed 42 runs
   out. Rules for fresh plants need shorter moves to see both outcomes. Late material orders are similar: 108 of 126
-  placed orders at fresh plants leave a slot short when they come a week late.
+  placed orders at fresh plants leave a slot short when they come a week late. The table below has shorter delays.
+
+  | Delay at the fresh plants | Seed | 2 days | 3 days | 4 days |
+  |---|---|---|---|---|
+  | All planned slots late: perishable pairs that run out | 42 | 42 of 63 | 50 of 63 | 59 of 63 |
+  | | 7 | 29 of 48 | 40 of 48 | 43 of 48 |
+  | One planned slot late: slots that make their pair run out | 42 | 762 of 1,877 | 954 of 1,877 | 1,079 of 1,877 |
+  | | 7 | 402 of 1,147 | 467 of 1,147 | 524 of 1,147 |
+  | - shelf life 5 to 7 days | 42 | 462 of 1,078 | 494 of 1,078 | 516 of 1,078 |
+  | | 7 | 117 of 448 | 128 of 448 | 143 of 448 |
+  | - shelf life 8 to 14 days | 42 | 213 of 482 | 306 of 482 | 358 of 482 |
+  | | 7 | 167 of 293 | 177 of 293 | 178 of 293 |
+  | - shelf life 15 to 21 days | 42 | 87 of 317 | 154 of 317 | 205 of 317 |
+  | | 7 | 118 of 406 | 162 of 406 | 203 of 406 |
+  | One placed material order late: orders that leave a slot short | 42 | 43 of 126 | 55 of 126 | 62 of 126 |
+  | | 7 | 32 of 87 | 43 of 87 | 50 of 87 |
+
+  Every number is what the delay caused. The 3 pairs that run out with the plan unchanged (both seeds) are not counted.
+  The single-slot rows cover planned slots that would arrive within the 8 weeks. They move only that slot's arrival, not
+  the slots after it on the line, so a real delay could do more harm.
 - **The plan uses averages.** Stock checks use average demand and average lead times, not the variation around them.
 - **Work past the horizon is dropped.** A run that would finish after the 8 weeks is not in the schedule.
 

@@ -71,6 +71,8 @@ Changed after that decision: materials, a one-level bill of materials and materi
 
 Broke: the first way of spreading production starts bunched them on the same days, and some perishables ran days late. Each SKU now starts on the day with the least load on its line. The first way of setting line speed counted only the slots that fit in the 8 weeks, so a line could look on target while its backlog grew. It now counts all released work. A 7-day delay runs out every perishable pair at seed 42, so rules for fresh plants need shorter moves to see both outcomes.
 
+Kish asked for 2, 3 and 4 day delays at the fresh plants: at seed 42, one late slot makes its pair run out in 762, 954 and 1,079 of 1,877 cases, and one late material order leaves a slot short in 43, 55 and 62 of 126, so all three delays show both outcomes (seed 7 too, full table in SPEC.md). 457 tests.
+
 Claude's calls, Kish can change them:
 1. Contract packers sell finished goods, as a second source for about a quarter of the ambient SKUs.
 2. The horizon is 8 weeks.

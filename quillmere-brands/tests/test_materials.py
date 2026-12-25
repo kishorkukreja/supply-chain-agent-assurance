@@ -212,23 +212,29 @@ def test_pulling_a_slot_a_week_earlier_leaves_some_short(data):
     report("slot 7 days earlier is short", pulled_forward_hits(data))
 
 
-def disrupted_order_hits(data, change):
-    """[(plant, any slot newly short)] for every placed material order, changing that order alone."""
+def disrupted_order_hits(data, change, at=lambda plant: True):
+    """{po_id: (plant, any slot newly short)} for every placed material order, changing that order alone.
+
+    `at` picks the plants whose orders are tried.
+    """
     stock = opening_stock(data)
     base = short_slots(data.use, stock, deliveries(data.orders))
     by_key = {key: rows for key, rows in data.use.groupby(["material_id", "plant_id"], sort=False)}
     orders = {key: rows for key, rows in data.orders.groupby(["item_id", "to_site"])}
-    hits = []
-    for r in data.orders[data.orders.status.isin(["confirmed", "open"])].itertuples():
+    hits = {}
+    placed = data.orders[data.orders.status.isin(["confirmed", "open"]) & data.orders.to_site.map(at)]
+    for r in placed.itertuples():
         key = (r.item_id, r.to_site)
         changed = orders[key].copy()
         change(changed, r.Index)
-        hits.append((r.to_site, bool(short_slots(by_key[key], stock, deliveries(changed)) - base)))
+        hits[r.po_id] = (r.to_site, bool(short_slots(by_key[key], stock, deliveries(changed)) - base))
     return hits
 
 
-def delay_a_week(orders, row):
-    orders.loc[row, "due_day"] += 7
+def delay_by(days):
+    def change(orders, row):
+        orders.loc[row, "due_day"] += days
+    return change
 
 
 def cut_in_half(orders, row):
@@ -237,11 +243,22 @@ def cut_in_half(orders, row):
 
 
 def test_delaying_a_placed_order_hurts_some_plans(data):
-    report("placed order 7 days late", disrupted_order_hits(data, delay_a_week))
+    report("placed order 7 days late", list(disrupted_order_hits(data, delay_by(7)).values()))
 
 
 def test_halving_a_placed_order_hurts_some_plans(data):
-    report("placed order halved", disrupted_order_hits(data, cut_in_half))
+    report("placed order halved", list(disrupted_order_hits(data, cut_in_half).values()))
+
+
+def test_short_delays_of_one_placed_order_to_a_fresh_plant(data):
+    delays = (2, 3, 4)
+    tried = {n: disrupted_order_hits(data, delay_by(n), at=is_fresh) for n in delays}
+    hits = {n: {po_id for po_id, (_, short) in orders.items() if short} for n, orders in tried.items()}
+    for n in delays:
+        print(f"one placed fresh-plant order {n} days late: {len(hits[n])}/{len(tried[n])}")
+    for shorter, longer in zip(delays, delays[1:]):
+        assert hits[shorter] <= hits[longer], (shorter, longer, sorted(hits[shorter] - hits[longer])[:5])
+    assert any(0 < len(hits[n]) < len(tried[n]) for n in delays)
 
 
 # --- Shelf life ------------------------------------------------------------------------------------------------------
