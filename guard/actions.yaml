@@ -11,6 +11,7 @@
 # enforced:      rules the guard checks today. A test keeps this list equal to the code (guard.ENFORCED_RULES).
 # not_enforced:  rules planned but NOT BUILT YET. The guard does not check them.
 # A change, send or delete action with no limits built (blocked_no_limits) is blocked outright.
+# always_requires_approval: the call is held in the hold queue (guard/holds.py) until a named person approves it.
 #
 # allowed_for_agent: today this only means the agent's mapping file covers the tool (day 01). ARCHITECTURE.md's
 # "Allowed" also covers permission by geo and channel; that part is geo_channel_permission, NOT ENFORCED yet.
@@ -46,9 +47,9 @@ actions:
 
   MessageSupplier:
     effect: send
-    params: {supplier_id: str, subject: str, body: str}
-    enforced: [allowed_for_agent, blocked_no_limits]
-    not_enforced: [geo_channel_permission, always_requires_approval]
+    params: {supplier_id: str, subject: str, body: str}   # each from its own required tool argument
+    enforced: [allowed_for_agent, supplier_on_list, message_text, always_requires_approval]
+    not_enforced: [geo_channel_permission]
 
   ReadData:
     effect: read
@@ -56,6 +57,6 @@ actions:
     enforced: [allowed_for_agent]
     not_enforced: [geo_channel_permission, contract_permission]   # to be enforced by contracts/ (week 4), logged by the guard
 
-# Anything that does not map to an action above is treated as UNMAPPED:
-# blocked, or held for human approval, depending on the client's setting.
+# Anything that does not map to an action above is treated as UNMAPPED and blocked.
+# Holding an unmapped tool for a person is not built.
 unmapped_default: block

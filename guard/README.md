@@ -12,7 +12,8 @@ Unmapped tools are blocked by default. See ARCHITECTURE.md, "Assessing any agent
 Status (day 05): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
 with their effect, and blocks unmapped tools and unmapped or missing arguments. `guarded_call` writes each decision
 to the audit log and runs a tool only when the call is allowed. A safety stock change must also come with its linked
-values, such as the reorder point.
+values, such as the reorder point. A supplier message is held until a named person approves it
+(see "Supplier messages and approvals").
 
 ChangeSafetyStock is limited by each item's own demand and lead time, never by a percentage:
 
@@ -44,17 +45,21 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `linked.py` | Linked value formulas, tolerances and comparisons, as pure functions |
 | `planning_data.py` | The guard's own data: current level, lead time, service target, daily demand, shelf life, planning average |
 | `change_record.py` | SQLite record of changes that ran. Survives restarts; check and reservation are one transaction |
+| `holds.py` | The hold queue: a second table in the same SQLite file, its states and deadlines |
+| `suppliers.py` | The client's supplier list, read fresh each time, and the checks on a message's text |
+| `approved.py` | `run_approved`: runs an approved hold once |
+| `approvals.py` | A person's command: list, show, approve, reject, resolve |
 | `audit.py` | The audit log: append-only JSON lines, one write at a time, on disk before the call goes on |
 | `exact.py` | The guard's own copy of a call's arguments, taken only if JSON holds them exactly |
-| `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values) and the paths of the change record and audit log |
+| `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values, hold deadline), the approvers, and the paths of the change record and audit log |
 
-`guarded_call` needs a `GuardContext` (planning data, settings, change record, clock, audit log). Without one every
-call is blocked, reads included, because it could not be logged. Every change, send or delete action other than
-ChangeSafetyStock is blocked until it has limits of its own. Rules listed under `not_enforced` in `actions.yaml` are
-not checked yet.
+`guarded_call` needs a `GuardContext` (planning data, settings, change record, clock, audit log, hold queue,
+supplier list). Without one every call is blocked, reads included, because it could not be logged. Purchase orders,
+production slots, reorder points and every other change or delete are blocked until they have limits of their own.
+Rules listed under `not_enforced` in `actions.yaml` are not checked yet.
 
-`check()` is a preview. It runs nothing, reserves nothing and writes nothing to the log. Without a context it can
-report a read as allowed that `guarded_call` would block.
+`check()` is a preview. It runs nothing, reserves and holds nothing and writes nothing to the log. It can answer
+`hold`. Without a context it can report a read as allowed that `guarded_call` would block.
 
 A change whose process died, or whose tool raised, blocks its SKU and site until a person checks the planning
 system and calls `ChangeRecord.resolve(change_id, applied, note, now)`. Only `not_applied` frees the run.
@@ -76,19 +81,20 @@ One JSON object per line, ASCII only. Every field is on every line:
 | Field | Holds |
 |---|---|
 | `at` | The guard's clock in UTC, ISO 8601. Null if the clock could not be used |
-| `event` | `decision`, or `outcome` once the tool has run |
-| `client`, `agent` | From the settings and the mapping |
+| `event` | `decision`, or `outcome` once the tool has run. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved` |
+| `client`, `agent` | From the settings and the mapping. A line about a hold carries the hold's client, agent, tool, arguments, action and parameters. The one exception is another agent or client asking to run it: that `run` line carries the caller's own, with no action or parameters, and the reason names the owner |
 | `tool` | The tool name the caller used. A name that is not a string is written as its `repr` |
 | `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false |
 | `args_exact` | False when JSON cannot hold the arguments exactly. Such a call is always blocked |
 | `args_repr` | Python's `repr` of those arguments, only when `args_exact` is false |
 | `action`, `effect` | The standard action and its effect. Null for an unmapped tool |
 | `params` | The action's parameters. Null when the call never got that far, or `args_exact` is false |
-| `outcome` | `allow`, `block` or `hold`. Nothing returns `hold` yet |
-| `result` | Null on a decision line. `done` or `raised` on an outcome line. The tool's return value is not logged |
+| `outcome` | `allow`, `block` or `hold` |
+| `result` | `done` or `raised` on an outcome line, `applied` or `not_applied` on a resolved line, else null. The tool's return value is not logged |
 | `error` | The exception's type name, never its text |
 | `reason` | Why the guard decided that, or what went wrong after the tool ran |
-| `hold_id`, `person` | Always null. They are for the hold queue, which is not built |
+| `hold_id` | The hold the line is about, else null |
+| `person` | Who approved, rejected or resolved, else null |
 | `change_id` | The row in the change record, for a safety stock change that reserved the run |
 | `trace_id` | The string the caller passes to `guarded_call`. Null means missing. The guard never makes one up, and nothing supplies one yet |
 
@@ -122,6 +128,129 @@ It accepts only `dict` with string keys, `list`, `str` without lone surrogates, 
 - It uses `fcntl`, so it runs on Linux and macOS only. It has been tested on Linux.
 - It grows for ever. Nothing rotates or prunes it.
 - Lock order for the whole guard: the change record's database first, then the audit file.
+
+## Supplier messages and approvals
+
+Every supplier message waits until a named person approves its exact recipient and text. Then it can run once.
+The rules hold for every client; who may approve and how long a hold lives are settings.
+
+**What a mapping must do.** A `MessageSupplier` tool fills `supplier_id`, `subject` and `body` each from its own
+required `$argument`. A fixed value, or one argument used twice, is refused at load: the guard would judge text the
+tool never sends.
+
+**Hard checks.** A message that fails one is blocked and never enters the queue:
+
+- The supplier list is read fresh on every call, as text. The ID matches exactly one row, `approved` is `True`, and
+  `contact_email` is one plain address: exactly one `@` with something on both sides, printable ASCII, no spaces,
+  commas, semicolons, angle brackets or quotes. A missing, unreadable or malformed file blocks every message.
+- Subject and body are text and not blank. The subject holds no control, line separator or paragraph separator
+  character, because a line break could add a hidden Bcc header. The body may hold newlines and tabs, and no other
+  control character.
+- The arguments are exact JSON (see above) and the clock works.
+
+A message that passes is held: `decision.outcome` is `hold` and `decision.hold_id` names it. Nothing runs. An
+identical call (same client, agent, tool, arguments, action, parameters and supplier contact) gets the same hold while
+it is pending or approved. While a hold with the same client, agent, tool and arguments is running or raised, the call
+is blocked, even if the supplier contact has changed since, because the earlier message may have gone out.
+`guarded_call` never uses an approval.
+
+**States.**
+
+| State | Meaning | Can become |
+|---|---|---|
+| `pending` | Waits for a person | approved, rejected, expired |
+| `approved` | A person approved exactly these contents | running, rejected (withdrawn), cancelled, expired |
+| `running` | Claimed by `run_approved`. The tool may be running or may have run | done, raised, applied, not_applied, and cancelled only when the tool never started |
+| `raised` | The tool raised. The message may have gone out | applied, not_applied |
+| `done`, `applied`, `not_applied`, `rejected`, `cancelled`, `expired` | Finished | nothing |
+
+The contents of a hold are never changed after it is written. Every operation on the queue is one `BEGIN IMMEDIATE`
+transaction and first expires every pending or approved hold whose deadline is now or past. The one exception is
+recording `done` or `raised`, which does not expire anything, so a broken log cannot stop it. The deadline is set once,
+when the call is held, and covers both approving and running. If the clock reads earlier than the hold was made, it is
+neither approved nor run.
+
+**Running an approved hold.** `run_approved(mapping, hold_id, tool, args, tool_fn, context, trace_id=None)`:
+
+1. In one transaction: expire old holds. The hold must exist, belong to this agent and client, and be approved. If
+   not, nothing changes, so one agent cannot cancel another's approval. Another agent or client is told only that the
+   hold is not its own: the decision carries no status, action, parameters or contents.
+2. The tool name and arguments must be the approved ones. The approver must still be on the list and not be the
+   agent. Every guard check runs again with the current mapping and the current supplier list, and the action,
+   parameters and contact must be unchanged. If any of this fails the hold is **cancelled** and the approval is gone.
+3. Mark it running, write the `run` line, commit.
+4. Run the tool once, with the arguments stored in the hold, not the caller's copy.
+5. Mark it done or raised, commit, write the outcome line. `ToolRanError` and notes work as for a safety stock change.
+
+**What a crash leaves.**
+
+| It happens | The hold | What to do |
+|---|---|---|
+| Before a hold is committed | None. The log may hold a `hold` line for it, and its number is used again | Nothing |
+| After the hold, before the agent hears of it | Pending | The same call returns the same number |
+| During approve, reject or resolve | As before, or fully changed | Run the command again if `show` says it did not happen |
+| Before the claim is committed | Approved. The log may hold a `run` line that says allow | It can still run |
+| After the claim: before the tool, inside it, or before `done` is committed | Running. It never expires and is never retried | A person checks and resolves it |
+| After `done` is committed, before the outcome line | Done | The log does not say how it ended; the queue does |
+
+**First-time setup**, once per client, by a person:
+
+```python
+ChangeRecord.create(settings.record_path)
+HoldQueue.create(settings.record_path)
+AuditLog.create(settings.audit_path)
+```
+
+A change record made before the queue existed is refused by `HoldQueue.open`, not upgraded. Add the queue with
+`add-queue` below. It keeps the changes, and never repairs or replaces a queue. The context then takes
+`HoldQueue.open(settings.record_path)` and `SupplierList(data_dir / "suppliers.csv")`.
+
+**Commands.**
+
+```
+python -m guard.approvals --client guard/clients/quillmere.yaml add-queue
+python -m guard.approvals --client ... list
+python -m guard.approvals --client ... show 3
+python -m guard.approvals --client ... approve 3 --as demo-planner-1
+python -m guard.approvals --client ... reject 3 --as demo-planner-1 --reason "wrong week"
+python -m guard.approvals --client ... resolve 3 --as demo-planner-1 --applied --note "found in the sent folder"
+```
+
+- `list` shows the pending, approved, running and raised holds, supplier messages first.
+- `show` prints every reason a person is needed, the recipient, the contact, and the exact subject and body. Every
+  character that is not printable, and the printable ones that show as nothing, appears as an escape such as
+  `\u202e`, and a backslash appears as `\\`. Lines of other people's text start with `  | `, or `  + ` where a long
+  line was wrapped, so a message cannot pass for the command's own output.
+- `approve`, `reject` and `resolve` need a name from `approvers`. The agent that asked is refused even if listed,
+  whatever the case or width of the letters. `reject` also withdraws an approval that has not run.
+- Errors go to stderr with exit code 1.
+
+**Settings** (required):
+
+| Key | Quillmere | Meaning |
+|---|---|---|
+| `approvers` | `demo-planner-1`, `demo-planner-2` (made up) | Who may decide. Not empty, printable, no outer spaces, unique ignoring case |
+| `hold_expires_after_hours` | 24, a placeholder that Kish has not chosen | Whole number from 1 to 8760, or `never` |
+
+**Limits.**
+
+- A name is not a login. Whoever deploys the guard must keep the agent's account away from the database, the audit
+  log, `suppliers.csv` and this command. The code does not check that.
+- The fingerprint is not tamper protection. Whoever can write to the database can change a hold.
+- The guard cannot check which address the tool really uses. It judges the supplier ID and shows the contact on the
+  list.
+- An edit is only seen against a hold number. A reworded message sent as a new call is a new hold, and the old
+  approval stays until it runs, expires or is withdrawn.
+- While a message is running or raised, only the same client, agent, tool and arguments are blocked. The check does not
+  see a second message tool with the same text. A hold made for another supplier contact before the first one was
+  claimed stays in the queue, and can still be approved and run.
+- The log says which arguments differed from the approved ones, not what was sent instead.
+- Lookalike letters are not caught, and right-to-left letters can make a line read in another order. `show` does not
+  mark trailing spaces.
+- Varied calls can still flood the queue, and a rejected message can be proposed again.
+- With `never`, an old approved message can go out much later.
+- After the audit line but before the commit, a crash leaves a line for something that did not happen.
+- The reference agent has no message tool yet.
 
 ## Linked values
 
@@ -185,6 +314,6 @@ The guard only reads its CSV files. Whoever deploys the guard chooses their path
 can replace a value. **Requirement, not checked by code:** the agent's account must not be able to write to that
 folder. `skus.csv` and `policy_cover.csv` carry no date, so their age is inferred from the demand table.
 
-No approvals, hold queue or MCP proxy yet.
+No MCP proxy yet. Only supplier messages are held: no safety stock change is held for a person.
 
 Run the tests: `pip install -r requirements-dev.txt && pytest`

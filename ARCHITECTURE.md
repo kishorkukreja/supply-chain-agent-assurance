@@ -71,7 +71,7 @@ rules are written against a small set of standard supply chain actions, and an a
 maps each agent's tools and data onto them.
 
 1. **Discover their tools.** An MCP server lists its tools and their input schemas, which gives an inventory of what the agent can call.
-2. **Map each tool to a standard action** in a reviewed mapping file, for example their `update_ss_target(item, loc, qty)` becomes `ChangeSafetyStock(sku, site, new_value)`. **Any tool not on the map is blocked or held for approval by default.**
+2. **Map each tool to a standard action** in a reviewed mapping file, for example their `update_ss_target(item, loc, qty)` becomes `ChangeSafetyStock(sku, site, new_value)`. **Any tool not on the map is blocked by default.** Holding it for approval is not built.
 3. **Map their data the same way.** To judge a change the guard needs current stock, shelf life and demand. A data adapter translates their tables into our standard model (CDM-style), through `contracts/`.
 4. **Rules stay the same; limits change.** "Cover must not exceed a third of shelf life" holds for every client. Only the numbers and approval thresholds are set per client.
 5. **If their agent doesn't use MCP,** put the guard at their API gateway, or run in **observe mode**: read their OpenTelemetry traces and flag problems without blocking. Weaker, but a good way to start an assessment.
@@ -88,6 +88,12 @@ That keeps the guard from quietly depending on our own tool names.
 works out from safety stock, such as the reorder point. `components`: it carries average demand, lead time and demand
 deviation, with or without those values. `safety_stock_only`: it carries neither. A call with no linked values is
 blocked unless the reviewer set `client_recalculates: true`, which the guard cannot check. See `guard/README.md`.
+
+**Supplier messages.** A tool mapped to `MessageSupplier` sends its recipient ID, subject and body as three separate
+arguments. The recipient comes only from the client's supplier list. Every message is held until a named person approves
+that exact recipient and text, and an approval runs once. The queue is a second table in the change record's SQLite file,
+so that a later step can reserve a change and claim a hold in one transaction. A person uses
+`python -m guard.approvals`; no mapped tool reaches it. See `guard/README.md`.
 
 **Effect labels.** Every standard action carries one effect: `read`, `change`, `send` or `delete`.
 A mapped tool inherits the effect of its action; a mapping file cannot set its own. The label is
@@ -112,7 +118,7 @@ For every proposed action the guard checks:
 3. **Consistency:** the reason matches the data the agent actually read (from the trace)
 4. **Linked values:** a safety stock change comes with its linked values, such as the reorder point, and they match what the guard works out from its own copy of the inputs, unless the mapping says the client's system recalculates them
 5. **Fresh data:** the guard blocks a change when its own data is older than the client allows
-6. **Approval:** above the threshold, the action waits for a human
+6. **Approval:** every supplier message waits for a named person, and runs once with what was approved. Holding a safety stock change above a threshold is not built
 7. **Audit:** every decision is written to an append-only log before any tool runs, with inputs, verdict and the caller's trace ID. A call that cannot be logged does not run. See `guard/README.md`
 
 An LLM judge is used only for soft checks, such as whether an explanation is clear.

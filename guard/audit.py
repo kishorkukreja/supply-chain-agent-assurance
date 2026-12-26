@@ -3,8 +3,8 @@
 The log is only ever added to by this code, and a missing log is never replaced with a new one. It is not tamper-proof:
 anyone who can write to the file can edit it, and there is no hash chain. It uses fcntl, so it needs Linux or macOS.
 
-Lock order for the whole guard: the change record's database first, then the audit file. guard.py writes a change's
-line while it holds the database's write lock, so nothing may ask for the database while it holds the file's lock.
+Lock order for the whole guard: the change record's database first, then the audit file. The guard writes a change's or
+a hold's line while it holds the database's write lock, so nothing may ask for the database while it holds the file's lock.
 """
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ import fcntl
 import json
 import os
 import stat
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +28,22 @@ class ToolRanError(AuditError):
         super().__init__(message)
         self.decision = decision
         self.result = result
+
+
+def entry(
+    *, at: datetime | None, event: str, client: str, agent: str, tool: str, outcome: str, reason: str,
+    args: Any = None, args_exact: bool = True, args_repr: str | None = None, action: str | None = None,
+    params: dict | None = None, effect: str | None = None, result: str | None = None, error: str | None = None,
+    hold_id: int | None = None, change_id: int | None = None, person: str | None = None, trace_id: object = None,
+) -> dict:
+    """One line of the log: every line has the same fields, in this order."""
+    return {
+        "at": None if at is None else at.isoformat(), "event": event, "client": client, "agent": agent, "tool": tool,
+        "args": args, "args_exact": args_exact, "args_repr": args_repr, "action": action, "params": params,
+        "effect": effect, "outcome": outcome, "result": result, "error": error, "reason": reason, "hold_id": hold_id,
+        "change_id": change_id, "person": person,
+        "trace_id": trace_id if isinstance(trace_id, str) and trace_id else None,
+    }
 
 
 class AuditLog:

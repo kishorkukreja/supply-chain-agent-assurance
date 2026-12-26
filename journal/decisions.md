@@ -20,6 +20,7 @@ in `guard/README.md`.
 | Should a person approve raises on the 12 Ecom perishable pairs whose service floor is more than they sell in their whole shelf life? The hold queue on day 5 would make this possible | Day 3 |
 | Does [rstack](https://github.com/michaelshimeles/rstack) help this project, or distract from week 1? | 23 Dec |
 | What limits should changes to production slots and purchase orders have? Both stay blocked until Kish decides | Day 4 |
+| What happens to a supplier message nobody answers: it expires after 24 hours, after 3 days, or never? Quillmere uses 24 hours as a placeholder | Day 5 |
 
 ## Day 0, 21 to 23 Dec 2026: setting up the project
 
@@ -181,11 +182,16 @@ The choices on linked values and the reference copy were made on the evening of 
 
 - The limits for production slots and purchase orders.
 
-## Day 5, 26 Dec 2026: the audit log
+## Day 5, 26 Dec 2026: the audit log and the message queue
 
-Part 1 of 3. The hold queue and the labels on safety stock changes are not built yet.
+Parts 1 and 2 of 3. The labels on safety stock changes are not built yet.
 
-**Claude's calls**
+**Kish decided**
+
+- Nothing new in part 2. It builds the control on the day 4 card: a person approves the exact recipient and text, any
+  edit after that cancels the approval, and the recipient comes only from the client's supplier list.
+
+**Claude's calls, part 1: the audit log**
 
 - Reads need a context now. A call that cannot be logged does not run, and that includes a read.
 - A missing or unwritable log stops every call. The guard never creates a new one by itself.
@@ -204,6 +210,30 @@ Part 1 of 3. The hold queue and the labels on safety stock changes are not built
 **Replaced or rejected**
 
 - Reads running with no context, the behaviour since day 1.
+
+**Claude's calls, part 2: the message queue**
+
+- One SQLite file for the change record and the queue, so a later step can reserve a change and claim a hold in one
+  transaction. An old record is upgraded only when a person runs `add-queue`.
+- One deadline, set when the call is held. It covers both approving and running.
+- A person can withdraw an approval that has not run, with `reject`.
+- A person closes a hold that was left running or raised, with `resolve`, as applied or not applied.
+- An identical call gets the same hold while it is pending or approved. While a hold is running or raised, a call with
+  the same client, agent, tool and arguments is blocked, even if the supplier contact has changed.
+- A message subject may hold no control, line separator or paragraph separator character.
+- An approved hold runs the arguments stored in it, not the ones the caller passes.
+- The wrong agent or client changes nothing, so one agent cannot cancel another's approval. It learns nothing about the
+  hold either, and its audit line carries its own name and arguments.
+- The approver is checked again when the hold runs.
+- The supplier list is read fresh on every call.
+- 24 hours is a placeholder for the deadline. Kish has not chosen.
+- A hold also stores the action's effect, because every audit line names it.
+- Recording that the tool ran does not expire other holds or write a line, so a broken log cannot stop it.
+- Only a change of state writes a line. A refused approve, reject or resolve writes none.
+
+**Replaced or rejected, part 2**
+
+- Every supplier message blocked, the behaviour until now. Each one that passes the checks is now held.
 
 ## Working rules
 

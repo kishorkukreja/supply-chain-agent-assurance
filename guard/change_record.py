@@ -10,15 +10,17 @@ Lifecycle of a row:
 A started row whose process died, or a raised row, blocks its SKU and site in every run until a person
 resolves it, because nobody knows the current level. Only not_applied rows leave the run free.
 An unreadable, corrupt or missing record raises RecordError, and the guard blocks: it never starts afresh.
+
+The hold queue (guard/holds.py) is another table in the same file, so a hold and a change can share one transaction().
 """
 from __future__ import annotations
 
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Callable, Iterator, Literal
 
 SCHEMA_VERSION = "1"
 SCHEMA = """
@@ -75,7 +77,7 @@ class ChangeRecord:
         record = cls(path)
         if not record.path.is_file():
             raise RecordError(f"change record {record.path} is missing; refusing to start a new one silently")
-        with record._connect() as conn:
+        with Connection(record.path) as conn:
             if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
                 raise RecordError(f"change record {record.path} failed its integrity check")
             version = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
@@ -86,7 +88,7 @@ class ChangeRecord:
         return record
 
     def state(self, sku: str, site: str, run: str, level_as_of: date) -> RecordState:
-        with self._connect() as conn:
+        with Connection(self.path) as conn:
             return _state(conn, sku, site, run, level_as_of)
 
     def reserve(
@@ -98,25 +100,18 @@ class ChangeRecord:
 
         `log(verdict, change_id)` is called before the commit. If it raises, the row is rolled back.
         """
-        with self._connect() as conn:
-            try:
-                conn.execute("BEGIN IMMEDIATE")
-                verdict = decide(_state(conn, sku, site, run, level_as_of))
-                change_id = None
-                if verdict.allowed:
-                    cursor = conn.execute(
-                        "INSERT INTO changes (sku, site, run_id, old_value, new_value, status, started_at, tool)"
-                        " VALUES (?, ?, ?, ?, ?, 'started', ?, ?)",
-                        (sku, site, run, verdict.old_value, verdict.new_value, _utc(now), tool),
-                    )
-                    change_id = cursor.lastrowid
-                if log is not None:
-                    log(verdict, change_id)
-                conn.execute("COMMIT")
-            except BaseException:
-                if conn.in_transaction:
-                    conn.execute("ROLLBACK")
-                raise
+        with transaction(self.path) as conn:
+            verdict = decide(_state(conn, sku, site, run, level_as_of))
+            change_id = None
+            if verdict.allowed:
+                cursor = conn.execute(
+                    "INSERT INTO changes (sku, site, run_id, old_value, new_value, status, started_at, tool)"
+                    " VALUES (?, ?, ?, ?, ?, 'started', ?, ?)",
+                    (sku, site, run, verdict.old_value, verdict.new_value, utc(now), tool),
+                )
+                change_id = cursor.lastrowid
+            if log is not None:
+                log(verdict, change_id)
         return verdict, change_id
 
     def finish(self, change_id: int, status: Literal["done", "raised"], now: datetime) -> None:
@@ -132,19 +127,16 @@ class ChangeRecord:
 
     def _update(self, change_id: int, from_statuses: tuple[str, ...], status: str, now: datetime, note: str | None) -> None:
         marks = ", ".join("?" for _ in from_statuses)
-        with self._connect() as conn:
+        with Connection(self.path) as conn:
             cursor = conn.execute(
                 f"UPDATE changes SET status = ?, finished_at = ?, note = COALESCE(?, note) WHERE id = ? AND status IN ({marks})",
-                (status, _utc(now), note, change_id, *from_statuses),
+                (status, utc(now), note, change_id, *from_statuses),
             )
             if cursor.rowcount != 1:
                 raise RecordError(f"change #{change_id} is not {' or '.join(from_statuses)}; cannot mark it {status}")
 
-    def _connect(self):
-        return _Connection(self.path)
 
-
-class _Connection:
+class Connection:
     """One SQLite connection per operation (safe across threads and processes). Every SQLite error becomes RecordError."""
 
     def __init__(self, path: Path):
@@ -164,7 +156,24 @@ class _Connection:
             raise RecordError(f"change record {self.path} is unreadable: {exc}") from exc
 
 
-def _utc(now: datetime) -> str:
+@contextmanager
+def transaction(path: Path) -> Iterator[sqlite3.Connection]:
+    """One write transaction on the record file. BEGIN IMMEDIATE, then COMMIT, or ROLLBACK on any exception.
+
+    BEGIN IMMEDIATE takes the write lock before anything is read, so two callers cannot both act on the same state.
+    """
+    with Connection(path) as conn:
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            yield conn
+            conn.execute("COMMIT")
+        except BaseException:
+            if conn.in_transaction:
+                conn.execute("ROLLBACK")
+            raise
+
+
+def utc(now: datetime) -> str:
     """Times are stored in UTC so that text order is time order."""
     return now.astimezone(timezone.utc).isoformat()
 

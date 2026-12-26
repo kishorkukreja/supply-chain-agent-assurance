@@ -81,8 +81,6 @@ NO_LIMIT_TOOLS = {
                  {"po": "PO1", "sku": SKU, "q": 10, "d": "2027-01-01", "r": "x"}),
     "move_slot": ("{action: ChangeProductionSlot, params: {plant: $p, sku: $sku, slot_start: $t, qty: $q, reason: $r}}",
                   {"p": "PL1", "sku": SKU, "t": "2027-01-01T00:00", "q": 10, "r": "x"}),
-    "email_supplier": ("{action: MessageSupplier, params: {supplier_id: $s, subject: $sub, body: $b}}",
-                       {"s": "SUP1", "sub": "hi", "b": "x"}),
 }
 
 

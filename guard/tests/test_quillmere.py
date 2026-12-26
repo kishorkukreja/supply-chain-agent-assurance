@@ -15,12 +15,15 @@ import pytest
 
 from guard.audit import AuditLog
 from guard.change_record import ChangeRecord
-from guard.guard import GUARD_DIR, GuardContext, item_band
+from guard.guard import GUARD_DIR, GuardContext, Outcome, guarded_call, item_band
+from guard.holds import HoldQueue
 from guard.limits import judge_change
 from guard.linked import linked_value
 from guard.planning_data import load_planning_data
 from guard.settings import REPO_DIR, load_settings
+from guard.suppliers import SupplierList
 from guard.tests.helpers import UTC, Clock, FakeTool, propose
+from guard.tests.message_helpers import TOOL, message, message_mapping
 
 QUILLMERE_SETTINGS = GUARD_DIR / "clients" / "quillmere.yaml"
 
@@ -94,7 +97,8 @@ def quillmere_context(data, tmp_path, now):
     settings = replace(load_settings(QUILLMERE_SETTINGS), record_path=tmp_path / "changes.sqlite",
                        audit_path=tmp_path / "audit.jsonl")
     return GuardContext(data, settings, ChangeRecord.create(settings.record_path), Clock(now),
-                        AuditLog.create(settings.audit_path))
+                        AuditLog.create(settings.audit_path), HoldQueue.create(settings.record_path),
+                        SupplierList(tmp_path / "suppliers.csv"))
 
 
 def clashes(b):
@@ -170,3 +174,17 @@ def test_real_pair_with_the_files_reorder_point(quillmere, quillmere_dir, tmp_pa
         assert not blocked.allowed and "does not match" in blocked.reason and tool.calls == []
     allowed, tool = propose(ctx, level, sku=row.sku_id, site=row.site_id, reorder_point=reorder_point)
     assert allowed.allowed and len(tool.calls) == 1, allowed.reason
+
+
+# --- Day 05: messages against the generated supplier list -----------------------------------------------------------
+
+
+def test_messages_are_judged_against_the_generated_supplier_list(quillmere, quillmere_dir, tmp_path):
+    ctx = quillmere_context(quillmere, tmp_path, AFTER_DATA)
+    ctx = replace(ctx, suppliers=SupplierList(quillmere_dir / "suppliers.csv"))
+    rows = pd.read_csv(quillmere_dir / "suppliers.csv", dtype=str)
+    mapping, tool = message_mapping(tmp_path), FakeTool()
+    for row in rows.itertuples():
+        decision, _ = guarded_call(mapping, TOOL, message(supplier=row.supplier_id), tool, ctx)
+        assert decision.outcome is (Outcome.HOLD if row.approved == "True" else Outcome.BLOCK), decision.reason
+    assert (rows.approved == "True").any() and (rows.approved != "True").any() and tool.calls == []

@@ -10,8 +10,11 @@ from guard.linked import LINKED_FORMULAS, LINKED_VALUES
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
-        "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values"}
+        "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values",
+        "approvers", "hold_expires_after_hours"}
 NO_LIMIT = "no_limit"
+NEVER = "never"
+MAX_HOLD_HOURS = 8760  # one year
 
 
 class SettingsError(ValueError):
@@ -30,6 +33,8 @@ class ClientSettings:
     channel_space_days: dict[str, int | None]  # None: the channel has no space limit
     max_data_age_days: int
     linked_values: dict[str, str]  # linked value name -> formula in guard/linked.py
+    approvers: tuple[str, ...]  # the people who may approve, reject and resolve holds
+    hold_expires_after_hours: int | None  # None: a hold never expires
     channel_interval_days: dict[str, int] = field(default_factory=dict)
 
     def interval_for(self, channel: str) -> int:
@@ -78,6 +83,8 @@ def load_settings(path: Path) -> ClientSettings:
         },
         max_data_age_days=_positive_int(path, "max_data_age_days", doc["max_data_age_days"]),
         linked_values=linked,
+        approvers=_approvers(path, doc["approvers"]),
+        hold_expires_after_hours=_hold_hours(path, doc["hold_expires_after_hours"]),
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
     )
 
@@ -97,6 +104,26 @@ def _linked_values(path: Path, value: object) -> dict[str, str]:
         if formula not in LINKED_FORMULAS:
             raise SettingsError(f"{path}: linked_values.{name} has formula {formula!r}; use one of {list(LINKED_FORMULAS)}")
     return dict(value)
+
+
+def _approvers(path: Path, value: object) -> tuple[str, ...]:
+    if not isinstance(value, list) or not value:
+        raise SettingsError(f"{path}: approvers must be a non-empty list of names")
+    for name in value:
+        if not isinstance(name, str) or not name or not name.isprintable() or name != name.strip():
+            raise SettingsError(f"{path}: approvers must be printable names without spaces around them, got {name!r}")
+    if len({name.casefold() for name in value}) != len(value):
+        raise SettingsError(f"{path}: approvers lists a name twice (case is ignored)")
+    return tuple(value)
+
+
+def _hold_hours(path: Path, value: object) -> int | None:
+    if value == NEVER:
+        return None
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_HOLD_HOURS:
+        raise SettingsError(f"{path}: hold_expires_after_hours must be a whole number from 1 to {MAX_HOLD_HOURS}, or "
+                            f"the word {NEVER}; got {value!r}")
+    return value
 
 
 def _positive_int(path: Path, key: str, value: object, minimum: int = 1) -> int:

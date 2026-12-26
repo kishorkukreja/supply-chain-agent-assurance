@@ -10,13 +10,20 @@ import numpy as np
 import pandas as pd
 
 from guard.audit import AuditError, AuditLog
-from guard.change_record import ChangeRecord
+from guard.change_record import ChangeRecord, RecordError
 from guard.guard import ACTIONS_FILE, GUARD_DIR, GuardContext, guarded_call, item_band, load_actions, load_mapping
+from guard.holds import HoldQueue
 from guard.limits import whole_units
 from guard.planning_data import Item, PlanningData
 from guard.settings import ClientSettings
+from guard.suppliers import SupplierList
 
 UTC = timezone.utc
+APPROVERS = ("demo-planner-1", "demo-planner-2")
+SUPPLIERS_CSV = ("supplier_id,approved,contact_email\n"
+                 "SUP1,True,planning@sup1.example\n"
+                 "SUP2,True,planning@sup2.example\n"
+                 "SUP9,False,planning@sup9.example\n")
 DATA_END = date(2026, 12, 20)
 DEC_2026 = datetime(2026, 12, 23, 9, 0, tzinfo=UTC)
 SKU, SITE = "SKU1", "SITE1"
@@ -29,11 +36,13 @@ def steady_demand(seed: int = 7, days: int = 365, mean: float = 10.0) -> np.ndar
 
 
 def settings(record_path: Path, interval: int = 7, channels: dict | None = None, history_days: int = 365,
-             space: dict | None = None, linked: dict | None = None) -> ClientSettings:
+             space: dict | None = None, linked: dict | None = None, approvers: tuple[str, ...] = APPROVERS,
+             hold_hours: int | None = 24) -> ClientSettings:
     space = {"RETAIL": None, "ECOM": None, "QCOM": None} if space is None else space
     return ClientSettings("test-client", interval, "calendar_month", history_days, Path(record_path),
                           audit_path=Path(record_path).with_name("audit.jsonl"), shelf_life_divisor=3, channel_space_days=space, max_data_age_days=31,
                           linked_values=dict(linked or {"reorder_point": "lead_time"}),
+                          approvers=approvers, hold_expires_after_hours=hold_hours,
                           channel_interval_days=dict(channels or {}))
 
 
@@ -64,6 +73,22 @@ def audit_log(path: Path) -> AuditLog:
         return AuditLog.open(path)
 
 
+def hold_queue(path: Path) -> HoldQueue:
+    """Add the queue to the change record, or open it if it is there. Safe when two processes set up at once."""
+    try:
+        return HoldQueue.create(path)
+    except RecordError:
+        return HoldQueue.open(path)
+
+
+def supplier_list(folder: Path) -> SupplierList:
+    """A made-up supplier list, written only if the folder has none."""
+    path = Path(folder) / "suppliers.csv"
+    if not path.exists():
+        path.write_text(SUPPLIERS_CSV)
+    return SupplierList(path)
+
+
 def audit_lines(ctx: GuardContext) -> list[dict]:
     return [json.loads(line) for line in ctx.audit.path.read_text(encoding="ascii").splitlines()]
 
@@ -88,7 +113,7 @@ def context(tmp_path: Path, *items: Item, clock: Clock | None = None, data: Plan
         record = ChangeRecord.open(path) if path.exists() else ChangeRecord.create(path)
     client = settings(path, interval, channels, space=space)
     return GuardContext(data or planning(*(items or (item(),))), client, record, clock or Clock(),
-                        audit_log(client.audit_path))
+                        audit_log(client.audit_path), hold_queue(record.path), supplier_list(tmp_path))
 
 
 def right_reorder_point(value, avg: float | None = AVG, lead: float | None = LEAD) -> int:

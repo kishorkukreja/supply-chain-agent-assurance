@@ -169,7 +169,7 @@ def four_value_context(tmp_path) -> GuardContext:
     """A made-up client that uses all four linked values."""
     ctx = context(tmp_path)
     client = settings(ctx.settings.record_path, linked=FOUR)
-    return GuardContext(ctx.data, client, ctx.record, ctx.clock, ctx.audit)
+    return GuardContext(ctx.data, client, ctx.record, ctx.clock, ctx.audit, ctx.holds, ctx.suppliers)
 
 
 def test_four_linked_values_right_set_passes(tmp_path):
@@ -319,6 +319,7 @@ GOOD = {
     "history_days": 365, "record_path": "r.sqlite", "audit_path": "r-audit.jsonl",
     "shelf_life_divisor": 3,
     "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31, "linked_values": FOUR,
+    "approvers": ["demo-planner-1"], "hold_expires_after_hours": 24,
 }
 
 

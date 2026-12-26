@@ -18,7 +18,7 @@
 
 agent: reference-safety-stock-agent
 mode: enforce            # day 01: only enforce is supported (observe comes later)
-unmapped_default: block  # day 01: only block is supported (hold comes with the approval queue)
+unmapped_default: block  # only block is supported: holding an unmapped tool is not built
 
 tools:
   get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}}
