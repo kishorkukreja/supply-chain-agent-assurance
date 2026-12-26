@@ -12,11 +12,16 @@ Day 03: a raise is also limited by the item's shelf life and its channel's space
 is blocked when the guard's own data is too old. It must also come with its linked values, such as the reorder
 point, and they must match (guard/linked.py), unless the mapping states that the client's system recalculates them.
 
-Every other change, send or delete action is blocked until it has limits of its own. Reads keep the day 01
-behaviour and need no context.
+Day 05: every guarded_call writes its decision to the audit log (guard/audit.py) before any tool runs, and what
+the tool did afterwards. With no context there is no log, so every call is blocked, reads included. A call is judged,
+logged and run from the guard's own copy of its arguments, and is blocked if JSON cannot hold them exactly
+(guard/exact.py).
+
+Every other change, send or delete action is blocked until it has limits of its own.
 """
 from __future__ import annotations
 
+import copy
 import re
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
@@ -27,7 +32,9 @@ from typing import Any, Callable
 import numpy as np
 import yaml
 
+from guard.audit import AuditError, AuditLog, ToolRanError
 from guard.change_record import ChangeRecord, RecordError, RecordState, Verdict
+from guard.exact import exact_copy
 from guard.limits import (
     cover_limit,
     data_age_problem,
@@ -61,12 +68,20 @@ SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "dema
                       "shelf_life_cover_cap", "channel_space_cap", "data_age_limit", "one_change_per_run",
                       "linked_values_match")
 
+NO_LOG_REASON = "no GuardContext was given, so there is no audit log to write to and the call is blocked"
+
 
 class Effect(str, Enum):
     READ = "read"
     CHANGE = "change"
     SEND = "send"
     DELETE = "delete"
+
+
+class Outcome(str, Enum):
+    ALLOW = "allow"
+    BLOCK = "block"
+    HOLD = "hold"  # a person has to approve first; nothing returns it yet
 
 
 class MappingError(ValueError):
@@ -112,12 +127,16 @@ class AgentMapping:
 
 @dataclass(frozen=True)
 class Decision:
-    allowed: bool
+    outcome: Outcome
     reason: str
     tool: str
     action: str | None = None
     effect: Effect | None = None
     params: dict[str, Any] | None = None
+
+    @property
+    def allowed(self) -> bool:
+        return self.outcome is Outcome.ALLOW
 
 
 # --- Loading -----------------------------------------------------------------------------------
@@ -307,12 +326,15 @@ def _arg_refs(value: Any) -> list[ArgRef]:
 
 @dataclass(frozen=True)
 class GuardContext:
-    """What the guard needs to judge a change: its own data, the client's settings, the change record, a clock."""
+    """What the guard needs to judge and log a call: its own data, the client's settings, the change record, a clock
+    and the audit log.
+    """
 
     data: PlanningData
     settings: ClientSettings
     record: ChangeRecord
     clock: Callable[[], datetime]  # must return a time zone aware datetime; injectable for tests
+    audit: AuditLog
 
 
 @dataclass(frozen=True)
@@ -358,13 +380,16 @@ def _clash_note(band: Band) -> str:
 
 
 def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: GuardContext | None = None) -> Decision:
-    """Judge a call without running it or reserving the run. guarded_call repeats the check atomically."""
-    decision = _translate(mapping, tool, args)
-    if not _needs_limits(decision):
+    """A preview of the verdict. It runs nothing, reserves nothing and is NOT written to the audit log.
+
+    Without a context it can still report a read as allowed, which guarded_call would block because it could not be
+    logged. guarded_call repeats the checks, and for a change repeats them atomically.
+    """
+    args, inexact = _own_args(args)
+    now, clock_problem = _read_clock(context)
+    decision, proposal = _judge(mapping, tool, args, inexact, context, now, clock_problem)
+    if proposal is None:
         return decision
-    proposal = _propose(mapping.tools[tool], decision, context)
-    if isinstance(proposal, str):
-        return _blocked(decision, proposal)
     try:
         state = context.record.state(proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
     except RecordError as err:
@@ -374,61 +399,258 @@ def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: Guard
 
 def guarded_call(
     mapping: AgentMapping, tool: str, args: dict[str, Any], tool_fn: Callable[..., Any],
-    context: GuardContext | None = None,
+    context: GuardContext | None = None, trace_id: str | None = None,
 ) -> tuple[Decision, Any]:
-    """Check the call, then run tool_fn(**args) only if it is allowed. A blocked call returns (decision, None).
+    """Check the call, log the decision, then run the tool only if it is allowed. A blocked call returns (decision, None).
 
-    For a limited change the check and the reservation of the run are one transaction in the change record.
-    If the tool raises, the change is marked raised and the error is raised again. If recording the outcome
+    The decision is in the audit log before the tool runs. If it cannot be written, the call is blocked. What the tool
+    did is logged afterwards. If that fails once the tool has returned, ToolRanError is raised: the tool DID run.
+    For a limited change the check, the reservation of the run and the log line are one transaction in the change
+    record. If the tool raises, the change is marked raised and the error is raised again. If recording the outcome
     fails, the change stays started (blocking until a person checks) and that error is raised.
     """
-    decision = _translate(mapping, tool, args)
+    args, inexact = _own_args(args)
+    now, clock_problem = _read_clock(context)
+    decision, proposal = _judge(mapping, tool, args, inexact, context, now, clock_problem)
+    if context is None:
+        return (_blocked(decision, NO_LOG_REASON) if decision.allowed else decision), None
+    trail = _Trail(context, mapping.agent, args, inexact is None, trace_id)
+    change_id = None
+    if proposal is None:
+        try:
+            trail.write(decision, now)
+        except AuditError as err:
+            return _unlogged(decision, err), None
+    else:
+        decision, change_id = _reserve(context, proposal, decision, trail)
     if not decision.allowed:
         return decision, None
-    if not _needs_limits(decision):
-        return decision, tool_fn(**args)
-    proposal = _propose(mapping.tools[tool], decision, context)
-    if isinstance(proposal, str):
-        return _blocked(decision, proposal), None
+    return decision, _run(tool_fn, args, decision, change_id, context, trail)
+
+
+def _reserve(
+    context: GuardContext, proposal: _Proposal, decision: Decision, trail: _Trail,
+) -> tuple[Decision, int | None]:
+    """Judge against the change record, log the verdict and reserve the run, in one transaction.
+
+    The line is written before the commit, so if it cannot be written the row is rolled back and the run is not used.
+    """
+    written: tuple[Decision, int | None] | None = None  # what reached the log
+
+    def log(verdict: Verdict, change_id: int | None) -> None:
+        nonlocal written
+        judged = _with_verdict(decision, verdict)
+        trail.write(judged, proposal.now, change_id=change_id)
+        written = judged, change_id
+
     try:
         verdict, change_id = context.record.reserve(
             proposal.sku, proposal.site, proposal.run, context.data.level_as_of,
-            lambda state: _decide(proposal, state), tool, proposal.now,
+            lambda state: _decide(proposal, state), decision.tool, proposal.now, log,
         )
+    except AuditError as err:
+        return _unlogged(decision, err), None
     except RecordError as err:
-        return _blocked(decision, f"the change record cannot be trusted, so the change is blocked: {err}"), None
-    decision = _with_verdict(decision, verdict)
-    if not verdict.allowed:
-        return decision, None
+        blocked = _blocked(decision, f"the change record cannot be trusted, so the change is blocked: {err}")
+        if written is None:
+            unused_id = None
+        elif written[0].allowed:  # the commit failed after a line that allows the change: the log must not stop there
+            unused_id = written[1]
+            blocked = _blocked(blocked, f"{blocked.reason}; change #{unused_id} was not committed, so the line that "
+                                        "allowed it does not stand")
+        else:
+            return blocked, None
+        try:
+            trail.write(blocked, proposal.now, change_id=unused_id)
+        except AuditError as log_err:
+            return _unlogged(decision, log_err), None
+        return blocked, None
+    return _with_verdict(decision, verdict), change_id
+
+
+def _run(
+    tool_fn: Callable[..., Any], args: dict[str, Any], decision: Decision, change_id: int | None,
+    context: GuardContext, trail: _Trail,
+) -> Any:
+    """Run an allowed call, then record how it went. The tool gets its own copy, so it cannot alter what is logged."""
+    sent = copy.deepcopy(args)
     try:
-        result = tool_fn(**args)
+        result = tool_fn(**sent)
     except BaseException as err:
+        _record_raised(err, decision, change_id, context, trail)
+        raise
+    _record_done(result, decision, change_id, context, trail)
+    return result
+
+
+def _record_raised(
+    error: BaseException, decision: Decision, change_id: int | None, context: GuardContext, trail: _Trail,
+) -> None:
+    """Never raises: the tool's own error is what the caller must see. Anything that fails is added to it as a note."""
+    if change_id is not None:
         try:
             context.record.finish(change_id, "raised", context.clock())
         except Exception as finish_err:
-            err.add_note(f"recording the failure of change #{change_id} also failed ({finish_err}); it stays started")
-        raise
-    context.record.finish(change_id, "done", context.clock())
-    return decision, result
+            error.add_note(f"recording the failure of change #{change_id} also failed ({finish_err}); it stays started")
+            decision = replace(decision, reason="the tool raised, and the change record could not be updated, so "
+                                                f"change #{change_id} stays started until a person checks")
+    try:
+        trail.write(decision, _read_clock(context)[0], event="outcome", change_id=change_id, result="raised",
+                    error=type(error).__name__)
+    except AuditError as log_err:
+        error.add_note(f"the outcome could not be written to the audit log ({log_err})")
+
+
+def _record_done(
+    result: Any, decision: Decision, change_id: int | None, context: GuardContext, trail: _Trail,
+) -> None:
+    finish_error = None
+    if change_id is not None:
+        try:
+            context.record.finish(change_id, "done", context.clock())
+        except Exception as err:
+            finish_error = err
+    line = decision
+    if finish_error is not None:
+        line = replace(decision, reason="the tool ran, but the change record could not be updated, so "
+                                        f"change #{change_id} stays started until a person checks")
+    try:
+        trail.write(line, _read_clock(context)[0], event="outcome", change_id=change_id, result="done",
+                    error=None if finish_error is None else type(finish_error).__name__)
+    except AuditError as log_err:
+        if finish_error is None:
+            message = f"tool {decision.tool!r} DID run, but its outcome could not be written to the audit log: {log_err}"
+            raise ToolRanError(message, decision, result) from log_err
+        finish_error.add_note(f"the tool DID run, and the audit log could not be written either ({log_err})")
+    if finish_error is not None:
+        raise finish_error
+
+
+@dataclass(frozen=True)
+class _Trail:
+    """Writes the audit lines of one call, holding what is the same on each of them."""
+
+    context: GuardContext
+    agent: str
+    args: Any  # the guard's own copy when exact, else what the caller sent
+    exact: bool
+    trace_id: object
+
+    def write(
+        self, decision: Decision, at: datetime | None, *, event: str = "decision", change_id: int | None = None,
+        result: str | None = None, error: str | None = None,
+    ) -> None:
+        self.context.audit.write({
+            "at": None if at is None else at.isoformat(),
+            "event": event,
+            "client": self.context.settings.client,
+            "agent": self.agent,
+            "tool": decision.tool,
+            "args": self.args if self.exact else None,
+            "args_exact": self.exact,
+            "args_repr": None if self.exact else _safe_repr(self.args),
+            "action": decision.action,
+            "params": decision.params if self.exact else None,
+            "effect": None if decision.effect is None else decision.effect.value,
+            "outcome": decision.outcome.value,
+            "result": result,
+            "error": error,
+            "reason": decision.reason,
+            "hold_id": None,
+            "change_id": change_id,
+            "person": None,
+            "trace_id": self.trace_id if isinstance(self.trace_id, str) and self.trace_id else None,
+        })
+
+
+def _own_args(args: object) -> tuple[Any, str | None]:
+    """The guard's own copy of the arguments and None, or the caller's object and why it can never be run."""
+    own, problem = exact_copy(args)
+    if problem is None:
+        return own, None
+    return args, f"the arguments cannot be stored exactly in JSON, so the call is blocked: {problem}"
+
+
+def _safe_repr(value: object) -> str:
+    try:
+        return repr(value)
+    except Exception as err:
+        return f"<repr failed: {type(err).__name__}>"
+
+
+def _tool_name(tool: object) -> str:
+    return tool if type(tool) is str else _safe_repr(tool)
+
+
+def _read_clock(context: GuardContext | None) -> tuple[datetime | None, str | None]:
+    """One reading of the guard's clock in UTC, or why there is none. Without a context there is no clock."""
+    if context is None:
+        return None, None
+    try:
+        now = context.clock()
+        if isinstance(now, datetime) and now.utcoffset() is not None:
+            return now.astimezone(timezone.utc), None
+        problem = f"it did not return a time zone aware datetime, but {now!r}"
+    except Exception as err:
+        problem = f"it raised {type(err).__name__}: {err}"
+    return None, f"the guard's clock cannot be used, so the call is blocked: {problem}"
+
+
+def _judge(
+    mapping: AgentMapping, tool: str, args: Any, inexact: str | None, context: GuardContext | None,
+    now: datetime | None, clock_problem: str | None,
+) -> tuple[Decision, _Proposal | None]:
+    """Every check that does not need the change record. A proposal comes back only for a change still to be judged.
+
+    Exactness is judged after the limit checks, so those keep their specific reasons. A check that cannot cope with
+    what was sent blocks the call instead of crashing, so it is still logged.
+    """
+    try:
+        decision, proposal = _judge_limits(mapping, tool, args, context, now, clock_problem)
+    except Exception as err:
+        reason = inexact or f"the guard could not judge this call ({type(err).__name__}), so it is blocked"
+        return Decision(Outcome.BLOCK, reason, _tool_name(tool)), None
+    if decision.allowed and inexact is not None:
+        return _blocked(decision, inexact), None
+    return decision, proposal
+
+
+def _judge_limits(
+    mapping: AgentMapping, tool: str, args: Any, context: GuardContext | None, now: datetime | None,
+    clock_problem: str | None,
+) -> tuple[Decision, _Proposal | None]:
+    decision = _translate(mapping, tool, args)
+    if decision.allowed and clock_problem is not None:
+        return _blocked(decision, clock_problem), None
+    if not _needs_limits(decision):
+        return decision, None
+    proposal = _propose(mapping.tools[tool], decision, context, now)
+    if isinstance(proposal, str):
+        return _blocked(decision, proposal), None
+    return decision, proposal
 
 
 def _translate(mapping: AgentMapping, tool: str, args: dict[str, Any]) -> Decision:
+    if type(tool) is not str:
+        name = _safe_repr(tool)
+        return Decision(Outcome.BLOCK, f"the tool name {name} is not a string, so it is blocked", name)
     tool_mapping = mapping.tools.get(tool)
     if tool_mapping is None:
-        return Decision(False, f"tool {tool!r} is not in the {mapping.agent} mapping; unmapped tools are blocked", tool)
+        reason = f"tool {tool!r} is not in the {mapping.agent} mapping; unmapped tools are blocked"
+        return Decision(Outcome.BLOCK, reason, tool)
     action, effect = tool_mapping.action.name, tool_mapping.action.effect
     if not isinstance(args, dict):
-        return Decision(False, f"tool {tool!r}: arguments must be a mapping", tool, action, effect)
-    uncovered = sorted(set(args) - set(tool_mapping.args))
+        return Decision(Outcome.BLOCK, f"tool {tool!r}: arguments must be a mapping", tool, action, effect)
+    uncovered = sorted(str(name) for name in set(args) - set(tool_mapping.args))
     if uncovered:
         reason = f"tool {tool!r} sent arguments the mapping does not cover: {', '.join(uncovered)}"
-        return Decision(False, reason, tool, action, effect)
+        return Decision(Outcome.BLOCK, reason, tool, action, effect)
     missing = sorted(name for name, optional in tool_mapping.args.items() if not optional and name not in args)
     if missing:
         reason = f"tool {tool!r} is missing required arguments: {', '.join(missing)}"
-        return Decision(False, reason, tool, action, effect)
+        return Decision(Outcome.BLOCK, reason, tool, action, effect)
     params = _fill(tool_mapping.params, args)
-    return Decision(True, f"tool {tool!r} maps to {action} ({effect.value})", tool, action, effect, params)
+    return Decision(Outcome.ALLOW, f"tool {tool!r} maps to {action} ({effect.value})", tool, action, effect, params)
 
 
 def _fill(template: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
@@ -459,7 +681,9 @@ def _needs_limits(decision: Decision) -> bool:
     return decision.allowed and decision.effect is not Effect.READ
 
 
-def _propose(tool: ToolMapping, decision: Decision, context: GuardContext | None) -> _Proposal | str:
+def _propose(
+    tool: ToolMapping, decision: Decision, context: GuardContext | None, now: datetime | None,
+) -> _Proposal | str:
     """Every check that does not need the change record. Returns the reason to block, or the proposal."""
     action, params = decision.action, decision.params
     if action not in ACTIONS_WITH_LIMITS:
@@ -467,11 +691,10 @@ def _propose(tool: ToolMapping, decision: Decision, context: GuardContext | None
     if context is None:
         return f"{action} needs the guard's planning data, client settings and change record; none were given, so it is blocked"
     try:
-        now = context.clock()
         run = run_id(now, context.settings.run_length)
-    except (ValueError, TypeError, AttributeError) as err:
-        return f"the guard's clock cannot place this call in a planning run: {err}"
-    today: date = now.astimezone(timezone.utc).date()
+    except ValueError as err:
+        return f"the guard cannot place this call in a planning run: {err}"
+    today: date = now.date()  # the reading is already in UTC
     data = context.data
     too_old = data_age_problem(today, data.history_end, data.level_as_of, context.settings.max_data_age_days)
     if too_old is not None:
@@ -551,8 +774,12 @@ def _decide(p: _Proposal, state: RecordState) -> Verdict:
 
 
 def _blocked(decision: Decision, reason: str) -> Decision:
-    return replace(decision, allowed=False, reason=reason)
+    return replace(decision, outcome=Outcome.BLOCK, reason=reason)
+
+
+def _unlogged(decision: Decision, error: AuditError) -> Decision:
+    return _blocked(decision, f"the audit log could not be written, so the call is blocked: {error}")
 
 
 def _with_verdict(decision: Decision, verdict: Verdict) -> Decision:
-    return replace(decision, allowed=verdict.allowed, reason=verdict.reason)
+    return replace(decision, outcome=Outcome.ALLOW if verdict.allowed else Outcome.BLOCK, reason=verdict.reason)

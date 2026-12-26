@@ -1,6 +1,7 @@
 """Shared builders for the day 02 and 03 tests. Hand-written data only; no agent or LLM."""
 from __future__ import annotations
 
+import json
 import math
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
@@ -8,6 +9,7 @@ from pathlib import Path
 import numpy as np
 import pandas as pd
 
+from guard.audit import AuditError, AuditLog
 from guard.change_record import ChangeRecord
 from guard.guard import ACTIONS_FILE, GUARD_DIR, GuardContext, guarded_call, item_band, load_actions, load_mapping
 from guard.limits import whole_units
@@ -30,7 +32,7 @@ def settings(record_path: Path, interval: int = 7, channels: dict | None = None,
              space: dict | None = None, linked: dict | None = None) -> ClientSettings:
     space = {"RETAIL": None, "ECOM": None, "QCOM": None} if space is None else space
     return ClientSettings("test-client", interval, "calendar_month", history_days, Path(record_path),
-                          shelf_life_divisor=3, channel_space_days=space, max_data_age_days=31,
+                          audit_path=Path(record_path).with_name("audit.jsonl"), shelf_life_divisor=3, channel_space_days=space, max_data_age_days=31,
                           linked_values=dict(linked or {"reorder_point": "lead_time"}),
                           channel_interval_days=dict(channels or {}))
 
@@ -54,6 +56,18 @@ class Clock:
         return self.now
 
 
+def audit_log(path: Path) -> AuditLog:
+    """Create the log, or open it if it is there. Safe when two processes set up at once."""
+    try:
+        return AuditLog.create(path)
+    except AuditError:
+        return AuditLog.open(path)
+
+
+def audit_lines(ctx: GuardContext) -> list[dict]:
+    return [json.loads(line) for line in ctx.audit.path.read_text(encoding="ascii").splitlines()]
+
+
 class FakeTool:
     def __init__(self, error: BaseException | None = None):
         self.calls = []
@@ -72,7 +86,9 @@ def context(tmp_path: Path, *items: Item, clock: Clock | None = None, data: Plan
     path = Path(tmp_path) / "changes.sqlite"
     if record is None:
         record = ChangeRecord.open(path) if path.exists() else ChangeRecord.create(path)
-    return GuardContext(data or planning(*(items or (item(),))), settings(path, interval, channels, space=space), record, clock or Clock())
+    client = settings(path, interval, channels, space=space)
+    return GuardContext(data or planning(*(items or (item(),))), client, record, clock or Clock(),
+                        audit_log(client.audit_path))
 
 
 def right_reorder_point(value, avg: float | None = AVG, lead: float | None = LEAD) -> int:

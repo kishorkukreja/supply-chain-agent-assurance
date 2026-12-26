@@ -10,6 +10,7 @@ from guard.change_record import ChangeRecord
 from guard.guard import (
     ACTIONS_FILE,
     ACTIONS_WITH_LIMITS,
+    Outcome,
     check,
     enforced_rules,
     guarded_call,
@@ -54,10 +55,21 @@ def test_change_without_context_is_blocked_by_check_and_guarded_call():
     assert not decision.allowed and result is None and tool.calls == []
 
 
-def test_reads_keep_day_01_behaviour_without_context():
+def test_read_without_context_is_blocked_and_never_runs():
     tool = FakeTool()
     decision, result = guarded_call(MAPPING, "get_policy", {"sku": SKU, "site": SITE}, tool)
-    assert decision.allowed and result == "ran"
+    assert decision.outcome is Outcome.BLOCK and "no audit log" in decision.reason
+    assert result is None and tool.calls == []
+
+
+def test_check_still_previews_a_read_without_context():
+    assert check(MAPPING, "get_policy", {"sku": SKU, "site": SITE}).allowed
+
+
+def test_read_with_context_runs(tmp_path):
+    tool = FakeTool()
+    decision, result = guarded_call(MAPPING, "get_policy", {"sku": SKU, "site": SITE}, tool, context(tmp_path))
+    assert decision.allowed and result == "ran" and tool.calls == [{"sku": SKU, "site": SITE}]
 
 
 # --- Actions with no limits are blocked ----------------------------------------------------------------

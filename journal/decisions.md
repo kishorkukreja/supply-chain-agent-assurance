@@ -181,6 +181,30 @@ The choices on linked values and the reference copy were made on the evening of 
 
 - The limits for production slots and purchase orders.
 
+## Day 5, 26 Dec 2026: the audit log
+
+Part 1 of 3. The hold queue and the labels on safety stock changes are not built yet.
+
+**Claude's calls**
+
+- Reads need a context now. A call that cannot be logged does not run, and that includes a read.
+- A missing or unwritable log stops every call. The guard never creates a new one by itself.
+- The decision is written before the tool runs. For a safety stock change it is written before the change record
+  commits, so a failed line leaves the month unused.
+- A second line after the tool records `done` or `raised`, with the error's type and never its text. The tool's
+  result is not logged.
+- Arguments that JSON cannot store exactly are blocked for every tool, more than 64 deep included.
+- `check()` is a preview and is not logged.
+- No hash chain. Anyone who can write to the file can edit it.
+- A new log is readable by its owner only, because it holds full arguments and message text.
+- If the change record's commit fails after the allow line, a second decision line says block. Without it the log
+  would end on an allow for a call the guard blocked.
+- A check that fails on odd input blocks the call and logs it, instead of crashing.
+
+**Replaced or rejected**
+
+- Reads running with no context, the behaviour since day 1.
+
 ## Working rules
 
 | Rule | Decided by | Date |

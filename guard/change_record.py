@@ -92,8 +92,12 @@ class ChangeRecord:
     def reserve(
         self, sku: str, site: str, run: str, level_as_of: date,
         decide: Callable[[RecordState], Verdict], tool: str, now: datetime,
+        log: Callable[[Verdict, int | None], None] | None = None,
     ) -> tuple[Verdict, int | None]:
-        """Read the state, decide and write a started row in one transaction, so two callers cannot both pass."""
+        """Read the state, decide and write a started row in one transaction, so two callers cannot both pass.
+
+        `log(verdict, change_id)` is called before the commit. If it raises, the row is rolled back.
+        """
         with self._connect() as conn:
             try:
                 conn.execute("BEGIN IMMEDIATE")
@@ -106,6 +110,8 @@ class ChangeRecord:
                         (sku, site, run, verdict.old_value, verdict.new_value, _utc(now), tool),
                     )
                     change_id = cursor.lastrowid
+                if log is not None:
+                    log(verdict, change_id)
                 conn.execute("COMMIT")
             except BaseException:
                 if conn.in_transaction:

@@ -8,4 +8,5 @@ __pycache__/
 guard/records/
 *.sqlite
 *.sqlite-*
+*-audit.jsonl
 .hypothesis/

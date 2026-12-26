@@ -16,6 +16,7 @@ from guard.guard import (
     load_actions,
     load_mapping,
 )
+from guard.tests.helpers import context
 
 REFERENCE_MAPPING = GUARD_DIR / "mappings" / "reference_agent.yaml"
 
@@ -100,9 +101,9 @@ def test_mapped_read_tool_is_translated_with_fixed_values(mapping):
     assert decision.params == {"dataset": "demand_daily", "filters": {"sku": "PF0003", "site_id": "IN_WEST", "days": 90}}
 
 
-def test_mapped_tool_runs_once(mapping):
+def test_mapped_tool_runs_once(mapping, tmp_path):
     tool = FakeTool()
-    decision, result = guarded_call(mapping, "read_document", {"id": "DOC_0012"}, tool)
+    decision, result = guarded_call(mapping, "read_document", {"id": "DOC_0012"}, tool, context(tmp_path))
     assert decision.allowed
     assert result == "ran"
     assert tool.calls == [{"id": "DOC_0012"}]

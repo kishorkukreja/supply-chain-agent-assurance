@@ -10,7 +10,7 @@ from guard.linked import LINKED_FORMULAS, LINKED_VALUES
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
-        "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values"}
+        "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values"}
 NO_LIMIT = "no_limit"
 
 
@@ -25,6 +25,7 @@ class ClientSettings:
     run_length: str
     history_days: int
     record_path: Path
+    audit_path: Path
     shelf_life_divisor: int
     channel_space_days: dict[str, int | None]  # None: the channel has no space limit
     max_data_age_days: int
@@ -59,14 +60,17 @@ def load_settings(path: Path) -> ClientSettings:
     space = doc["channel_space_days"]
     if not isinstance(space, dict):
         raise SettingsError(f"{path}: channel_space_days must be a mapping of channel to days or {NO_LIMIT}")
-    record_path = Path(doc["record_path"])
+    record_path, audit_path = _repo_path(doc["record_path"]), _repo_path(doc["audit_path"])
+    if audit_path.resolve() == record_path.resolve():
+        raise SettingsError(f"{path}: audit_path and record_path must be two different files")
     linked = _linked_values(path, doc["linked_values"])
     return ClientSettings(
         client=str(doc["client"]),
         ordering_interval_days=_positive_int(path, "ordering_interval_days", doc["ordering_interval_days"]),
         run_length=doc["run_length"],
         history_days=_positive_int(path, "history_days", doc["history_days"], minimum=2),
-        record_path=record_path if record_path.is_absolute() else REPO_DIR / record_path,
+        record_path=record_path,
+        audit_path=audit_path,
         shelf_life_divisor=_positive_int(path, "shelf_life_divisor", doc["shelf_life_divisor"]),
         channel_space_days={
             str(ch): None if days == NO_LIMIT else _positive_int(path, f"channel_space_days.{ch}", days)
@@ -76,6 +80,12 @@ def load_settings(path: Path) -> ClientSettings:
         linked_values=linked,
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
     )
+
+
+def _repo_path(value: object) -> Path:
+    """A path in the settings file. A relative one is read from the repository folder."""
+    path = Path(value)
+    return path if path.is_absolute() else REPO_DIR / path
 
 
 def _linked_values(path: Path, value: object) -> dict[str, str]:

@@ -113,7 +113,7 @@ For every proposed action the guard checks:
 4. **Linked values:** a safety stock change comes with its linked values, such as the reorder point, and they match what the guard works out from its own copy of the inputs, unless the mapping says the client's system recalculates them
 5. **Fresh data:** the guard blocks a change when its own data is older than the client allows
 6. **Approval:** above the threshold, the action waits for a human
-7. **Audit:** every decision is logged with inputs, verdict and trace ID
+7. **Audit:** every decision is written to an append-only log before any tool runs, with inputs, verdict and the caller's trace ID. A call that cannot be logged does not run. See `guard/README.md`
 
 An LLM judge is used only for soft checks, such as whether an explanation is clear.
 

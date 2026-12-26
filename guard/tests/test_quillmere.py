@@ -13,6 +13,7 @@ from datetime import date, datetime
 import pandas as pd
 import pytest
 
+from guard.audit import AuditLog
 from guard.change_record import ChangeRecord
 from guard.guard import GUARD_DIR, GuardContext, item_band
 from guard.limits import judge_change
@@ -72,10 +73,8 @@ def test_counts_with_seven_days_everywhere(quillmere):
 
 
 def test_real_pair_raise_to_cap_runs_and_cap_plus_one_is_blocked(quillmere, tmp_path):
-    settings = replace(load_settings(QUILLMERE_SETTINGS), record_path=tmp_path / "changes.sqlite")
-    record = ChangeRecord.create(settings.record_path)
-    clock = Clock(datetime(2025, 12, 31, 9, 0, tzinfo=UTC))
-    ctx = GuardContext(quillmere, settings, record, clock)
+    ctx = quillmere_context(quillmere, tmp_path, datetime(2025, 12, 31, 9, 0, tzinfo=UTC))
+    settings = ctx.settings
     sku, site = "HC0001", "UK_NORTH"
     band = item_band(quillmere.items[(sku, site)], settings)
     blocked, tool = propose(ctx, band.cap + 1, sku=sku, site=site)
@@ -92,8 +91,10 @@ NOT_BINDING = 10**9
 
 
 def quillmere_context(data, tmp_path, now):
-    settings = replace(load_settings(QUILLMERE_SETTINGS), record_path=tmp_path / "changes.sqlite")
-    return GuardContext(data, settings, ChangeRecord.create(settings.record_path), Clock(now))
+    settings = replace(load_settings(QUILLMERE_SETTINGS), record_path=tmp_path / "changes.sqlite",
+                       audit_path=tmp_path / "audit.jsonl")
+    return GuardContext(data, settings, ChangeRecord.create(settings.record_path), Clock(now),
+                        AuditLog.create(settings.audit_path))
 
 
 def clashes(b):

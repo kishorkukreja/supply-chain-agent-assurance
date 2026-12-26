@@ -167,7 +167,8 @@ def test_floor_above_cap_keeps_the_cap_as_the_limit(tmp_path):
 
 GOOD = {
     "client": "c", "ordering_interval_days": 7, "run_length": "calendar_month", "timezone": "UTC",
-    "history_days": 365, "record_path": "r.sqlite", "shelf_life_divisor": 3,
+    "history_days": 365, "record_path": "r.sqlite", "audit_path": "r-audit.jsonl",
+    "shelf_life_divisor": 3,
     "channel_space_days": {"QCOM": 3, "RETAIL": "no_limit"}, "max_data_age_days": 31,
     "linked_values": {"reorder_point": "lead_time"},
 }

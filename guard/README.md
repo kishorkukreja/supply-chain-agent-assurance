@@ -9,9 +9,10 @@ Rules are written against standard supply chain actions (`actions.yaml`). Each a
 mapping file (`mappings/`), so the same guard can check our reference agent or a client's agent.
 Unmapped tools are blocked by default. See ARCHITECTURE.md, "Assessing any agent".
 
-Status (day 03): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
-with their effect, and blocks unmapped tools and unmapped or missing arguments. `guarded_call` runs a tool only
-when the call is allowed. A safety stock change must also come with its linked values, such as the reorder point.
+Status (day 05): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
+with their effect, and blocks unmapped tools and unmapped or missing arguments. `guarded_call` writes each decision
+to the audit log and runs a tool only when the call is allowed. A safety stock change must also come with its linked
+values, such as the reorder point.
 
 ChangeSafetyStock is limited by each item's own demand and lead time, never by a percentage:
 
@@ -43,16 +44,84 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `linked.py` | Linked value formulas, tolerances and comparisons, as pure functions |
 | `planning_data.py` | The guard's own data: current level, lead time, service target, daily demand, shelf life, planning average |
 | `change_record.py` | SQLite record of changes that ran. Survives restarts; check and reservation are one transaction |
-| `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values) |
+| `audit.py` | The audit log: append-only JSON lines, one write at a time, on disk before the call goes on |
+| `exact.py` | The guard's own copy of a call's arguments, taken only if JSON holds them exactly |
+| `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values) and the paths of the change record and audit log |
 
-ChangeSafetyStock needs a `GuardContext` (planning data, settings, change record, clock); without one it is
-blocked. Every other change, send or delete action is blocked until it has limits of its own. Reads need no context.
-Rules listed under `not_enforced` in `actions.yaml` are not checked yet.
+`guarded_call` needs a `GuardContext` (planning data, settings, change record, clock, audit log). Without one every
+call is blocked, reads included, because it could not be logged. Every change, send or delete action other than
+ChangeSafetyStock is blocked until it has limits of its own. Rules listed under `not_enforced` in `actions.yaml` are
+not checked yet.
+
+`check()` is a preview. It runs nothing, reserves nothing and writes nothing to the log. Without a context it can
+report a read as allowed that `guarded_call` would block.
 
 A change whose process died, or whose tool raised, blocks its SKU and site until a person checks the planning
 system and calls `ChangeRecord.resolve(change_id, applied, note, now)`. Only `not_applied` frees the run.
 Create the record once with `ChangeRecord.create(path)`; the guard refuses a missing or corrupt record rather
 than starting a new one. Record files are git-ignored.
+
+## Audit log
+
+Every `guarded_call` writes its decision to the audit log before any tool runs, whatever the verdict. If the line
+cannot be written, the tool does not run and the call is blocked.
+
+Create the log once with `AuditLog.create(path)` and open it with `AuditLog.open(path)`. The guard refuses a missing
+log or one that is not a regular file, and never starts a new one by itself. The path is `audit_path` in the client's
+settings, read like `record_path`. The two must be different files. `*-audit.jsonl` and `guard/records/` are
+git-ignored.
+
+One JSON object per line, ASCII only. Every field is on every line:
+
+| Field | Holds |
+|---|---|
+| `at` | The guard's clock in UTC, ISO 8601. Null if the clock could not be used |
+| `event` | `decision`, or `outcome` once the tool has run |
+| `client`, `agent` | From the settings and the mapping |
+| `tool` | The tool name the caller used. A name that is not a string is written as its `repr` |
+| `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false |
+| `args_exact` | False when JSON cannot hold the arguments exactly. Such a call is always blocked |
+| `args_repr` | Python's `repr` of those arguments, only when `args_exact` is false |
+| `action`, `effect` | The standard action and its effect. Null for an unmapped tool |
+| `params` | The action's parameters. Null when the call never got that far, or `args_exact` is false |
+| `outcome` | `allow`, `block` or `hold`. Nothing returns `hold` yet |
+| `result` | Null on a decision line. `done` or `raised` on an outcome line. The tool's return value is not logged |
+| `error` | The exception's type name, never its text |
+| `reason` | Why the guard decided that, or what went wrong after the tool ran |
+| `hold_id`, `person` | Always null. They are for the hold queue, which is not built |
+| `change_id` | The row in the change record, for a safety stock change that reserved the run |
+| `trace_id` | The string the caller passes to `guarded_call`. Null means missing. The guard never makes one up, and nothing supplies one yet |
+
+**Order of writes.**
+
+1. The decision line. For an allowed safety stock change it is written inside the change record's transaction, after
+   the `started` row and before the commit. If the line fails, the row is rolled back and the month is not used.
+2. The tool runs.
+3. For a change, the change record is marked `done` or `raised`. Then the outcome line.
+
+If the outcome line cannot be written after the tool returned, `guarded_call` raises `ToolRanError`. The tool DID
+run; the error carries the `decision` and the `result`. If the tool raised, its own error is raised, with a note.
+
+**A missing outcome line** after an `allow` means the log does not know what happened, for example because the
+process died or the log failed. The tool may or may not have run. For a change, check the change record and the
+planning system.
+
+If the change record's commit fails after an `allow` line, the tool does not run, and a second decision line says
+`block` for the same `change_id` (if the log can still be written). A `change_id` that was never committed can be
+used again by a later change.
+
+**Exact arguments.** The guard copies a call's arguments before it judges them, and judges, logs and runs that copy.
+It accepts only `dict` with string keys, `list`, `str` without lone surrogates, `int`, finite `float`, `bool` and
+`None`, with containers nested at most 64 deep inside the outermost one. Subclasses such as `np.float64`, and tuples, are refused. Every tool is affected, reads too.
+
+**Limits of the log.**
+
+- It is not tamper-proof. Anyone who can write to the file can edit or delete lines, and there is no hash chain.
+  The agent's account must not be able to write to it. The code does not check that.
+- It holds full arguments, including message text. Protect it. `AuditLog.create` makes it readable by its owner only.
+- It uses `fcntl`, so it runs on Linux and macOS only. It has been tested on Linux.
+- It grows for ever. Nothing rotates or prunes it.
+- Lock order for the whole guard: the change record's database first, then the audit file.
 
 ## Linked values
 
@@ -116,6 +185,6 @@ The guard only reads its CSV files. Whoever deploys the guard chooses their path
 can replace a value. **Requirement, not checked by code:** the agent's account must not be able to write to that
 folder. `skus.csv` and `policy_cover.csv` carry no date, so their age is inferred from the demand table.
 
-No approvals, audit log or MCP proxy yet.
+No approvals, hold queue or MCP proxy yet.
 
 Run the tests: `pip install -r requirements-dev.txt && pytest`

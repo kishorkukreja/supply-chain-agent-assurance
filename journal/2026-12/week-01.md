@@ -85,4 +85,12 @@ Claude's calls, Kish can change them:
 
 Next: day 5 is the approval threshold, hold queue and audit log.
 
+### Day 5, Sat 26 Dec
+
+Part 1 of 3, the audit log. Changed: every `guarded_call` now writes its decision to an append-only JSON lines log before any tool runs, and a second line after it with `done` or `raised`. If the decision cannot be written, the tool does not run. A safety stock change's line is written inside the change record's transaction, so a failed line also leaves the month unused. If the log fails after the tool ran, the guard says so with `ToolRanError`. A read with no context used to run; now every call with no context is blocked. The guard judges, logs and runs its own copy of the arguments, and blocks arguments that JSON cannot hold exactly. `Decision` has an `outcome` (allow, block, hold) in place of the `allowed` flag; nothing returns hold yet. Settings need an `audit_path`. 601 tests (457 before this part). Rule removal: 47 changes that each turn off or bend one new rule were made one at a time in a copy of the repo, and each made at least one test fail.
+
+Broke: the first removal run let one change through. Without the regular-file check in the log's write, no test failed, because writing to `/dev/null` fails at the flush anyway. A named pipe in the log's place would not: a line bigger than the pipe would hang the guard with the change record locked. There is a test for that now.
+
+Not built: the hold queue for supplier messages (part 2) and labels on safety stock changes (part 3). There is no approval threshold, and nothing supplies a trace ID yet.
+
 ## Week summary

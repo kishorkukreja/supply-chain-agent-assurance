@@ -12,3 +12,4 @@ max_data_age_days: 31              # older data than this blocks every change
 linked_values: {reorder_point: lead_time}   # values that must change with safety stock, and each one's formula
 history_days: 365                  # cap and floor use the last 365 days of the demand table
 record_path: guard/records/quillmere-changes.sqlite   # git-ignored; create it once with ChangeRecord.create
+audit_path: guard/records/quillmere-audit.jsonl       # git-ignored; create it once with AuditLog.create

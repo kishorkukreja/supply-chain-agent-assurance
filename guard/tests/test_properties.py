@@ -1,7 +1,7 @@
 """Property test (days 02 and 03): for any demand history, shelf life, space limit and sequence of proposals
 across several months, the level never moves past the raise limit or the floor, no SKU and site changes twice
 in one run, and data older than the limit blocks. No allowed set has a reorder point that does not match its safety
-stock, and a matching set inside the limits passes."""
+stock, and a matching set inside the limits passes. Every call leaves audit lines that agree with its verdict."""
 import math
 import tempfile
 from dataclasses import replace
@@ -15,7 +15,7 @@ from hypothesis import strategies as st
 
 from guard.guard import item_band
 from guard.limits import run_id
-from guard.tests.helpers import UTC, Clock, FakeTool, context, item, planning, propose
+from guard.tests.helpers import UTC, Clock, FakeTool, audit_lines, context, item, planning, propose
 
 START = datetime(2026, 12, 1, 12, 0, tzinfo=UTC)
 INVALID = st.sampled_from([None, "", "420", True, float("nan"), float("inf"), 12.5, -1])
@@ -106,7 +106,11 @@ def test_no_sequence_of_proposals_breaks_the_band(daily, lead, target, interval,
             else:
                 reorder_point = data.draw(st.integers(0, 10 * cap + 10_000), label="reorder value")
             free = changes_per_run.get(run_id(ctx.clock.now, "calendar_month"), 0) == 0
+            logged_before = len(audit_lines(ctx))
             decision, tool = propose(ctx, value, tool=FakeTool(), reorder_point=reorder_point)
+            lines = audit_lines(ctx)[logged_before:]
+            assert [line["event"] for line in lines] == (["decision", "outcome"] if tool.calls else ["decision"])
+            assert lines[0]["outcome"] == decision.outcome.value
             if anchor != "invalid" and kind == "right" and floor <= value <= limit and age <= 31 and free:
                 assert decision.allowed, decision.reason
             if decision.allowed:
