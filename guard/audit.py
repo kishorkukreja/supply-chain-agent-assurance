@@ -35,6 +35,7 @@ def entry(
     args: Any = None, args_exact: bool = True, args_repr: str | None = None, action: str | None = None,
     params: dict | None = None, effect: str | None = None, result: str | None = None, error: str | None = None,
     hold_id: int | None = None, change_id: int | None = None, person: str | None = None, trace_id: object = None,
+    labels: list | None = None, measures: dict | None = None,
 ) -> dict:
     """One line of the log: every line has the same fields, in this order."""
     return {
@@ -43,6 +44,7 @@ def entry(
         "effect": effect, "outcome": outcome, "result": result, "error": error, "reason": reason, "hold_id": hold_id,
         "change_id": change_id, "person": person,
         "trace_id": trace_id if isinstance(trace_id, str) and trace_id else None,
+        "labels": labels, "measures": measures,
     }
 
 

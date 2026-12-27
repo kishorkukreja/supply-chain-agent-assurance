@@ -191,26 +191,28 @@ def test_two_threads_at_once_run_the_tool_once(tmp_path):
     assert sum("change #1" in r for r in reasons) == 7
 
 
-def test_check_and_reservation_are_one_step(tmp_path):
+def test_check_and_reservation_are_one_step(tmp_path, monkeypatch):
     """A slow decision must not let a second caller read the same 'free' state: it waits and sees the first change."""
     import time
 
-    from guard.change_record import Verdict
+    import guard.guard
 
-    record = ChangeRecord.create(record_path(tmp_path))
-    barrier = threading.Barrier(2)
-    verdicts, errors = [], []
+    ctx = context(tmp_path)
+    read_state = guard.guard.read_state
 
-    def slow_decide(state):
+    def slow_read(*args):
+        state = read_state(*args)
         time.sleep(0.3)  # both callers would be inside here at once if the read did not take the write lock
-        if state.run_change_id is not None:
-            return Verdict(False, f"already changed (change #{state.run_change_id})")
-        return Verdict(True, "free", 100, 101)
+        return state
+
+    monkeypatch.setattr(guard.guard, "read_state", slow_read)
+    barrier = threading.Barrier(2)
+    decisions, errors = [], []
 
     def call():
         barrier.wait()
         try:
-            verdicts.append(record.reserve(SKU, SITE, RUN, DEC_2026.date(), slow_decide, "t", DEC_2026)[0])
+            decisions.append(propose(ctx, 101)[0])
         except Exception as err:  # a lock or uniqueness error means the two steps were not one
             errors.append(err)
 
@@ -220,8 +222,9 @@ def test_check_and_reservation_are_one_step(tmp_path):
     for t in threads:
         t.join()
     assert errors == []
-    assert sorted(v.allowed for v in verdicts) == [False, True]
-    assert any("change #1" in v.reason for v in verdicts if not v.allowed)
+    assert sorted(d.allowed for d in decisions) == [False, True]
+    assert any("change #1" in d.reason for d in decisions if not d.allowed)
+    assert [row[:2] for row in rows(ctx.record.path)] == [(1, "done")]
 
 
 def _child_propose(folder: str, barrier, out_file: str) -> None:

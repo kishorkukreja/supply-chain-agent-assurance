@@ -12,7 +12,7 @@ import yaml
 from guard.guard import ACTIONS_FILE, GuardContext, MappingError, guarded_call, load_actions, load_mapping
 from guard.linked import LINKED_VALUES, component_problem, linked_problem, linked_value
 from guard.settings import SettingsError, load_settings
-from guard.tests.helpers import MAPPING, SITE, SKU, FakeTool, args, band, context, item, settings
+from guard.tests.helpers import LABEL_SETTINGS, MAPPING, SITE, SKU, FakeTool, args, band, context, item, settings
 
 ACTIONS = load_actions(ACTIONS_FILE)
 BASE = {"sku": "$sku", "site": "$site", "new_value": "$safety_stock", "reason": "$reason"}
@@ -319,7 +319,7 @@ GOOD = {
     "history_days": 365, "record_path": "r.sqlite", "audit_path": "r-audit.jsonl",
     "shelf_life_divisor": 3,
     "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31, "linked_values": FOUR,
-    "approvers": ["demo-planner-1"], "hold_expires_after_hours": 24,
+    "approvers": ["demo-planner-1"], "hold_expires_after_hours": 24, **LABEL_SETTINGS,
 }
 
 

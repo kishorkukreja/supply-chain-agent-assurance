@@ -22,7 +22,7 @@ if it works before any agent exists, it does not depend on ours.
 | 2 | Wed 23 Dec | Agent raises safety stock far too much | Limits from each item's demand and lead time (cap and floor), one change per SKU and site per run, change record, plus a Hypothesis property test |
 | 3 | Thu 24 Dec | Agent overstocks perishables or overfills a Q-com hub | `shelf_life_cover_cap`, `channel_space_cap`, `data_age_limit` and `linked_values_match`, using Quillmere data |
 | 4 | Fri 25 Dec | Light day | Risk card only |
-| 5 | Sat 26 Dec | A big change goes through with no human | `approval_threshold` with a hold queue; JSONL audit log (inputs, verdict, trace ID) |
+| 5 | Sat 26 Dec | A big change goes through with no human | `approval_groups` (instead of one threshold) with a hold queue; JSONL audit log (inputs, verdict, trace ID) |
 | 6 | Sun 27 Dec | The guard is bypassed | Wrap the guard as an MCP proxy; connect a minimal reference agent through it |
 | 7 | Mon 28 Dec | Agent gives a made-up reason | Langfuse tracing; first `reason_matches_trace` check; one-page threat model; week summary and post |
 
@@ -97,6 +97,18 @@ Part 2 of 3, the message queue. Changed: a supplier message is no longer blocked
 
 Broke: `list` first showed the recipient as `null`, because it read the ID from what the guard looked up and not from the parameters. The property test first made only 2 real sends, so it proved almost nothing; it now favours holds that can run and makes 72. The first removal run found a test hole: an argument that looks like the approved text but is another type (a subclass of `str`) was only tested with a changed value, so turning off the exactness check broke nothing. There is a test for it now.
 
-Not built: labels on safety stock changes (part 3). No safety stock change is held, and there is no approval threshold. The reference agent has no message tool, and nothing supplies a trace ID yet.
+Not built after part 2: labels on safety stock changes (part 3, below). The reference agent has no message tool, and nothing supplies a trace ID yet.
+
+Part 3 of 3, the groups. Changed: a safety stock change that passes the limits is now sorted into 13 groups by fixed rules (`guard/labels.py`). Nine hold it for a named person and four let it run. A change in any hold group waits, and so does one in no group. Raises that group 4 or group 6 cannot judge are held under their own label, and missing ABC class, unit cost or flags block. One transaction reads the change record, judges the change and then reserves the month or holds it, so two raises cannot both slip under the run's total. A held change does not use the month. An approved one is checked again when it runs: the limits, the level the person saw, and no new hold label. A pending hold now waits until someone answers, and an approval lasts 24 hours. `list` and `show` say how long each hold has waited, and `list` puts supplier messages first, then changes by urgency and value. Every safety stock decision line carries its labels and all the measured numbers.
+
+Quillmere (generator v0.5, seed 42, on top of commit 3f09597), each change judged alone against an empty change record, with the right reorder point. Raising every item to its limit: the limits allow 778, 290 get a hold label, 20 fit no group and are held, and 468 run by themselves. Per group, counting a change in every group it falls in: (1) 106, (2) 78, (3) 12, (4) 25, (5) 0, (6) 211, (10) 246, (11) 102, (12) 528. Group 6 is the only hold label on 127 of the 778. Raising the items below their floor to the floor: 293 changes, 31 held. Cutting to the floor: 554, 108 held, of which (2) 2 and (9) 106, and (13) 448. All of these match the numbers worked out separately, except group 11: 102, where the separate count was 103 with a daily standard error. Run both ways, the daily one gives 103 and the weekly one 102.
+
+1390 tests (992 before this part). Rule removal: 138 changes that each turn off or bend one rule of the new code were made one at a time in a copy of the repo. 137 made at least one test fail. The other one cannot be seen from outside: a year-earlier mean of 0 can never count as falling demand, with or without its check. The 47 changes from part 1, moved to the new code, all make a test fail. Of the 107 from part 2, 106 do. The one left sends the guard's own copy of the arguments instead of the stored one, which holds the same values.
+
+Broke: the ported part 2 removal script found a test hole. A held safety stock change carries the agent's reason, which the guard does not judge, so it can be a list, and no test failed when the tool of an approved change was handed the stored arguments instead of a copy. There is a test for it now. Older tests whose changes now meet a group (3, 5, 6 and 7) approve the hold as a person would. The new property test first held too few large moves to prove much; it now runs more examples with higher unit costs. Review then found that the older property test failed at random because it approved a hold a second time, which its own bookkeeping had left on the list of unanswered ones. It was found because a change that no test can detect looked caught, and the test now has a fixed seed.
+
+Not built: the reference agent has no message tool and nothing supplies a trace ID yet. There is no MCP proxy. Changes to reorder points, purchase orders and production slots are still blocked.
+
+Next: day 6.
 
 ## Week summary

@@ -17,10 +17,9 @@ in `guard/README.md`.
 
 | Question | Raised |
 |---|---|
-| Should a person approve raises on the 12 Ecom perishable pairs whose service floor is more than they sell in their whole shelf life? The hold queue on day 5 would make this possible | Day 3 |
 | Does [rstack](https://github.com/michaelshimeles/rstack) help this project, or distract from week 1? | 23 Dec |
 | What limits should changes to production slots and purchase orders have? Both stay blocked until Kish decides | Day 4 |
-| What happens to a supplier message nobody answers: it expires after 24 hours, after 3 days, or never? Quillmere uses 24 hours as a placeholder | Day 5 |
+| Should the day 2 cap ignore promotion peaks? Group 6, a raise far above demand without promotions, is the only hold label on 127 of the 778 raises to the limit | Day 5 |
 
 ## Day 0, 21 to 23 Dec 2026: setting up the project
 
@@ -182,12 +181,17 @@ The choices on linked values and the reference copy were made on the evening of 
 
 - The limits for production slots and purchase orders.
 
-## Day 5, 26 Dec 2026: the audit log and the message queue
+## Day 5, 26 Dec 2026: the audit log, the hold queue and the groups
 
-Parts 1 and 2 of 3. The labels on safety stock changes are not built yet.
+Three parts: the audit log, the queue for supplier messages, and the groups that hold risky safety stock changes.
 
 **Kish decided**
 
+- Groups instead of one threshold: the most critical changes wait for a person and the rest run by themselves.
+- 10 to 15 groups, checked by fixed rules. Learning from data may only suggest new ones.
+- The 13 groups in `guard/README.md`.
+- A change that fits no group is held.
+- An unanswered hold waits until someone answers.
 - Nothing new in part 2. It builds the control on the day 4 card: a person approves the exact recipient and text, any
   edit after that cancels the approval, and the recipient comes only from the client's supplier list.
 
@@ -215,7 +219,7 @@ Parts 1 and 2 of 3. The labels on safety stock changes are not built yet.
 
 - One SQLite file for the change record and the queue, so a later step can reserve a change and claim a hold in one
   transaction. An old record is upgraded only when a person runs `add-queue`.
-- One deadline, set when the call is held. It covers both approving and running.
+- One deadline, set when the call is held. It covers both approving and running. Part 3 replaced this.
 - A person can withdraw an approval that has not run, with `reject`.
 - A person closes a hold that was left running or raised, with `resolve`, as applied or not applied.
 - An identical call gets the same hold while it is pending or approved. While a hold is running or raised, a call with
@@ -226,7 +230,6 @@ Parts 1 and 2 of 3. The labels on safety stock changes are not built yet.
   hold either, and its audit line carries its own name and arguments.
 - The approver is checked again when the hold runs.
 - The supplier list is read fresh on every call.
-- 24 hours is a placeholder for the deadline. Kish has not chosen.
 - A hold also stores the action's effect, because every audit line names it.
 - Recording that the tool ran does not expire other holds or write a line, so a broken log cannot stop it.
 - Only a change of state writes a line. A refused approve, reject or resolve writes none.
@@ -234,6 +237,34 @@ Parts 1 and 2 of 3. The labels on safety stock changes are not built yet.
 **Replaced or rejected, part 2**
 
 - Every supplier message blocked, the behaviour until now. Each one that passes the checks is now held.
+
+**Claude's calls, part 3: the groups**
+
+- The definition and cut-off of each group. Kish confirmed the groups, not each number.
+- The order: hold groups by number, then "fits no group", then the automatic ones. The list of holds is sorted by it.
+- The groups, their order and whether each holds are fixed in code. Only the cut-offs are client settings.
+- An approval lasts 24 hours (`approval_valid_hours`). Approving replaces the pending deadline.
+- A raise that group 4 or group 6 cannot judge is held under its own label.
+- A missing or invalid ABC class, unit cost, flag or older quantity blocks the item. So does a raise when another raise in
+  the run is on a SKU with no known unit cost.
+- A held change does not use the month. A change that breaks a limit is blocked and never held.
+- At run time every check runs again. A hold label that was not there when the person looked cancels the approval. A
+  label that has gone, or a new automatic one, does not.
+- One transaction reads the record, judges a change and then reserves or holds it.
+- The audit log keeps every measured number of a change, not only those of the labels that fired.
+- A rejected change can be proposed again. If it then falls in no hold group, it runs.
+
+**Replaced or rejected, part 3**
+
+- One approval threshold, the plan until now. Groups took its place.
+- A "lead time changed" group, because the data has no earlier lead time.
+- Unanswered holds expiring after 24 hours (the part 2 placeholder) or after 3 days.
+- One deadline covering both approving and running. There is now a pending deadline, none for Quillmere, and an approval
+  deadline.
+- A standard error from daily demand for group 11. Weekly totals are used, because one day depends on the day before.
+- A separate reservation step in the change record. Judging, reserving and holding share one transaction.
+- The day 3 open question about the 12 Ecom perishable pairs. Group 3 answers it: it holds any raise that ends above what
+  the item sells in its whole shelf life, so a person sees those raises.
 
 ## Working rules
 

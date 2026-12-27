@@ -11,7 +11,7 @@ import pytest
 from guard.approved import run_approved
 from guard.audit import AuditError, ToolRanError
 from guard.change_record import ChangeRecord, RecordError
-from guard.guard import ACTIONS_FILE, MappingError, Outcome, check, guarded_call, load_actions
+from guard.guard import ACTIONS_FILE, MappingError, Outcome, check, guarded_call, load_actions, message_labels
 from guard.holds import HoldError, HoldQueue
 from guard.tests.helpers import APPROVERS, DEC_2026, SITE, SKU, Clock, FakeTool, context, propose
 from guard.tests.message_helpers import (
@@ -29,7 +29,8 @@ from guard.tests.message_helpers import (
 
 CONTACT = "planning@sup1.example"
 FIELDS = ["at", "event", "client", "agent", "tool", "args", "args_exact", "args_repr", "action", "params", "effect",
-          "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id"]
+          "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id",
+          "labels", "measures"]
 
 
 @pytest.fixture
@@ -249,12 +250,15 @@ def test_running_at_the_deadline(desk, at, open_still):
     assert desk.status() == ("done" if open_still else "expired")
 
 
-def test_the_deadline_is_from_the_time_of_holding_and_approving_does_not_move_it(desk):
+def test_the_pending_deadline_is_from_the_time_of_holding_and_approving_replaces_it(desk):
     desk.held()
     desk.ctx.clock.now = DEADLINE - HOUR
-    assert desk.approve(1).expires_at == DEADLINE
-    desk.propose()  # an identical call does not move it either
-    desk.ctx.clock.now = DEADLINE
+    desk.propose()  # an identical call does not move the pending deadline
+    assert desk.approve(1).expires_at == DEADLINE - HOUR + 24 * HOUR
+    desk.ctx.clock.now = DEADLINE  # the pending deadline is gone
+    desk.propose()  # and an identical call does not move the approval's deadline
+    assert desk.status() == "approved"
+    desk.ctx.clock.now = DEADLINE - HOUR + 24 * HOUR
     refused(desk, desk.run(1), "expired")
 
 
@@ -595,7 +599,7 @@ def about(desk, **changes) -> dict:
         "args": message(), "args_exact": True, "args_repr": None, "action": "MessageSupplier",
         "params": {"supplier_id": "SUP1", "subject": message()["subject"], "body": message()["body"]}, "effect": "send",
         "outcome": "allow", "result": None, "error": None, "reason": None, "hold_id": 1, "change_id": None,
-        "person": None, "trace_id": None, **changes,
+        "person": None, "trace_id": None, "labels": message_labels(), "measures": None, **changes,
     }
 
 
@@ -668,9 +672,9 @@ def test_the_lines_of_calls_that_never_reach_the_queue(desk):
     assert_lines(
         desk.lines(),
         about(desk, outcome="block", reason=blocked.reason, hold_id=None, args=message(supplier="SUP404"),
-              params={**about(desk)["params"], "supplier_id": "SUP404"}),
+              params={**about(desk)["params"], "supplier_id": "SUP404"}, labels=None),
         about(desk, event="run", outcome="block", reason=missing.reason, hold_id=5, action=None, params=None,
-              effect=None),
+              effect=None, labels=None),
     )
 
 

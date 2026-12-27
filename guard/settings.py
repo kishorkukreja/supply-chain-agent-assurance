@@ -1,20 +1,27 @@
-"""Per-client guard settings (days 02 and 03). The rules hold for every client; only these numbers change."""
+"""Per-client guard settings (days 02, 03 and 05). The rules hold for every client; only these numbers change."""
 from __future__ import annotations
 
-from dataclasses import dataclass, field
+import math
+from dataclasses import dataclass, field, fields
 from pathlib import Path
 
 import yaml
 
+from guard.labels import YEAR_DAYS, Cutoffs
 from guard.linked import LINKED_FORMULAS, LINKED_VALUES
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
         "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values",
-        "approvers", "hold_expires_after_hours"}
+        "approvers", "hold_expires_after_hours", "approval_valid_hours", "label_cutoffs"}
 NO_LIMIT = "no_limit"
 NEVER = "never"
 MAX_HOLD_HOURS = 8760  # one year
+# What each label cut-off may hold. A share is a fraction, so 15 per cent is written 0.15.
+MONEY_CUTOFFS = ("a_raise_value", "move_value", "run_raise_value", "small_value")
+SHARE_CUTOFFS = ("fall_share", "peak_share", "shift_share")
+ERROR_CUTOFFS = ("fall_standard_errors", "shift_standard_errors")
+DAY_CUTOFFS = ("quiet_days",)
 
 
 class SettingsError(ValueError):
@@ -34,7 +41,9 @@ class ClientSettings:
     max_data_age_days: int
     linked_values: dict[str, str]  # linked value name -> formula in guard/linked.py
     approvers: tuple[str, ...]  # the people who may approve, reject and resolve holds
-    hold_expires_after_hours: int | None  # None: a hold never expires
+    hold_expires_after_hours: int | None  # how long a pending hold waits for a person; None: until someone answers
+    approval_valid_hours: int  # how long an approval lasts before the held call has to be asked again
+    label_cutoffs: Cutoffs  # the numbers in the safety stock groups (guard/labels.py)
     channel_interval_days: dict[str, int] = field(default_factory=dict)
 
     def interval_for(self, channel: str) -> int:
@@ -73,7 +82,7 @@ def load_settings(path: Path) -> ClientSettings:
         client=str(doc["client"]),
         ordering_interval_days=_positive_int(path, "ordering_interval_days", doc["ordering_interval_days"]),
         run_length=doc["run_length"],
-        history_days=_positive_int(path, "history_days", doc["history_days"], minimum=2),
+        history_days=_positive_int(path, "history_days", doc["history_days"], minimum=YEAR_DAYS),
         record_path=record_path,
         audit_path=audit_path,
         shelf_life_divisor=_positive_int(path, "shelf_life_divisor", doc["shelf_life_divisor"]),
@@ -85,6 +94,8 @@ def load_settings(path: Path) -> ClientSettings:
         linked_values=linked,
         approvers=_approvers(path, doc["approvers"]),
         hold_expires_after_hours=_hold_hours(path, doc["hold_expires_after_hours"]),
+        approval_valid_hours=_approval_hours(path, doc["approval_valid_hours"]),
+        label_cutoffs=_cutoffs(path, doc["label_cutoffs"]),
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
     )
 
@@ -124,6 +135,38 @@ def _hold_hours(path: Path, value: object) -> int | None:
         raise SettingsError(f"{path}: hold_expires_after_hours must be a whole number from 1 to {MAX_HOLD_HOURS}, or "
                             f"the word {NEVER}; got {value!r}")
     return value
+
+
+def _approval_hours(path: Path, value: object) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_HOLD_HOURS:
+        raise SettingsError(f"{path}: approval_valid_hours must be a whole number from 1 to {MAX_HOLD_HOURS}; got {value!r}")
+    return value
+
+
+def _cutoffs(path: Path, value: object) -> Cutoffs:
+    """Every cut-off is required and checked. An unknown one is refused, so a typing mistake cannot pass unseen."""
+    names = {item.name for item in fields(Cutoffs)}
+    if not isinstance(value, dict):
+        raise SettingsError(f"{path}: label_cutoffs must be a mapping of cut-off to number")
+    unknown, missing = sorted(map(str, set(value) - names)), sorted(names - set(value))
+    if unknown or missing:
+        raise SettingsError(f"{path}: label_cutoffs has unknown keys {unknown}, missing keys {missing}")
+    for name in MONEY_CUTOFFS:
+        _number(path, name, value[name], "an amount of 0 or more")
+    for name in SHARE_CUTOFFS:
+        _number(path, name, value[name], "a fraction from 0 to 1, such as 0.15", highest=1)
+    for name in ERROR_CUTOFFS:
+        _number(path, name, value[name], "a number of 0 or more")
+    for name in DAY_CUTOFFS:
+        if _positive_int(path, f"label_cutoffs.{name}", value[name]) > YEAR_DAYS:
+            raise SettingsError(f"{path}: label_cutoffs.{name} must be at most {YEAR_DAYS} days, got {value[name]!r}")
+    return Cutoffs(**value)
+
+
+def _number(path: Path, name: str, value: object, wanted: str, highest: float = math.inf) -> None:
+    number = not isinstance(value, bool) and isinstance(value, (int, float))
+    if not number or not 0 <= value <= highest or value == math.inf:
+        raise SettingsError(f"{path}: label_cutoffs.{name} must be {wanted}, got {value!r}")
 
 
 def _positive_int(path: Path, key: str, value: object, minimum: int = 1) -> int:

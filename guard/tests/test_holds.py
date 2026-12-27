@@ -10,7 +10,7 @@ from guard.change_record import ChangeRecord, RecordError
 from guard.guard import Outcome
 from guard.holds import COLUMNS, MOVES, STATUSES, HoldError, HoldQueue, HoldRequest, same_name
 from guard.settings import SettingsError, load_settings
-from guard.tests.helpers import DEC_2026, FakeTool, audit_log, context, propose
+from guard.tests.helpers import CUTOFFS, DEC_2026, LABEL_SETTINGS, FakeTool, audit_log, context, propose
 from guard.tests.message_helpers import Desk, message
 
 ASKED = ["id", "fingerprint", "client", "agent", "tool", "args", "action", "params", "resolved", "labels", "value_moved",
@@ -146,7 +146,7 @@ def test_a_move_needs_the_state_it_was_read_in(parts):
     queue, log = parts
     hold, _ = add(queue, log)
     with queue.locked(DEC_2026, log) as holds:
-        holds.move(hold, "approved", "yes", "p")
+        holds.move(hold, "approved", "yes", "p", valid_hours=24)
     with queue.locked(DEC_2026, log) as holds, pytest.raises(HoldError, match="no longer pending"):
         holds.move(hold, "rejected", "no", "p")
 
@@ -174,7 +174,7 @@ def test_finish_does_not_depend_on_the_log(parts):
     queue, log = parts
     hold, _ = add(queue, log)
     with queue.locked(DEC_2026, log) as holds:
-        holds.move(holds.move(hold, "approved", "yes", "p"), "running", "go")
+        holds.move(holds.move(hold, "approved", "yes", "p", valid_hours=24), "running", "go")
     add(queue, log, replace(REQUEST, tool="other"), hours=1)
     log.path.unlink()
     queue.finish(1, "done", DEC_2026 + timedelta(hours=2))  # hold 2 is past its deadline, and there is no log
@@ -231,7 +231,7 @@ GOOD = {
     "client": "c", "ordering_interval_days": 7, "run_length": "calendar_month", "timezone": "UTC", "history_days": 365,
     "record_path": "r.sqlite", "audit_path": "r-audit.jsonl", "shelf_life_divisor": 3,
     "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31, "linked_values": {"reorder_point": "lead_time"},
-    "approvers": ["demo-planner-1", "demo-planner-2"], "hold_expires_after_hours": 24,
+    "approvers": ["demo-planner-1", "demo-planner-2"], "hold_expires_after_hours": 24, **LABEL_SETTINGS,
 }
 
 
@@ -247,7 +247,7 @@ def test_the_hold_settings_load(tmp_path, value, hours):
     assert settings.hold_expires_after_hours == hours and settings.approvers == ("demo-planner-1", "demo-planner-2")
 
 
-@pytest.mark.parametrize("key", ["approvers", "hold_expires_after_hours"])
+@pytest.mark.parametrize("key", ["approvers", "hold_expires_after_hours", "approval_valid_hours", "label_cutoffs"])
 def test_the_hold_settings_are_required(tmp_path, key):
     with pytest.raises(SettingsError, match=key):
         load(tmp_path, **{key: "leave out"})
@@ -268,8 +268,10 @@ def test_a_bad_approvers_list_is_refused(tmp_path, value):
         load(tmp_path, approvers=value)
 
 
-def test_quillmere_names_made_up_approvers_and_a_day():
+def test_quillmere_names_made_up_approvers_never_expires_a_pending_hold_and_gives_an_approval_a_day():
     from guard.settings import REPO_DIR
 
     settings = load_settings(REPO_DIR / "guard" / "clients" / "quillmere.yaml")
-    assert settings.approvers == ("demo-planner-1", "demo-planner-2") and settings.hold_expires_after_hours == 24
+    assert settings.approvers == ("demo-planner-1", "demo-planner-2")
+    assert settings.hold_expires_after_hours is None and settings.approval_valid_hours == 24
+    assert settings.label_cutoffs == CUTOFFS

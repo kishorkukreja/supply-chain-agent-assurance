@@ -10,10 +10,10 @@ import numpy as np
 import pytest
 import yaml
 
-from guard.guard import check
+from guard.guard import Outcome, check
 from guard.limits import cover_limit, data_age_problem, raise_limit, shelf_life_cover_days
 from guard.settings import SettingsError, load_settings
-from guard.tests.helpers import DATA_END, MAPPING, UTC, Clock, args, band, context, item, planning, propose
+from guard.tests.helpers import DATA_END, LABEL_SETTINGS, MAPPING, UTC, Clock, args, band, context, item, planning, propose, propose_as_approved
 
 FLAT = np.full(365, 10.0)
 SPIKY = np.array([0.0, 20.0] * 182 + [0.0])
@@ -88,8 +88,9 @@ def test_limits_are_at_least_one_unit(tmp_path):
     the_item = item(daily=rare, level=0, target=0.5, shelf_life=9, channel="QCOM")
     ctx = context(tmp_path, the_item, space={"QCOM": 1})
     assert (band(ctx).shelf_limit, band(ctx).space_limit, band(ctx).raise_limit) == (1, 1, 1)
-    assert not propose(ctx, 2)[0].allowed
-    assert propose(ctx, 1)[0].allowed
+    assert propose(ctx, 2)[0].outcome is Outcome.BLOCK
+    ran, _, held = propose_as_approved(ctx, 1)  # nothing sold in the last 28 days, so a person approves the raise
+    assert held == ["no_recent_sales"] and ran.allowed, ran.reason
 
 
 def test_limits_round_down_to_whole_units(tmp_path):
@@ -142,8 +143,13 @@ def test_no_clash_wording_when_the_floor_is_under_the_limits(tmp_path):
 
 @pytest.mark.parametrize("value, allowed", [(50, True), (51, False)])
 def test_floor_above_the_whole_shelf_life_of_demand_is_called_worse(tmp_path, value, allowed):
-    decision, _ = run(tmp_path, spiky(shelf_life=3), value)
-    assert decision.allowed is allowed
+    ctx = context(tmp_path, spiky(shelf_life=3))
+    decision, _ = propose(ctx, value)
+    # At the floor the raise ends above what the whole shelf life can sell, so a person approves it (group 3).
+    assert decision.outcome is (Outcome.HOLD if allowed else Outcome.BLOCK)
+    if allowed:
+        ran, tool, held = propose_as_approved(ctx, value)
+        assert held == ["above_shelf_life_demand"] and ran.allowed and len(tool.calls) == 1, ran.reason
     assert "CLASH: the floor of 50 overrides the shelf life limit of 9" in decision.reason
     assert "WORSE: the floor of 50 is also more than the 29.9 units" in decision.reason
     assert "whole 3-day shelf life" in decision.reason
@@ -171,7 +177,7 @@ GOOD = {
     "shelf_life_divisor": 3,
     "channel_space_days": {"QCOM": 3, "RETAIL": "no_limit"}, "max_data_age_days": 31,
     "linked_values": {"reorder_point": "lead_time"},
-    "approvers": ["demo-planner-1"], "hold_expires_after_hours": 24,
+    "approvers": ["demo-planner-1"], "hold_expires_after_hours": 24, **LABEL_SETTINGS,
 }
 NEW_KEYS = ["shelf_life_divisor", "channel_space_days", "max_data_age_days"]
 BAD = [0, True, "three", -1, None, 1.5]

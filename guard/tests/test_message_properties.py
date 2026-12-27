@@ -13,10 +13,10 @@ from guard.approved import run_approved
 from guard.change_record import RecordError
 from guard.guard import Outcome
 from guard.holds import HoldError
-from guard.tests.helpers import DEC_2026, FakeTool
+from guard.tests.helpers import DEC_2026, FakeTool, context
 from guard.tests.message_helpers import HOUR, MICRO, TOOL, Desk, message, message_mapping
 
-LIFETIME = 24 * HOUR
+PENDING, APPROVAL = 24 * HOUR, 30 * HOUR  # how long a hold waits for an answer, and then to be run
 WAITING, OPEN = ("pending", "approved"), ("pending", "approved", "running", "raised")
 
 VARIANTS = st.tuples(st.sampled_from(["SUP1", "SUP2"]), st.sampled_from(["first text", "second text"]))
@@ -68,7 +68,7 @@ def play(desk: Desk, other_agent, steps, seen: Counter) -> None:
                 found = [n for n, h in model.holds.items() if h["key"] == values[0] and h["status"] in OPEN]
                 if not found:
                     number = len(model.holds) + 1
-                    model.holds[number] = {"key": values[0], "status": "pending", "expires": model.now + LIFETIME,
+                    model.holds[number] = {"key": values[0], "status": "pending", "expires": model.now + PENDING,
                                            "sent": 0}
                     assert (decision.outcome, decision.hold_id) == (Outcome.HOLD, number)
                 else:
@@ -104,6 +104,8 @@ def play(desk: Desk, other_agent, steps, seen: Counter) -> None:
                     assert status not in allowed_from
                 else:
                     assert status in allowed_from
+                    if kind == "approve":
+                        hold["expires"] = model.now + APPROVAL
                     hold["status"] = {"approve": "approved", "reject": "rejected"}.get(kind) or (
                         "applied" if values[1] else "not_applied")
             else:
@@ -159,7 +161,7 @@ def test_a_message_only_goes_out_on_a_good_approval():
     @given(STEPS)
     def check(steps):
         with tempfile.TemporaryDirectory() as folder:
-            desk = Desk(Path(folder))
+            desk = Desk(Path(folder), context(Path(folder), approval_hours=30))
             desk.tool = FakeTool()
             desk.suppliers("SUP1,True,planning@sup1.example", "SUP2,True,planning@sup2.example")
             elsewhere = Path(folder) / "other"

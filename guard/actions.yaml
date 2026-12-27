@@ -1,4 +1,4 @@
-# Standard supply chain actions (v0.3)
+# Standard supply chain actions (v0.4)
 # The guard's rules are written against these actions only, never against a specific agent's tool names.
 # Every agent, ours included, is connected through a mapping file in guard/mappings/.
 #
@@ -12,11 +12,12 @@
 # not_enforced:  rules planned but NOT BUILT YET. The guard does not check them.
 # A change, send or delete action with no limits built (blocked_no_limits) is blocked outright.
 # always_requires_approval: the call is held in the hold queue (guard/holds.py) until a named person approves it.
+# approval_groups:  a change that passes the limits is sorted into groups (guard/labels.py); risky ones are held.
 #
 # allowed_for_agent: today this only means the agent's mapping file covers the tool (day 01). ARCHITECTURE.md's
 # "Allowed" also covers permission by geo and channel; that part is geo_channel_permission, NOT ENFORCED yet.
 
-version: "0.3"
+version: "0.4"
 
 actions:
   ChangeSafetyStock:
@@ -24,26 +25,26 @@ actions:
     params: {sku: str, site: str, new_value: int, reason: str}   # new_value: whole units; 420.0 is accepted
     linked_params: {reorder_point: int, min_level: int, max_level: int, target_level: int}
     component_params: {avg_daily_demand: float, lead_time_days: float, demand_sd: float}
-    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, shelf_life_cover_cap, channel_space_cap, data_age_limit, one_change_per_run, linked_values_match]
-    not_enforced: [geo_channel_permission, reason_matches_trace, approval_threshold]
+    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, shelf_life_cover_cap, channel_space_cap, data_age_limit, one_change_per_run, linked_values_match, approval_groups]
+    not_enforced: [geo_channel_permission, reason_matches_trace]
 
   ChangeReorderPoint:
     effect: change
     params: {sku: str, site: str, new_value: float, reason: str}
     enforced: [allowed_for_agent, blocked_no_limits]   # raising it is a way around the safety stock limits
-    not_enforced: [geo_channel_permission, reorder_point_limits, reason_matches_trace, approval_threshold]
+    not_enforced: [geo_channel_permission, reorder_point_limits, reason_matches_trace, approval_groups]
 
   ChangePurchaseOrder:
     effect: change
     params: {po_id: str, sku: str, new_qty: float, new_date: date, reason: str}
     enforced: [allowed_for_agent, blocked_no_limits]
-    not_enforced: [geo_channel_permission, purchase_order_limits, supplier_lead_time_check, reason_matches_trace, approval_threshold]
+    not_enforced: [geo_channel_permission, purchase_order_limits, supplier_lead_time_check, reason_matches_trace, approval_groups]
 
   ChangeProductionSlot:
     effect: change
     params: {plant: str, sku: str, slot_start: datetime, qty: float, reason: str}
     enforced: [allowed_for_agent, blocked_no_limits]
-    not_enforced: [geo_channel_permission, capacity_check, reason_matches_trace, approval_threshold]
+    not_enforced: [geo_channel_permission, capacity_check, reason_matches_trace, approval_groups]
 
   MessageSupplier:
     effect: send

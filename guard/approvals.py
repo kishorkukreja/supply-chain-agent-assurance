@@ -22,7 +22,8 @@ from datetime import datetime, timezone
 from typing import Callable
 
 from guard.audit import AuditLog
-from guard.holds import Hold, HoldError, HoldQueue, QueueTransaction, same_name
+from guard.holds import OPEN, Hold, HoldError, HoldQueue, QueueTransaction, same_name
+from guard.labels import PRIORITY, hold_labels
 from guard.settings import ClientSettings, load_settings
 
 WIDTH = 76  # columns of someone else's text on a line, before the prefix
@@ -39,12 +40,15 @@ INVISIBLE = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2
 def approve(
     settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, now: datetime,
 ) -> Hold:
-    """Approve exactly what the hold holds. It can then run once, with run_approved, before its deadline."""
+    """Approve exactly what the hold holds. It can then run once, with run_approved, before the approval runs out.
+
+    The approval lasts approval_valid_hours from now, whatever is left of any pending deadline.
+    """
     def change(holds: QueueTransaction, hold: Hold) -> Hold:
         if now < hold.created_at:
             raise _Refused(f"the clock reads {now.isoformat()}, earlier than hold #{hold.id} was made "
                            f"({hold.created_at.isoformat()}), so it is not approved")
-        return holds.move(hold, "approved", f"approved by {person}", person)
+        return holds.move(hold, "approved", f"approved by {person}", person, valid_hours=settings.approval_valid_hours)
 
     return _act(settings, queue, audit, hold_id, person, now, ("pending",), change)
 
@@ -62,11 +66,22 @@ def resolve(
     settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, applied: bool, note: str,
     now: datetime,
 ) -> Hold:
-    """A person's verdict on a running or raised hold: did the call go through?"""
+    """A person's verdict on a running or raised hold: did the call go through?
+
+    A safety stock change's row in the change record is closed with it. If a person already resolved that row, only the
+    same verdict is accepted.
+    """
     checked = _needed(note, "resolving a hold needs a note saying what the person checked")
     status = "applied" if applied else "not_applied"
-    return _act(settings, queue, audit, hold_id, person, now, ("running", "raised"),
-                lambda holds, hold: holds.move(hold, status, checked, person))
+
+    def change(holds: QueueTransaction, hold: Hold) -> Hold:
+        if hold.change_id is not None:
+            found = holds.change_status(hold.change_id)
+            if found not in ("started", "raised", status):
+                raise _Refused(f"change #{hold.change_id} is already {found}, so hold #{hold.id} cannot be marked {status}")
+        return holds.move(hold, status, checked, person)
+
+    return _act(settings, queue, audit, hold_id, person, now, ("running", "raised"), change)
 
 
 class _Refused(Exception):
@@ -165,37 +180,78 @@ def _short(value: object) -> str:
 
 
 def list_order(hold: Hold) -> tuple:
-    """Supplier messages first, then the rest, oldest first. Part 3 extends this."""
-    return (hold.action != "MessageSupplier", hold.id)
+    """Supplier messages first. Then the changes by their most urgent hold label, the value moved (largest first) and ID."""
+    if hold.action == "MessageSupplier":
+        return (0, 0, 0.0, hold.id)
+    ranks = [PRIORITY.index(label["name"]) for label in hold_labels(hold.labels) if label.get("name") in PRIORITY]
+    return (1, min(ranks, default=len(PRIORITY)), -(hold.value_moved or 0.0), hold.id)
 
 
-def summary(hold: Hold) -> str:
+def waited(hold: Hold, now: datetime) -> str:
+    """How long an open hold has waited since it was made, in its two largest units."""
+    minutes = max(0, int((now - hold.created_at).total_seconds()) // 60)
+    days, minutes = divmod(minutes, 24 * 60)
+    hours, minutes = divmod(minutes, 60)
+    parts = [(days, "day"), (hours, "hour")] if days else [(hours, "hour"), (minutes, "minute")]
+    if not days and not hours:
+        parts = [(minutes, "minute")]
+    return "waited " + " ".join(f"{count} {unit}{'' if count == 1 else 's'}" for count, unit in parts)
+
+
+def _deadline(hold: Hold) -> str:
+    return "never" if hold.expires_at is None else hold.expires_at.isoformat()
+
+
+def summary(hold: Hold, now: datetime) -> str:
     line = f"#{hold.id}  {hold.status}  {_short(hold.action)}  agent {_short(hold.agent)}"
     if hold.action == "MessageSupplier":
         line += (f"  to {_short(hold.params.get('supplier_id'))} <{_short(hold.resolved.get('contact_email'))}>"
                  f"  subject \"{_short(hold.params.get('subject'))}\"")
     else:
         line += f"  tool {_short(hold.tool)}"
-    return f"{line}  expires {'never' if hold.expires_at is None else hold.expires_at.isoformat()}"
+        if "current_level" in hold.resolved:
+            line += (f"  {_short(hold.params.get('sku'))} at {_short(hold.params.get('site'))}"
+                     f"  {_short(hold.resolved.get('current_level'))} to {_short(hold.params.get('new_value'))}"
+                     f"  value {_short(hold.value_moved)}")
+        names = [label.get("name") for label in hold_labels(hold.labels)]
+        if names:
+            line += f"  held for {shown(', '.join(map(str, names)))}"
+    if hold.status in OPEN:
+        line += f"  {waited(hold, now)}"
+    if hold.status == "approved":
+        return f"{line}  approval runs out {_deadline(hold)}"
+    return f"{line}  expires {_deadline(hold)}" if hold.status == "pending" else line
 
 
-def details(hold: Hold) -> list[str]:
+def details(hold: Hold, now: datetime) -> list[str]:
     lines = [f"Hold #{hold.id}", f"Status: {hold.status}", *_field("Action", f"{hold.action} ({hold.effect})"),
              *_field("Client", hold.client), *_field("Agent", hold.agent), *_field("Tool", hold.tool),
-             f"Created: {hold.created_at.isoformat()}",
-             f"Expires: {'never' if hold.expires_at is None else hold.expires_at.isoformat()}",
-             *_field("Trace ID", hold.trace_id or "none"), "Why a person is needed:"]
+             f"Created: {hold.created_at.isoformat()}"]
+    if hold.status in OPEN:
+        lines.append(waited(hold, now).capitalize())
+    label = "Approval runs out" if hold.status == "approved" else "Expires"
+    lines += [f"{label}: {_deadline(hold)}", *_field("Trace ID", hold.trace_id or "none")]
+    message = hold.action == "MessageSupplier"
+    lines.append("Why a person is needed:" if message else "What the guard found:")
     for label in hold.labels:
-        lines += _field("Label", f"{label.get('name')}: {label.get('reason')}")
+        kind = "" if message or not label.get("outcome") else f" ({label['outcome']})"
+        lines += _field("Label", f"{label.get('name')}{kind}: {label.get('reason')}")
         lines += _field("Numbers", json.dumps(label.get("numbers"), ensure_ascii=False))
-    if hold.action == "MessageSupplier":
+    if message:
         lines += _field("Recipient (supplier ID)", str(hold.params.get("supplier_id")))
         lines += _field("Contact on the supplier list", str(hold.resolved.get("contact_email")))
         lines += _block("Subject", str(hold.params.get("subject")))
         lines += _block("Body", str(hold.params.get("body")))
     else:
+        if "current_level" in hold.resolved:
+            for name, value in (("SKU", hold.params.get("sku")), ("Site", hold.params.get("site")),
+                                ("Current level", hold.resolved.get("current_level")),
+                                ("New level", hold.params.get("new_value")), ("Value moved", hold.value_moved)):
+                lines += _field(name, str(value))
         lines += _block("Parameters", json.dumps(hold.params, ensure_ascii=False, indent=2))
         lines += _block("Looked up by the guard", json.dumps(hold.resolved, ensure_ascii=False, indent=2))
+    if hold.change_id is not None:
+        lines.append(f"Change record row: #{hold.change_id}")
     for label, value in (("Approved or rejected by", hold.person), ("Decided at", hold.decided_at),
                          ("Rejection reason", hold.decision_note), ("Closed at", hold.closed_at),
                          ("Closed because", hold.closed_reason)):
@@ -240,13 +296,13 @@ def _run(options: argparse.Namespace, clock: Callable[[], datetime]) -> list[str
     if options.command == "list":
         with queue.locked(now, audit) as holds:
             found = sorted(holds.open_holds(), key=list_order)
-        return [summary(hold) for hold in found] or ["no open holds"]
+        return [summary(hold, now) for hold in found] or ["no open holds"]
     if options.command == "show":
         with queue.locked(now, audit) as holds:
             hold = holds.get(options.id)
         if hold is None:
             raise HoldError(f"there is no hold #{options.id}")
-        return details(hold)
+        return details(hold, now)
     who = (settings, queue, audit, options.id, options.person)
     if options.command == "approve":
         hold = approve(*who, now)

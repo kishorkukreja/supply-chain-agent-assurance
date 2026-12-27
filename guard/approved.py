@@ -2,21 +2,25 @@
 
 It imports from guard.py and never the other way round. Order:
   1. one transaction: expire old holds; the hold must be this agent's and approved; the call, the approver and every
-     guard check must still match what was approved; then mark it running and write the run line;
+     guard check must still match what was approved; for a safety stock change the limits must still pass, the current
+     level must be the one the person saw and no new hold label may have appeared; then reserve the run in the change
+     record, mark the hold running and write the run line;
   2. run the tool once, with the arguments stored in the hold;
-  3. mark it done or raised, then write the outcome line.
+  3. mark the hold, and its change row, done or raised in one transaction, then write the outcome line.
 A crash after step 1 leaves the hold running. It is never retried: a person resolves it (guard/approvals.py).
 """
 from __future__ import annotations
 
 import copy
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime
 from typing import Any, Callable
 
 from guard.audit import AuditError
+from guard.change_record import read_state, start_change
 from guard.exact import canonical
 from guard.guard import (
+    MESSAGE_ACTION,
     NO_LOG_REASON,
     AgentMapping,
     Decision,
@@ -24,7 +28,9 @@ from guard.guard import (
     GuardContext,
     OpenRecord,
     Outcome,
+    Proposal,
     Trail,
+    assess,
     blocked,
     judge,
     log_block,
@@ -36,6 +42,7 @@ from guard.guard import (
     unlogged,
 )
 from guard.holds import Hold, QueueTransaction, same_name
+from guard.labels import hold_labels
 
 
 def run_approved(
@@ -44,7 +51,8 @@ def run_approved(
 ) -> tuple[Decision, Any]:
     """Run hold `hold_id` if it is approved and `tool` and `args` are what was approved. Else (decision, None).
 
-    A different tool or argument cancels the hold, and so does a check that no longer passes. A call from another agent
+    A different tool or argument cancels the hold, and so does a check that no longer passes, a current level that has
+    moved, or a new reason for a person. A call from another agent
     or client, a hold that is not approved, a clock or a log that cannot be used change nothing. Another agent or client
     learns nothing about the hold, and its line carries the caller's own agent, client and arguments. What happens after
     the tool ran is reported as by guarded_call.
@@ -80,7 +88,7 @@ def run_approved(
                 write_call(replace(decision, reason=f"{decision.reason}; it belongs to agent {hold.agent!r} of client "
                                                     f"{hold.client!r}"))
             else:
-                decision = _claim(queue, hold, mapping, tool, args, inexact, context, now, trace_id)
+                decision, hold = _claim(queue, hold, mapping, tool, args, inexact, context, now, trace_id)
     except AuditError as err:
         return unlogged(asked, err), None
     except BaseException as err:
@@ -105,23 +113,33 @@ def _made_by(hold: Hold, call: Trail) -> bool:
 def _claim(
     queue: QueueTransaction, hold: Hold, mapping: AgentMapping, tool: str, args: Any, inexact: str | None,
     context: GuardContext, now: datetime, trace_id: str | None,
-) -> Decision:
-    """Refuse, cancel, or mark running, inside the queue's transaction. Every branch writes its line there."""
-    decision = Decision(Outcome.BLOCK, "", hold.tool, hold.action, Effect(hold.effect), hold.params, hold.id)
+) -> tuple[Decision, Hold]:
+    """Refuse, cancel, or mark running, inside the queue's transaction. Every branch writes its line there.
+
+    Returns the decision and the hold as it now stands.
+    """
+    decision = Decision(Outcome.BLOCK, "", hold.tool, hold.action, Effect(hold.effect), hold.params, hold.id, hold.labels)
     lines = replace(hold, trace_id=trace_id if isinstance(trace_id, str) else None)  # this call's trace, not the first
     problem = _left_as_it_is(hold, now)
     if problem is not None:
         queue.line(lines, "run", "block", problem)
-        return blocked(decision, problem)
-    problem = _no_longer_stands(hold, mapping, tool, args, inexact, context, now)
-    if problem is not None:
-        reason = f"hold #{hold.id} is cancelled and its approval is gone: {problem}"
+        return blocked(decision, problem), hold
+    found = _recheck(queue, hold, mapping, tool, args, inexact, context, now)
+    if found.judged is not None:  # a safety stock change: the run line carries what was worked out now
+        decision = replace(decision, labels=found.judged.labels, measures=found.judged.measures)
+    now_lines = replace(lines, labels=decision.labels)
+    if found.problem is not None:
+        reason = f"hold #{hold.id} is cancelled and its approval is gone: {found.problem}"
         queue.move(lines, "cancelled", reason)
-        queue.line(lines, "run", "block", reason)
-        return blocked(decision, reason)
+        queue.line(now_lines, "run", "block", reason, measures=decision.measures)
+        return blocked(decision, reason), hold
     reason = f"hold #{hold.id}: approved by {hold.person}, unchanged, and every check still passes"
-    queue.move(lines, "running", reason)  # writes the run line that allows it
-    return replace(decision, outcome=Outcome.ALLOW, reason=reason)
+    change_id = None
+    if found.proposal is not None:
+        p = found.proposal
+        change_id = start_change(queue.conn, p.sku, p.site, p.run, found.current_level, p.new_value, hold.tool, now)
+    claimed = queue.move(now_lines, "running", reason, change_id=change_id, measures=decision.measures)  # writes the run line
+    return replace(decision, outcome=Outcome.ALLOW, reason=reason), claimed
 
 
 def _left_as_it_is(hold: Hold, now: datetime) -> str | None:
@@ -135,10 +153,41 @@ def _left_as_it_is(hold: Hold, now: datetime) -> str | None:
     return None
 
 
-def _no_longer_stands(
-    hold: Hold, mapping: AgentMapping, tool: str, args: Any, inexact: str | None, context: GuardContext, now: datetime,
-) -> str | None:
-    """None if the approval still covers this call, else what changed."""
+@dataclass(frozen=True)
+class _Recheck:
+    """What running every check again found."""
+
+    problem: str | None = None  # why the approval no longer covers this call
+    judged: Decision | None = None  # a safety stock change as judged now, with its labels and measures
+    proposal: Proposal | None = None  # set, with current_level, when a run is to be reserved
+    current_level: int | None = None
+
+
+def _recheck(
+    queue: QueueTransaction, hold: Hold, mapping: AgentMapping, tool: str, args: Any, inexact: str | None,
+    context: GuardContext, now: datetime,
+) -> _Recheck:
+    """Check that the approval still covers this call, with the current mapping, data and change record."""
+    problem = _call_changed(hold, tool, args, inexact, context)
+    if problem is not None:
+        return _Recheck(problem)
+    decision, held = judge(mapping, hold.tool, copy.deepcopy(hold.args), None, context, now, None)
+    if decision.outcome is Outcome.BLOCK:
+        return _Recheck(f"the guard's checks no longer pass: {decision.reason}")
+    proposal = held if isinstance(held, Proposal) else None
+    resolved = hold.resolved if proposal is not None else getattr(held, "resolved", {})
+    changed = [f"the {name} is now {new!r}, not {old!r}" for name, old, new in (
+        ("action", hold.action, decision.action),
+        *((name, hold.params.get(name), decision.params.get(name)) for name in sorted({*hold.params, *decision.params})),
+        *((name, hold.resolved.get(name), resolved.get(name)) for name in sorted({*hold.resolved, *resolved})),
+    ) if canonical(old) != canonical(new)]
+    if changed or proposal is None:
+        return _Recheck("; ".join(changed) or None)
+    return _recheck_change(queue, hold, proposal, decision, context)
+
+
+def _call_changed(hold: Hold, tool: str, args: Any, inexact: str | None, context: GuardContext) -> str | None:
+    """None if this is the approved call and the approver may still approve it."""
     if inexact is not None:
         return inexact
     if type(tool) is not str or tool != hold.tool:
@@ -147,16 +196,30 @@ def _no_longer_stands(
         return f"the call differs from the approved one in {_differences(hold.args, args)}"
     if hold.person not in context.settings.approvers or same_name(hold.person, hold.agent):
         return f"{hold.person!r}, who approved it, may no longer approve for this agent"
-    decision, held = judge(mapping, hold.tool, copy.deepcopy(hold.args), None, context, now, None)
-    if decision.outcome is Outcome.BLOCK:
-        return f"the guard's checks no longer pass: {decision.reason}"
-    resolved = getattr(held, "resolved", {})
-    changed = [f"the {name} is now {new!r}, not {old!r}" for name, old, new in (
-        ("action", hold.action, decision.action),
-        *((name, hold.params.get(name), decision.params.get(name)) for name in sorted({*hold.params, *decision.params})),
-        *((name, hold.resolved.get(name), resolved.get(name)) for name in sorted({*hold.resolved, *resolved})),
-    ) if canonical(old) != canonical(new)]
-    return "; ".join(changed) or None
+    return None
+
+
+def _recheck_change(
+    queue: QueueTransaction, hold: Hold, proposal: Proposal, decision: Decision, context: GuardContext,
+) -> _Recheck:
+    """The limits against the record as it is now, the level the person saw, and no new reason for a person.
+
+    A label that has gone, or a new automatic one, changes nothing.
+    """
+    state = read_state(queue.conn, proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
+    judged, current = assess(context, proposal, state, decision)
+    if judged.outcome is Outcome.BLOCK:
+        return _Recheck(f"the guard's checks no longer pass: {judged.reason}", judged)
+    approved_level = hold.resolved.get("current_level")
+    if current != approved_level:
+        return _Recheck(f"the current level is now {current}, not the {approved_level} the approval was given for; ask "
+                        "again", judged)
+    seen = {label.get("name") for label in hold_labels(hold.labels)}
+    new = [label for label in hold_labels(judged.labels) if label["name"] not in seen]
+    if new:
+        named = "; ".join(f"{label['name']}: {label['reason']}" for label in new)
+        return _Recheck(f"there is a new reason for a person that the approval did not cover ({named}); ask again", judged)
+    return _Recheck(judged=judged, proposal=proposal, current_level=current)
 
 
 def _differences(approved: dict[str, Any], sent: Any) -> str:
@@ -183,11 +246,11 @@ def _run_claimed(
         _never_started(err, hold, context)
         raise
     trail = _trail(context, hold, trace_id)
-    record = OpenRecord(lambda status: context.holds.finish(hold.id, status, context.clock()),
-                        f"hold #{hold.id}", "hold queue", "running")
+    row = f"hold #{hold.id}" if hold.action == MESSAGE_ACTION else f"hold #{hold.id} (change #{hold.change_id})"
+    record = OpenRecord(lambda status: context.holds.finish(hold.id, status, context.clock()), row, "hold queue", "running")
 
     def write_outcome(line: Decision, **outcome: Any) -> None:
-        trail.write(line, read_clock(context)[0], event="outcome", **outcome)
+        trail.write(line, read_clock(context)[0], event="outcome", change_id=hold.change_id, **outcome)
 
     return run_tool(tool_fn, sent, decision, record, write_outcome)
 

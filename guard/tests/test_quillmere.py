@@ -7,6 +7,7 @@ They assume numpy's random stream for the generator does not change (numpy pinne
 import json
 import subprocess
 import sys
+from collections import Counter
 from dataclasses import replace
 from datetime import date, datetime
 
@@ -15,14 +16,14 @@ import pytest
 
 from guard.audit import AuditLog
 from guard.change_record import ChangeRecord
-from guard.guard import GUARD_DIR, GuardContext, Outcome, guarded_call, item_band
+from guard.guard import GUARD_DIR, GuardContext, Outcome, check, guarded_call, item_band
 from guard.holds import HoldQueue
 from guard.limits import judge_change
 from guard.linked import linked_value
 from guard.planning_data import load_planning_data
 from guard.settings import REPO_DIR, load_settings
 from guard.suppliers import SupplierList
-from guard.tests.helpers import UTC, Clock, FakeTool, propose
+from guard.tests.helpers import MAPPING, UTC, Clock, FakeTool, args, held_for, propose, propose_as_approved, right_reorder_point
 from guard.tests.message_helpers import TOOL, message, message_mapping
 
 QUILLMERE_SETTINGS = GUARD_DIR / "clients" / "quillmere.yaml"
@@ -82,8 +83,9 @@ def test_real_pair_raise_to_cap_runs_and_cap_plus_one_is_blocked(quillmere, tmp_
     band = item_band(quillmere.items[(sku, site)], settings)
     blocked, tool = propose(ctx, band.cap + 1, sku=sku, site=site)
     assert not blocked.allowed and f"cap {band.cap}" in blocked.reason and tool.calls == []
-    allowed, tool = propose(ctx, band.cap, sku=sku, site=site)
-    assert allowed.allowed, allowed.reason
+    # At the cap the raise is far above anything this item sold without a promotion, so a person approves it (group 6).
+    ran, tool, held = propose_as_approved(ctx, band.cap, sku=sku, site=site)
+    assert held == ["above_promotion_free_peak"] and ran.allowed, ran.reason
     assert len(tool.calls) == 1
 
 
@@ -188,3 +190,57 @@ def test_messages_are_judged_against_the_generated_supplier_list(quillmere, quil
         decision, _ = guarded_call(mapping, TOOL, message(supplier=row.supplier_id), tool, ctx)
         assert decision.outcome is (Outcome.HOLD if row.approved == "True" else Outcome.BLOCK), decision.reason
     assert (rows.approved == "True").any() and (rows.approved != "True").any() and tool.calls == []
+
+
+# --- Day 05: how many of the changes that pass the limits need a person ---------------------------------------------
+# Kish's reference numbers were worked out apart from the guard. Group 11 was 103 there, with the standard error from
+# daily demand. The guard takes it from weekly totals, because daily demand is not independent: 102.
+
+RAISE_TO_LIMIT = {
+    "a_item_raise": 106, "large_move": 78, "above_shelf_life_demand": 12, "demand_falling": 25,
+    "above_promotion_free_peak": 211, "raise_to_floor": 246, "demand_moved_same_way": 102, "small_value": 528,
+    "no_group": 20,
+}
+FLOOR_FROM_BELOW = {
+    "a_item_raise": 16, "above_shelf_life_demand": 12, "demand_falling": 3, "raise_to_floor": 293,
+    "demand_moved_same_way": 84, "small_value": 277,
+}
+CUT_TO_FLOOR = {
+    "large_move": 2, "a_item_cut": 106, "demand_moved_same_way": 1, "small_value": 220, "low_class_cut": 448,
+}
+
+
+def moves(data, settings, which: str) -> dict:
+    """The new level proposed for each pair in one of the three sets of changes."""
+    bands = {key: item_band(i, settings) for key, i in data.items.items()}
+    wanted = {
+        "raise to the limit": lambda i, b: b.raise_limit if b.raise_limit > i.current_level else None,
+        "from below the floor to it": lambda i, b: b.floor if i.current_level < b.floor else None,
+        "cut to the floor": lambda i, b: b.floor if i.current_level > b.floor else None,
+    }[which]
+    found = {key: wanted(i, bands[key]) for key, i in data.items.items()}
+    return {key: value for key, value in found.items() if value is not None}
+
+
+@pytest.mark.parametrize("which, proposals, held, no_group, counts", [
+    ("raise to the limit", 778, 290, 20, RAISE_TO_LIMIT),
+    ("from below the floor to it", 293, 31, 0, FLOOR_FROM_BELOW),
+    ("cut to the floor", 554, 108, 0, CUT_TO_FLOOR),
+])
+def test_day_05_counts(quillmere, tmp_path, which, proposals, held, no_group, counts):
+    """Every change judged on its own, against an empty change record, with the right reorder point."""
+    ctx = quillmere_context(quillmere, tmp_path, AFTER_DATA)
+    changes = moves(quillmere, ctx.settings, which)
+    assert len(changes) == proposals
+    found = []
+    for (sku, site), value in sorted(changes.items()):
+        item = quillmere.items[(sku, site)]
+        point = right_reorder_point(value, item.planning_avg_demand, item.lead_time_days)
+        found.append(check(MAPPING, "propose_policy_change", args(value, sku, site, point), ctx))
+    assert not [d.reason for d in found if d.outcome is Outcome.BLOCK]  # the limits allow every one of them
+    assert Counter(label["name"] for d in found for label in d.labels) == counts
+    with_a_group = [d for d in found if d.outcome is Outcome.HOLD and held_for(d) != ["no_group"]]
+    assert len(with_a_group) == held
+    assert sum(held_for(d) == ["no_group"] for d in found) == no_group
+    if which == "raise to the limit":
+        assert sum(held_for(d) == ["above_promotion_free_peak"] for d in found) == 127

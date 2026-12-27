@@ -117,3 +117,9 @@ def run_id(now: datetime, run_length: str) -> str:
         raise ValueError("the guard's clock must return a time zone aware datetime")
     utc = now.astimezone(timezone.utc)
     return f"{utc.year:04d}-{utc.month:02d}"
+
+
+def previous_run(run: str) -> str:
+    """The calendar month before a run, "2027-01" giving "2026-12"."""
+    year, month = map(int, run.split("-"))
+    return f"{year - 1:04d}-12" if month == 1 else f"{year:04d}-{month - 1:02d}"

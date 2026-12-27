@@ -10,8 +10,20 @@ shelf_life_divisor: 3              # safety stock cover may not exceed a third o
 channel_space_days: {QCOM: 3, RETAIL: no_limit, ECOM: no_limit}   # days of cover the channel has space for
 max_data_age_days: 31              # older data than this blocks every change
 linked_values: {reorder_point: lead_time}   # values that must change with safety stock, and each one's formula
-approvers: [demo-planner-1, demo-planner-2]   # made-up names: a person on this list may approve a held message
-hold_expires_after_hours: 24       # a placeholder, Kish has not chosen yet (hours, or the word never)
+approvers: [demo-planner-1, demo-planner-2]   # made-up names: a person on this list may approve a held call
+hold_expires_after_hours: never    # a pending hold waits until someone answers (hours, or the word never)
+approval_valid_hours: 24           # an approval not run within this has to be asked for again
+label_cutoffs:                     # the safety stock groups (guard/labels.py). Money is in the unit cost's currency unit
+  a_raise_value: 100               # group 1: an A item raise above this is held
+  move_value: 1000                 # group 2: any move above this is held
+  fall_share: 0.15                 # group 4: demand at least this much below a year earlier
+  fall_standard_errors: 2          #          and more than this many standard errors below
+  quiet_days: 28                   # group 5: no units sold in this many days
+  peak_share: 0.25                 # group 6: more than this above the highest promotion-free window
+  run_raise_value: 20000           # group 8: stock value of all raises in one run
+  shift_share: 0.20                # group 11: demand at least this far from the planning average
+  shift_standard_errors: 2         #           and more than this many standard errors
+  small_value: 100                 # group 12: a move of this much or less is automatic
 history_days: 365                  # cap and floor use the last 365 days of the demand table
 record_path: guard/records/quillmere-changes.sqlite   # git-ignored; create it once with ChangeRecord.create
 audit_path: guard/records/quillmere-audit.jsonl       # git-ignored; create it once with AuditLog.create

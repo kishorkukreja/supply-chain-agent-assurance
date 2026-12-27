@@ -9,10 +9,15 @@ States of a hold:
   applied      a person checked a running or raised hold and found that it went through
   not_applied  a person checked and found that it did not
   rejected     a person refused it, or withdrew the approval
-  expired      it was not approved and run before its deadline
+  expired      it was not approved in time, or an approved one was not run in time
   cancelled    the call changed, or the guard's checks no longer pass; the approval is gone
 
-The contents of a hold are never changed after it is written; only its state, and who decided, change. Every operation
+A pending hold has the client's pending deadline, which may be none. Approving it replaces that with the time the
+approval runs out. A held safety stock change that is claimed also has a row in the change record (change_id), and the
+two are closed together, in one transaction.
+
+The contents of a hold are never changed after it is written; only its state, who decided, its deadline and its change
+row change. Every operation
 is one transaction, and the line for a state change is in the audit log before that transaction commits. The exception
 is done and raised: they are committed first and the outcome line follows, as for a safety stock change.
 The fingerprint finds an identical call. It is not tamper protection: whoever can write to the file can change both.
@@ -30,7 +35,7 @@ from pathlib import Path
 from typing import Any, Iterator, Literal
 
 from guard.audit import AuditLog, entry
-from guard.change_record import ChangeRecord, Connection, RecordError, transaction, utc
+from guard.change_record import ChangeRecord, Connection, RecordError, change_status, close_change, transaction, utc
 from guard.exact import canonical
 
 VERSION_KEY = "holds_schema_version"
@@ -87,7 +92,7 @@ class HoldRequest:
     action: str
     params: dict[str, Any]
     resolved: dict[str, Any]
-    labels: list[dict[str, Any]]  # each {name, reason, numbers}: why a person is needed
+    labels: list[dict[str, Any]]  # each {name, group, outcome, reason, numbers}: what the guard found
     trace_id: str | None = None
     value_moved: float | None = None
 
@@ -115,7 +120,7 @@ class Hold:
     value_moved: float | None
     status: str
     created_at: datetime
-    expires_at: datetime | None  # None: it never expires
+    expires_at: datetime | None  # the pending deadline, or once approved when the approval runs out. None: never
     person: str | None  # who approved or rejected
     decided_at: str | None
     decision_note: str | None
@@ -190,7 +195,7 @@ class HoldQueue:
             yield queue
 
     def finish(self, hold_id: int, status: Literal["done", "raised"], now: datetime) -> None:
-        """Record what the tool did with a running hold.
+        """Record what the tool did with a running hold, and with its change row if it has one. Both or neither.
 
         It writes no line and expires nothing, so a broken audit log cannot stop the guard recording that the tool ran.
         """
@@ -202,6 +207,9 @@ class HoldQueue:
                                   (status, utc(now), hold_id))
             if cursor.rowcount != 1:
                 raise HoldError(f"hold #{hold_id} is not running; cannot mark it {status}")
+            change_id = conn.execute("SELECT change_id FROM holds WHERE id = ?", (hold_id,)).fetchone()[0]
+            if change_id is not None:
+                close_change(conn, change_id, ("started",), status, now, None)
 
 
 class QueueTransaction:
@@ -240,13 +248,29 @@ class QueueTransaction:
         cursor = self.conn.execute(f"INSERT INTO holds ({', '.join(row)}) VALUES ({marks})", tuple(row.values()))
         return self.get(cursor.lastrowid), True
 
-    def move(self, hold: Hold, status: str, reason: str, person: str | None = None) -> Hold:
-        """One allowed state change and its audit line. The row must still be in the state `hold` was read in."""
+    def change_status(self, change_id: int) -> str:
+        return change_status(self.conn, change_id)
+
+    def move(
+        self, hold: Hold, status: str, reason: str, person: str | None = None, *, valid_hours: int | None = None,
+        change_id: int | None = None, measures: dict[str, Any] | None = None,
+    ) -> Hold:
+        """One allowed state change and its audit line. The row must still be in the state `hold` was read in.
+
+        Approving needs `valid_hours`, how long the approval lasts. Claiming a safety stock change passes the
+        `change_id` of the row that reserved its run. Closing the hold then closes that row too.
+        """
         if status not in MOVES.get(hold.status, ()) or status not in LINES:
             raise HoldError(f"hold #{hold.id} is {hold.status}; it cannot be marked {status}")
-        changes: dict[str, str | None] = {"status": status}
+        changes: dict[str, Any] = {"status": status}
         if status in ("approved", "rejected"):
             changes |= {"person": person, "decided_at": utc(self.now)}
+        if status == "approved":
+            if valid_hours is None:
+                raise HoldError(f"hold #{hold.id} cannot be approved without saying how long the approval lasts")
+            changes["expires_at"] = utc(self.now + timedelta(hours=valid_hours))
+        if change_id is not None:
+            changes["change_id"] = change_id
         if status == "rejected":
             changes["decision_note"] = reason
         if status not in ("approved", "running"):
@@ -257,30 +281,56 @@ class QueueTransaction:
                                    (*changes.values(), hold.id, hold.status))
         if cursor.rowcount != 1:
             raise HoldError(f"hold #{hold.id} is no longer {hold.status}; it was not marked {status}")
+        if "expires_at" in changes:
+            changes["expires_at"] = datetime.fromisoformat(changes["expires_at"])
         moved = replace(hold, **changes)
+        if moved.change_id is not None:
+            self._close_change(moved, reason)
         event, outcome = LINES[status]
-        self.line(moved, event, outcome, reason, person=person, result=status if event == "resolved" else None)
+        self.line(moved, event, outcome, reason, person=person, result=status if event == "resolved" else None,
+                  measures=measures)
         return moved
+
+    def _close_change(self, hold: Hold, reason: str) -> None:
+        """Close the change row of a hold that a person resolved, or whose tool was never started.
+
+        A person may have resolved the row directly already. The same verdict then stands and a different one is refused.
+        """
+        verdict = {"applied": "applied", "not_applied": "not_applied", "cancelled": "not_applied"}.get(hold.status)
+        if verdict is None or change_status(self.conn, hold.change_id) == verdict:
+            return
+        close_change(self.conn, hold.change_id, ("started", "raised"), verdict, self.now, reason)
 
     def line(
         self, hold: Hold, event: str, outcome: str, reason: str, *, person: str | None = None, result: str | None = None,
+        measures: dict[str, Any] | None = None,
     ) -> None:
-        """Write an audit line about a hold."""
+        """Write an audit line about a hold, with the hold's labels."""
         self.audit.write(entry(
             at=self.now, event=event, client=hold.client, agent=hold.agent, tool=hold.tool, args=hold.args,
             action=hold.action, params=hold.params, effect=hold.effect, outcome=outcome, reason=reason, result=result,
-            hold_id=hold.id, change_id=hold.change_id, person=person, trace_id=hold.trace_id,
+            hold_id=hold.id, change_id=hold.change_id, person=person, trace_id=hold.trace_id, labels=hold.labels,
+            measures=measures,
         ))
 
     def expire(self) -> None:
         """Expire every pending or approved hold whose deadline is now or past."""
         for hold in self._select("status IN ('pending', 'approved')", ()):
             if hold.expires_at is not None and hold.expires_at <= self.now:
-                self.move(hold, "expired", f"hold #{hold.id} was not approved and run before {hold.expires_at.isoformat()}")
+                self.move(hold, "expired", _passed(hold))
 
     def _select(self, where: str, values: tuple) -> list[Hold]:
         rows = self.conn.execute(f"SELECT {', '.join(COLUMNS)} FROM holds WHERE {where} ORDER BY id", values).fetchall()
         return [_hold(dict(zip(COLUMNS, row))) for row in rows]
+
+
+def _passed(hold: Hold) -> str:
+    """Which deadline an expired hold missed."""
+    deadline = hold.expires_at.isoformat()
+    if hold.status == "approved":
+        return (f"hold #{hold.id} was approved at {hold.decided_at} and not run before {deadline}, when the approval ran "
+                "out; the call has to be asked again")
+    return f"hold #{hold.id} was not approved before {deadline}, the deadline for a pending hold"
 
 
 def _hold(row: dict[str, Any]) -> Hold:

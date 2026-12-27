@@ -2,8 +2,8 @@
 
 **Question:** what may the safety stock agent do, and when must a planner approve?
 
-**Ship:** a policy file (allowed actions, size limits by vertical and channel, approval thresholds), a guard that
-checks every proposed action against it, an audit log, and a one-page threat model.
+**Ship:** a policy file (allowed actions, size limits by vertical and channel, when a person must approve), a guard
+that checks every proposed action against it, an audit log, and a one-page threat model.
 
 Rules are written against standard supply chain actions (`actions.yaml`). Each agent connects through a
 mapping file (`mappings/`), so the same guard can check our reference agent or a client's agent.
@@ -12,8 +12,9 @@ Unmapped tools are blocked by default. See ARCHITECTURE.md, "Assessing any agent
 Status (day 05): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
 with their effect, and blocks unmapped tools and unmapped or missing arguments. `guarded_call` writes each decision
 to the audit log and runs a tool only when the call is allowed. A safety stock change must also come with its linked
-values, such as the reorder point. A supplier message is held until a named person approves it
-(see "Supplier messages and approvals").
+values, such as the reorder point. A change that passes the limits is sorted into groups by fixed rules, and the risky
+ones wait for a named person (see "Groups on a safety stock change"). Every supplier message waits for one
+(see "Holds and approvals").
 
 ChangeSafetyStock is limited by each item's own demand and lead time, never by a percentage:
 
@@ -37,32 +38,41 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
   `channel_space_days` blocks
 - new_value must be a whole, non-negative number; missing or invalid data, a gap in history, or an unknown
   SKU and site blocks
+- the groups need the item's ABC class, unit cost and promotion and event flags, and missing ones block too
 - one change per SKU and site in each planning run (calendar month, UTC, from the guard's clock)
 
 | File | Holds |
 |---|---|
 | `limits.py` | The limit maths, as pure functions |
 | `linked.py` | Linked value formulas, tolerances and comparisons, as pure functions |
-| `planning_data.py` | The guard's own data: current level, lead time, service target, daily demand, shelf life, planning average |
-| `change_record.py` | SQLite record of changes that ran. Survives restarts; check and reservation are one transaction |
+| `labels.py` | The groups on a safety stock change, as pure functions, and their fixed order |
+| `planning_data.py` | The guard's own data: current level, lead time, service target, daily demand (and the same half year a year earlier), shelf life, planning average, ABC class, unit cost, promotion and event flags |
+| `change_record.py` | SQLite record of changes that ran. Survives restarts |
 | `holds.py` | The hold queue: a second table in the same SQLite file, its states and deadlines |
 | `suppliers.py` | The client's supplier list, read fresh each time, and the checks on a message's text |
-| `approved.py` | `run_approved`: runs an approved hold once |
+| `approved.py` | `run_approved`: checks an approved hold again and runs it once |
 | `approvals.py` | A person's command: list, show, approve, reject, resolve |
 | `audit.py` | The audit log: append-only JSON lines, one write at a time, on disk before the call goes on |
 | `exact.py` | The guard's own copy of a call's arguments, taken only if JSON holds them exactly |
-| `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values, hold deadline), the approvers, and the paths of the change record and audit log |
+| `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values, both hold deadlines, label cut-offs), the approvers, and the paths of the change record and audit log |
 
 `guarded_call` needs a `GuardContext` (planning data, settings, change record, clock, audit log, hold queue,
 supplier list). Without one every call is blocked, reads included, because it could not be logged. Purchase orders,
 production slots, reorder points and every other change or delete are blocked until they have limits of their own.
 Rules listed under `not_enforced` in `actions.yaml` are not checked yet.
 
-`check()` is a preview. It runs nothing, reserves and holds nothing and writes nothing to the log. It can answer
-`hold`. Without a context it can report a read as allowed that `guarded_call` would block.
+`check()` is a preview. It runs nothing, reserves and holds nothing and writes nothing to the log. It answers
+`hold` with the same labels and reasons as `guarded_call` would. Without a context it can report a read as allowed that
+`guarded_call` would block.
+
+A safety stock change is judged and written in one transaction on the change record's file: read the record, check the
+limits, work out the labels, then either write the `started` row (automatic) or the hold, write the audit line, and
+commit. So the run's total in group 8 is read in the same transaction that reserves. `GuardContext` refuses a hold
+queue and a change record that are two different files. Anything that fails inside rolls back, blocks and is logged.
 
 A change whose process died, or whose tool raised, blocks its SKU and site until a person checks the planning
-system and calls `ChangeRecord.resolve(change_id, applied, note, now)`. Only `not_applied` frees the run.
+system and calls `ChangeRecord.resolve(change_id, applied, note, now)`, or, for a change that came from a hold,
+`python -m guard.approvals ... resolve`, which closes both. Only `not_applied` frees the run.
 Create the record once with `ChangeRecord.create(path)`; the guard refuses a missing or corrupt record rather
 than starting a new one. Record files are git-ignored.
 
@@ -96,12 +106,15 @@ One JSON object per line, ASCII only. Every field is on every line:
 | `hold_id` | The hold the line is about, else null |
 | `person` | Who approved, rejected or resolved, else null |
 | `change_id` | The row in the change record, for a safety stock change that reserved the run |
+| `labels` | For a safety stock change, every group it falls in, automatic ones too: `name`, `group`, `outcome` (hold or auto), `reason`, `numbers`. For a supplier message, why it needs a person. Else null |
+| `measures` | For a safety stock change, every number the groups were judged on, not only those of the labels that fired, so later cut-off choices can see the near misses. Else null |
 | `trace_id` | The string the caller passes to `guarded_call`. Null means missing. The guard never makes one up, and nothing supplies one yet |
 
 **Order of writes.**
 
-1. The decision line. For an allowed safety stock change it is written inside the change record's transaction, after
-   the `started` row and before the commit. If the line fails, the row is rolled back and the month is not used.
+1. The decision line. For a safety stock change or a message it is written inside the transaction, after the
+   `started` row or the hold and before the commit. If the line fails, the row is rolled back: the month is not used and
+   no hold stands.
 2. The tool runs.
 3. For a change, the change record is marked `done` or `raised`. Then the outcome line.
 
@@ -112,9 +125,12 @@ run; the error carries the `decision` and the `result`. If the tool raised, its 
 process died or the log failed. The tool may or may not have run. For a change, check the change record and the
 planning system.
 
-If the change record's commit fails after an `allow` line, the tool does not run, and a second decision line says
-`block` for the same `change_id` (if the log can still be written). A `change_id` that was never committed can be
-used again by a later change.
+If the commit fails after an `allow` or `hold` line, the tool does not run, and a second decision line says `block`
+for the same `change_id` or `hold_id` (if the log can still be written). An ID that was never committed can be used
+again by a later call.
+
+A `run` line of a safety stock hold carries the labels and measures worked out at run time. Other lines about a hold
+(approved, expired, resolved and so on) carry the labels stored on the hold and no measures.
 
 **Exact arguments.** The guard copies a call's arguments before it judges them, and judges, logs and runs that copy.
 It accepts only `dict` with string keys, `list`, `str` without lone surrogates, `int`, finite `float`, `bool` and
@@ -129,16 +145,17 @@ It accepts only `dict` with string keys, `list`, `str` without lone surrogates, 
 - It grows for ever. Nothing rotates or prunes it.
 - Lock order for the whole guard: the change record's database first, then the audit file.
 
-## Supplier messages and approvals
+## Holds and approvals
 
-Every supplier message waits until a named person approves its exact recipient and text. Then it can run once.
-The rules hold for every client; who may approve and how long a hold lives are settings.
+A held call waits until a named person approves exactly what it holds. Then it can run once. Two kinds of call are
+held: every supplier message, and a safety stock change that a group holds. The rules hold for every client; who may
+approve and how long the two deadlines are, are settings.
 
 **What a mapping must do.** A `MessageSupplier` tool fills `supplier_id`, `subject` and `body` each from its own
 required `$argument`. A fixed value, or one argument used twice, is refused at load: the guard would judge text the
 tool never sends.
 
-**Hard checks.** A message that fails one is blocked and never enters the queue:
+**Hard checks on a message.** One that fails a check is blocked and never enters the queue:
 
 - The supplier list is read fresh on every call, as text. The ID matches exactly one row, `approved` is `True`, and
   `contact_email` is one plain address: exactly one `@` with something on both sides, printable ASCII, no spaces,
@@ -151,24 +168,33 @@ tool never sends.
 A message that passes is held: `decision.outcome` is `hold` and `decision.hold_id` names it. Nothing runs. An
 identical call (same client, agent, tool, arguments, action, parameters and supplier contact) gets the same hold while
 it is pending or approved. While a hold with the same client, agent, tool and arguments is running or raised, the call
-is blocked, even if the supplier contact has changed since, because the earlier message may have gone out.
+is blocked, even if the supplier contact has changed since, because the earlier call may have gone through.
 `guarded_call` never uses an approval.
+
+**A held safety stock change** also has to be identical in the level the guard judged it from. It does not use the
+month: another change can run for that SKU and site while it waits. A change that breaks a limit, or whose month is
+used or unresolved, is blocked and never held, so nobody can approve past a limit. The hold stores every label that
+fired, the value moved and the current level.
 
 **States.**
 
 | State | Meaning | Can become |
 |---|---|---|
-| `pending` | Waits for a person | approved, rejected, expired |
-| `approved` | A person approved exactly these contents | running, rejected (withdrawn), cancelled, expired |
+| `pending` | Waits for a person, until the pending deadline if the client has one | approved, rejected, expired |
+| `approved` | A person approved exactly these contents. The approval runs out after `approval_valid_hours` | running, rejected (withdrawn), cancelled, expired |
 | `running` | Claimed by `run_approved`. The tool may be running or may have run | done, raised, applied, not_applied, and cancelled only when the tool never started |
-| `raised` | The tool raised. The message may have gone out | applied, not_applied |
+| `raised` | The tool raised. The call may have gone through | applied, not_applied |
 | `done`, `applied`, `not_applied`, `rejected`, `cancelled`, `expired` | Finished | nothing |
 
 The contents of a hold are never changed after it is written. Every operation on the queue is one `BEGIN IMMEDIATE`
 transaction and first expires every pending or approved hold whose deadline is now or past. The one exception is
-recording `done` or `raised`, which does not expire anything, so a broken log cannot stop it. The deadline is set once,
-when the call is held, and covers both approving and running. If the clock reads earlier than the hold was made, it is
-neither approved nor run.
+recording `done` or `raised`, which does not expire anything, so a broken log cannot stop it. If the clock reads earlier
+than the hold was made, it is neither approved nor run.
+
+**Two deadlines.** `hold_expires_after_hours` covers the wait for a person, and may be `never` (Quillmere: an unanswered
+hold waits until someone answers). Approving replaces it with the approval time plus `approval_valid_hours`, however
+long the hold had waited. At or after that moment the approval is expired and never runs, and the agent has to ask
+again. The `expired` line says which of the two deadlines passed.
 
 **Running an approved hold.** `run_approved(mapping, hold_id, tool, args, tool_fn, context, trace_id=None)`:
 
@@ -176,11 +202,20 @@ neither approved nor run.
    not, nothing changes, so one agent cannot cancel another's approval. Another agent or client is told only that the
    hold is not its own: the decision carries no status, action, parameters or contents.
 2. The tool name and arguments must be the approved ones. The approver must still be on the list and not be the
-   agent. Every guard check runs again with the current mapping and the current supplier list, and the action,
-   parameters and contact must be unchanged. If any of this fails the hold is **cancelled** and the approval is gone.
-3. Mark it running, write the `run` line, commit.
-4. Run the tool once, with the arguments stored in the hold, not the caller's copy.
-5. Mark it done or raised, commit, write the outcome line. `ToolRanError` and notes work as for a safety stock change.
+   agent. Every guard check runs again with the current mapping, data and supplier list, and the action, parameters and
+   contact must be unchanged. If any of this fails the hold is **cancelled** and the approval is gone.
+3. For a safety stock change, also in this transaction, against the change record as it is now: the limits must still
+   pass, the current level must be the one stored on the hold, and no hold label may fire that was not on the hold when
+   the person looked (`fits no group` counts as such a label). The reason names it, and the agent has to ask again. A
+   label that has gone, or a new automatic one, changes nothing. Then write the `started` change row and put its ID on
+   the hold.
+4. Mark it running, write the `run` line, commit.
+5. Run the tool once, with the arguments stored in the hold, not the caller's copy.
+6. Mark it, and its change row, done or raised in one transaction, then write the outcome line. `ToolRanError` and notes
+   work as for a change that needed no approval.
+
+`resolve` on a hold closes its change row in the same transaction, as applied or not applied. If a person already
+resolved the row with `ChangeRecord.resolve`, the same verdict is accepted and a different one is refused.
 
 **What a crash leaves.**
 
@@ -190,7 +225,7 @@ neither approved nor run.
 | After the hold, before the agent hears of it | Pending | The same call returns the same number |
 | During approve, reject or resolve | As before, or fully changed | Run the command again if `show` says it did not happen |
 | Before the claim is committed | Approved. The log may hold a `run` line that says allow | It can still run |
-| After the claim: before the tool, inside it, or before `done` is committed | Running. It never expires and is never retried | A person checks and resolves it |
+| After the claim: before the tool, inside it, or before `done` is committed | Running, and its change row `started`. It never expires and is never retried | A person checks and resolves it, which closes both |
 | After `done` is committed, before the outcome line | Done | The log does not say how it ended; the queue does |
 
 **First-time setup**, once per client, by a person:
@@ -216,8 +251,11 @@ python -m guard.approvals --client ... reject 3 --as demo-planner-1 --reason "wr
 python -m guard.approvals --client ... resolve 3 --as demo-planner-1 --applied --note "found in the sent folder"
 ```
 
-- `list` shows the pending, approved, running and raised holds, supplier messages first.
-- `show` prints every reason a person is needed, the recipient, the contact, and the exact subject and body. Every
+- `list` shows the pending, approved, running and raised holds: supplier messages first, then safety stock changes by
+  their most urgent hold label, then value moved (largest first), then ID. Each open one shows how long it has waited
+  since it was made (for example `waited 3 days 4 hours`), and an approved one when the approval runs out.
+- `show` prints every label with its reason and numbers. For a change it also prints the SKU, site, current and new
+  level and value moved; for a message the recipient, the contact and the exact subject and body. Every
   character that is not printable, and the printable ones that show as nothing, appears as an escape such as
   `\u202e`, and a backslash appears as `\\`. Lines of other people's text start with `  | `, or `  + ` where a long
   line was wrapped, so a message cannot pass for the command's own output.
@@ -230,7 +268,9 @@ python -m guard.approvals --client ... resolve 3 --as demo-planner-1 --applied -
 | Key | Quillmere | Meaning |
 |---|---|---|
 | `approvers` | `demo-planner-1`, `demo-planner-2` (made up) | Who may decide. Not empty, printable, no outer spaces, unique ignoring case |
-| `hold_expires_after_hours` | 24, a placeholder that Kish has not chosen | Whole number from 1 to 8760, or `never` |
+| `hold_expires_after_hours` | `never` | How long a pending hold waits. Whole number from 1 to 8760, or `never` |
+| `approval_valid_hours` | 24 | How long an approval lasts. Whole number from 1 to 8760; `never` is refused |
+| `label_cutoffs` | see the group table | Every cut-off is required and checked, and an unknown key is refused |
 
 **Limits.**
 
@@ -247,10 +287,74 @@ python -m guard.approvals --client ... resolve 3 --as demo-planner-1 --applied -
 - The log says which arguments differed from the approved ones, not what was sent instead.
 - Lookalike letters are not caught, and right-to-left letters can make a line read in another order. `show` does not
   mark trailing spaces.
-- Varied calls can still flood the queue, and a rejected message can be proposed again.
-- With `never`, an old approved message can go out much later.
+- Varied calls can still flood the queue, and a rejected call can be proposed again. A rejected change that no longer
+  falls in a hold group runs by itself.
+- An automatic change runs even while an older hold for the same SKU and site waits. That hold cannot run in the same
+  month.
+- With `never`, pending holds pile up until someone answers them.
 - After the audit line but before the commit, a crash leaves a line for something that did not happen.
 - The reference agent has no message tool yet.
+
+## Groups on a safety stock change
+
+A change that passes the limits gets a label for every group it falls in (`labels.py`). One hold label, or no group at
+all, holds it for a person. Otherwise it runs. The groups, their order and whether each holds are fixed in code. Only
+the cut-offs are client settings, under `label_cutoffs`. The numbers below are Quillmere's placeholders.
+
+`v` is the value moved: |new level - current level| x unit cost, in the unit cost's own currency unit. Money and
+averages are rounded to 9 decimals before they are compared. Every number comes from the guard's own data, the change
+record and the proposed value, never from the agent's reason or other arguments.
+
+| Group | Label | Applies to | Cut-off (setting) | Result |
+|---|---|---|---|---|
+| 1 | `a_item_raise` | A raise on an A item with v above 100 | 100 (`a_raise_value`) | hold |
+| 2 | `large_move` | Any move with v above 1000 | 1000 (`move_value`) | hold |
+| 3 | `above_shelf_life_demand` | A raise ending above the average daily demand (365 days) x the item's whole shelf life | none | hold |
+| 4 | `demand_falling` | A raise while the mean demand of the last 182 days is at least 15% below the same 182 days a year earlier (365 days back), and the gap is more than 2 standard errors. No label if the year-earlier mean is 0 | 0.15 (`fall_share`), 2 (`fall_standard_errors`) | hold |
+| 5 | `no_recent_sales` | A raise on an item with no units sold in the last 28 days | 28 (`quiet_days`) | hold |
+| 6 | `above_promotion_free_peak` | A raise ending more than 25% above the highest demand in any protection window of the last 365 days in which no day has a promotion or event flag | 0.25 (`peak_share`) | hold |
+| 7 | `third_month_of_raises` | A raise on an item and site also raised in each of the two calendar months before this one. Only done or applied changes count | none | hold |
+| 8 | `run_raise_total` | A raise that takes the stock value of all raises in this run above 20,000. Counted: every raise of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over | 20000 (`run_raise_value`) | hold |
+| 9 | `a_item_cut` | Any cut on an A item | none | hold |
+| 10 | `raise_to_floor` | A raise ending at or below the floor | none | auto |
+| 11 | `demand_moved_same_way` | The 365-day average is at least 20% of the planning average away from it, the gap is more than 2 standard errors, and the change moves the same way (average higher: raise; lower: cut) | 0.20 (`shift_share`), 2 (`shift_standard_errors`) | auto |
+| 12 | `small_value` | v of 100 or less, except a cut on an A item | 100 (`small_value`) | auto |
+| 13 | `low_class_cut` | A cut on a B or C item ending at or above the floor | none | auto |
+
+Three more labels hold:
+
+| Label | When |
+|---|---|
+| `demand_falling_unknown` (group 4) | A raise on an item with 365 to 546 days of history, or any gap in the 182 days a year earlier, so group 4 cannot be judged. A cut does not need group 4 |
+| `promotion_free_peak_unknown` (group 6) | A raise on an item where every protection window of the last year has a promotion or event, so group 6 cannot be judged |
+| `no_group` | No group applies. The reason says it fits no group |
+
+**Order.** Hold groups in number order, each "cannot be judged" label right after its group, then `no_group`, then the
+automatic groups. The reason names every hold label. `list` sorts by the first one.
+
+**Standard errors.** Group 4 uses the sample standard deviation (ddof=1) of the 182 paired daily differences, divided by
+the square root of 182. Group 11 uses weekly totals, because one day's demand depends on the day before: the last 364
+days as 52 weekly totals, their sample standard deviation divided by the square root of 52 and by 7.
+
+**Blocked, never guessed:** the ABC class is missing or not A, B or C; the unit cost is missing, not finite or not above
+0; a `promo_flag` or `event_flag` in the last 365 days is missing or not 0 or 1; a day a year earlier has an invalid or
+negative quantity, or a duplicate date; fewer than 365 days of history. A raise is also blocked if another raise in this
+run is on a SKU whose unit cost the guard does not have, because group 8 cannot be added up.
+
+**What the groups do not do.**
+
+- The data has no shipment history, no demand sensing and no earlier lead times, so no group can use them. There is no
+  "lead time changed" group.
+- Cuts below the floor are already blocked, so group 13 is in effect any cut on a B or C item.
+- Group 4's daily standard error is too small for demand that depends on the day before. That only holds more.
+- Different holds for one SKU and site can wait at once, but only one change can run for it in a month.
+- After the run's raises pass 20,000, every further raise that month waits.
+- A hold keeps the labels it was made with. If the same call is made again later and a new hold label applies, `list` and
+  `show` do not show it, only the reason of the repeat call does. An approval is then cancelled at run time, and the
+  agent has to ask again.
+- A person approves labels, not totals. Group 8's total can have grown between approval and run, and the change still
+  runs, because the label is the same.
+- Nothing learned from the log changes a rule by itself. A person approves any new group or cut-off.
 
 ## Linked values
 
@@ -314,6 +418,6 @@ The guard only reads its CSV files. Whoever deploys the guard chooses their path
 can replace a value. **Requirement, not checked by code:** the agent's account must not be able to write to that
 folder. `skus.csv` and `policy_cover.csv` carry no date, so their age is inferred from the demand table.
 
-No MCP proxy yet. Only supplier messages are held: no safety stock change is held for a person.
+No MCP proxy yet. Changes to reorder points, purchase orders and production slots are blocked, not held.
 
 Run the tests: `pip install -r requirements-dev.txt && pytest`

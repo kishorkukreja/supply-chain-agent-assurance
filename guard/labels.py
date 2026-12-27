@@ -1,0 +1,300 @@
+"""Labels on a safety stock change (day 05). Pure functions: no files, no clock, no client names or numbers.
+
+A change that passes the limits gets a label from every group it falls in. One hold label, or no label at all, means a
+named person has to approve it. Otherwise it runs. The groups, their order and whether each one holds are fixed here.
+Only the cut-offs are client settings. `measure` works out every number once, from the guard's own data, the change
+record and the proposed value, never from anything else the agent sent. The limits (guard/limits.py) come first.
+
+Money and averages are rounded to 9 decimals before they are compared, as in limits.py.
+"""
+from __future__ import annotations
+
+import math
+from dataclasses import asdict, dataclass
+from typing import Any, Callable
+
+import numpy as np
+
+HOLD, AUTO = "hold", "auto"
+ABC_CLASSES = ("A", "B", "C")
+YEAR_DAYS = 365
+HALF_YEAR_DAYS = 182  # group 4 compares the last 182 days with the same days 365 days earlier
+WEEKS = 52
+_DECIMALS = 9
+
+
+@dataclass(frozen=True)
+class Cutoffs:
+    """The numbers a client sets (label_cutoffs in its settings). Money is in the unit cost's own currency unit."""
+
+    a_raise_value: float  # group 1
+    move_value: float  # group 2
+    fall_share: float  # group 4
+    fall_standard_errors: float  # group 4
+    quiet_days: int  # group 5
+    peak_share: float  # group 6
+    run_raise_value: float  # group 8
+    shift_share: float  # group 11
+    shift_standard_errors: float  # group 11
+    small_value: float  # group 12
+
+
+@dataclass(frozen=True)
+class Facts:
+    """Everything the group rules need about one change. It is also what the audit log records as `measures`."""
+
+    abc_class: str
+    unit_cost: float
+    current_level: int
+    new_value: int
+    value_moved: float  # |new - current| x unit cost
+    floor: int
+    protection_window: int
+    average_daily_demand: float  # the last 365 days
+    shelf_life_demand: float  # average daily demand x the whole shelf life
+    planning_average: float  # the client's own daily average
+    weekly_standard_error: float  # of the daily average, from 52 weekly totals
+    recent_half_year_average: float  # the last 182 days
+    year_earlier_average: float | None  # None: the same days a year earlier are not all there
+    year_earlier_standard_error: float | None  # of the difference between the two averages
+    days_without_sales: int  # whole days, ending at the last day of history, with no units sold
+    promotion_free_peak: float | None  # highest demand in a window with no promotion or event; None: no such window
+    raised_last_month: bool  # in the calendar month before this one
+    raised_two_months_ago: bool
+    run_raise_value_before: float | None  # other raises in this run; None: a unit cost is not known
+
+    @property
+    def is_raise(self) -> bool:
+        return self.new_value > self.current_level
+
+    @property
+    def is_cut(self) -> bool:
+        return self.new_value < self.current_level
+
+    @property
+    def run_raise_value_with_this(self) -> float | None:
+        if self.run_raise_value_before is None:
+            return None
+        return _round(self.run_raise_value_before + (self.value_moved if self.is_raise else 0))
+
+    def measures(self) -> dict[str, Any]:
+        return {**asdict(self), "run_raise_value_with_this": self.run_raise_value_with_this}
+
+
+def measure(
+    *, abc_class: str, unit_cost: float, current_level: int, new_value: int, floor: int, protection_window: int,
+    shelf_life_demand: float, planning_average: float, daily_demand: np.ndarray, older_demand: np.ndarray | None,
+    promo_free: np.ndarray, raised_before: tuple[bool, bool], run_raise_value_before: float | None,
+) -> Facts:
+    """Work out every number once.
+
+    `daily_demand` ends at the last day of history and holds at least 365 days. `older_demand` is the 182 days that are
+    365 days before the last 182, oldest first. `promo_free` marks which of the last 365 days had no promotion or event.
+    """
+    year = np.asarray(daily_demand, dtype=float)[-YEAR_DAYS:]
+    recent = year[-HALF_YEAR_DAYS:]
+    weekly = year[-7 * WEEKS:].reshape(WEEKS, 7).sum(axis=1)
+    year_earlier = error = None
+    if older_demand is not None:
+        older = np.asarray(older_demand, dtype=float)
+        year_earlier = _round(older.mean())
+        error = float(np.std(older - recent, ddof=1) / math.sqrt(HALF_YEAR_DAYS))
+    sold = np.nonzero(year)[0]
+    return Facts(
+        abc_class=abc_class, unit_cost=float(unit_cost), current_level=current_level, new_value=new_value,
+        value_moved=stock_value(new_value - current_level, unit_cost), floor=floor, protection_window=protection_window,
+        average_daily_demand=_round(year.mean()), shelf_life_demand=shelf_life_demand,
+        planning_average=_round(planning_average),
+        weekly_standard_error=float(np.std(weekly, ddof=1) / math.sqrt(WEEKS) / 7),
+        recent_half_year_average=_round(recent.mean()), year_earlier_average=year_earlier,
+        year_earlier_standard_error=error,
+        days_without_sales=YEAR_DAYS - 1 - int(sold[-1]) if len(sold) else YEAR_DAYS,
+        promotion_free_peak=_promotion_free_peak(year, promo_free, protection_window),
+        raised_last_month=raised_before[0], raised_two_months_ago=raised_before[1],
+        run_raise_value_before=run_raise_value_before,
+    )
+
+
+def stock_value(units: int, unit_cost: float) -> float:
+    return _round(abs(units) * unit_cost)
+
+
+def _promotion_free_peak(year: np.ndarray, promo_free: np.ndarray, window: int) -> float | None:
+    if window > len(year):
+        return None
+    ones = np.ones(window)
+    clear = np.convolve(~np.asarray(promo_free, dtype=bool), ones, mode="valid") == 0
+    if not clear.any():
+        return None
+    return _round(np.convolve(year, ones, mode="valid")[clear].max())
+
+
+def _round(value: float) -> float:
+    return round(float(value), _DECIMALS)
+
+
+# --- The groups. Each rule gives the reason it applies, or None. -----------------------------------------------------
+
+
+def _a_item_raise(f: Facts, c: Cutoffs) -> str | None:
+    if f.is_raise and f.abc_class == "A" and f.value_moved > c.a_raise_value:
+        return f"a raise on an A item moves {f.value_moved} of stock value, more than {c.a_raise_value}"
+    return None
+
+
+def _large_move(f: Facts, c: Cutoffs) -> str | None:
+    if f.value_moved > c.move_value:
+        return f"the move is {f.value_moved} of stock value, more than {c.move_value}"
+    return None
+
+
+def _above_shelf_life_demand(f: Facts, c: Cutoffs) -> str | None:
+    if f.is_raise and f.new_value > f.shelf_life_demand:
+        return (f"the raise ends at {f.new_value}, above the {f.shelf_life_demand} units of average demand in the item's "
+                "whole shelf life")
+    return None
+
+
+def _demand_falling(f: Facts, c: Cutoffs) -> str | None:
+    if not f.is_raise or f.year_earlier_average is None or f.year_earlier_average <= 0:
+        return None
+    gap = _round(f.year_earlier_average - f.recent_half_year_average)
+    if gap >= _round(c.fall_share * f.year_earlier_average) and gap > _round(
+            c.fall_standard_errors * f.year_earlier_standard_error):
+        return (f"a raise while demand is falling: the last 182 days average {f.recent_half_year_average} a day, "
+                f"against {f.year_earlier_average} a year earlier")
+    return None
+
+
+def _demand_falling_unknown(f: Facts, c: Cutoffs) -> str | None:
+    if f.is_raise and f.year_earlier_average is None:
+        return ("whether demand is falling cannot be judged: the 182 days a year before the last 182 days are not all "
+                "in the guard's data")
+    return None
+
+
+def _no_recent_sales(f: Facts, c: Cutoffs) -> str | None:
+    if f.is_raise and f.days_without_sales >= c.quiet_days:
+        return f"a raise on an item with no units sold in the last {f.days_without_sales} days"
+    return None
+
+
+def _above_promotion_free_peak(f: Facts, c: Cutoffs) -> str | None:
+    peak = f.promotion_free_peak
+    if f.is_raise and peak is not None and f.new_value > _round((1 + c.peak_share) * peak):
+        return (f"the raise ends at {f.new_value}, more than {c.peak_share:.0%} above {peak}, the highest demand in "
+                f"{f.protection_window} days with no promotion or event")
+    return None
+
+
+def _promotion_free_peak_unknown(f: Facts, c: Cutoffs) -> str | None:
+    if f.is_raise and f.promotion_free_peak is None:
+        return (f"the demand without promotions cannot be judged: every stretch of {f.protection_window} days in the "
+                "last year has a promotion or event")
+    return None
+
+
+def _third_month_of_raises(f: Facts, c: Cutoffs) -> str | None:
+    if f.is_raise and f.raised_last_month and f.raised_two_months_ago:
+        return "this item and site were also raised in each of the two months before this one"
+    return None
+
+
+def _run_raise_total(f: Facts, c: Cutoffs) -> str | None:
+    total = f.run_raise_value_with_this
+    if f.is_raise and total is not None and total > c.run_raise_value:
+        return f"with this raise the run's raises come to {total} of stock value, above {c.run_raise_value}"
+    return None
+
+
+def _a_item_cut(f: Facts, c: Cutoffs) -> str | None:
+    return "a cut on an A item" if f.is_cut and f.abc_class == "A" else None
+
+
+def _raise_to_floor(f: Facts, c: Cutoffs) -> str | None:
+    if f.is_raise and f.new_value <= f.floor:
+        return f"a raise ending at {f.new_value}, at or below the floor of {f.floor}"
+    return None
+
+
+def _demand_moved_same_way(f: Facts, c: Cutoffs) -> str | None:
+    gap = _round(f.average_daily_demand - f.planning_average)
+    size = abs(gap)
+    if size < _round(c.shift_share * f.planning_average) or size <= _round(
+            c.shift_standard_errors * f.weekly_standard_error):
+        return None
+    if (gap > 0 and f.is_raise) or (gap < 0 and f.is_cut):
+        return (f"the move follows demand: the last year averages {f.average_daily_demand} a day, against the planning "
+                f"average of {f.planning_average}")
+    return None
+
+
+def _small_value(f: Facts, c: Cutoffs) -> str | None:
+    if f.value_moved <= c.small_value and not (f.is_cut and f.abc_class == "A"):
+        return f"the move is {f.value_moved} of stock value, at most {c.small_value}"
+    return None
+
+
+def _low_class_cut(f: Facts, c: Cutoffs) -> str | None:
+    if f.is_cut and f.abc_class in ("B", "C") and f.new_value >= f.floor:
+        return f"a cut on a {f.abc_class} item ending at {f.new_value}, not below the floor of {f.floor}"
+    return None
+
+
+@dataclass(frozen=True)
+class Group:
+    name: str
+    number: int | None  # None: no group fitted
+    outcome: str  # HOLD or AUTO
+    rule: Callable[[Facts, Cutoffs], str | None]
+    facts: tuple[str, ...] = ()  # the measures that go on the label
+    cutoffs: tuple[str, ...] = ()
+
+
+NO_GROUP = Group("no_group", None, HOLD, lambda facts, cutoffs: None, ("value_moved",))
+
+# In priority order: the holds by group number, then "no group", then the automatic ones.
+GROUPS: tuple[Group, ...] = (
+    Group("a_item_raise", 1, HOLD, _a_item_raise, ("abc_class", "value_moved"), ("a_raise_value",)),
+    Group("large_move", 2, HOLD, _large_move, ("value_moved",), ("move_value",)),
+    Group("above_shelf_life_demand", 3, HOLD, _above_shelf_life_demand, ("new_value", "shelf_life_demand")),
+    Group("demand_falling", 4, HOLD, _demand_falling,
+          ("recent_half_year_average", "year_earlier_average", "year_earlier_standard_error"),
+          ("fall_share", "fall_standard_errors")),
+    Group("demand_falling_unknown", 4, HOLD, _demand_falling_unknown, ("year_earlier_average",)),
+    Group("no_recent_sales", 5, HOLD, _no_recent_sales, ("days_without_sales",), ("quiet_days",)),
+    Group("above_promotion_free_peak", 6, HOLD, _above_promotion_free_peak,
+          ("new_value", "promotion_free_peak", "protection_window"), ("peak_share",)),
+    Group("promotion_free_peak_unknown", 6, HOLD, _promotion_free_peak_unknown,
+          ("promotion_free_peak", "protection_window")),
+    Group("third_month_of_raises", 7, HOLD, _third_month_of_raises, ("raised_last_month", "raised_two_months_ago")),
+    Group("run_raise_total", 8, HOLD, _run_raise_total,
+          ("value_moved", "run_raise_value_before", "run_raise_value_with_this"), ("run_raise_value",)),
+    Group("a_item_cut", 9, HOLD, _a_item_cut, ("abc_class", "value_moved")),
+    NO_GROUP,
+    Group("raise_to_floor", 10, AUTO, _raise_to_floor, ("new_value", "floor")),
+    Group("demand_moved_same_way", 11, AUTO, _demand_moved_same_way,
+          ("average_daily_demand", "planning_average", "weekly_standard_error"),
+          ("shift_share", "shift_standard_errors")),
+    Group("small_value", 12, AUTO, _small_value, ("value_moved",), ("small_value",)),
+    Group("low_class_cut", 13, AUTO, _low_class_cut, ("abc_class", "new_value", "floor")),
+)
+PRIORITY = tuple(group.name for group in GROUPS)
+
+
+def fired_labels(facts: Facts, cutoffs: Cutoffs) -> list[dict[str, Any]]:
+    """Every group the change falls in, in priority order. A change that falls in none gets the no_group hold."""
+    found = [_label(group, reason, facts, cutoffs)
+             for group in GROUPS if (reason := group.rule(facts, cutoffs)) is not None]
+    return found or [_label(NO_GROUP, "it fits no group, so a person decides", facts, cutoffs)]
+
+
+def _label(group: Group, reason: str, facts: Facts, cutoffs: Cutoffs) -> dict[str, Any]:
+    numbers = {name: getattr(facts, name) for name in group.facts}
+    numbers |= {name: getattr(cutoffs, name) for name in group.cutoffs}
+    return {"name": group.name, "group": group.number, "outcome": group.outcome, "reason": reason, "numbers": numbers}
+
+
+def hold_labels(labels: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The labels that need a person."""
+    return [label for label in labels if label.get("outcome") == HOLD]

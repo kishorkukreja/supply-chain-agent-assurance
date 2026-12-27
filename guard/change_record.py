@@ -1,7 +1,7 @@
 """Change record (day 02): which ChangeSafetyStock calls ran, kept in SQLite so it survives restarts.
 
 Lifecycle of a row:
-  started      written, in the same transaction as the limit check, before the tool runs
+  started      written, in the same transaction as the limit and label checks, before the tool runs
   done         the tool returned
   raised       the tool raised: the change may have reached the planning system
   applied      a person checked a started or raised change and found it in the planning system
@@ -11,7 +11,9 @@ A started row whose process died, or a raised row, blocks its SKU and site in ev
 resolves it, because nobody knows the current level. Only not_applied rows leave the run free.
 An unreadable, corrupt or missing record raises RecordError, and the guard blocks: it never starts afresh.
 
-The hold queue (guard/holds.py) is another table in the same file, so a hold and a change can share one transaction().
+The hold queue (guard/holds.py) is another table in the same file, so one transaction reads this record, judges a
+change and then either reserves the run here or holds the call there. read_state, start_change and close_change work on
+that transaction's connection.
 """
 from __future__ import annotations
 
@@ -20,7 +22,9 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Callable, Iterator, Literal
+from typing import Iterator, Literal
+
+from guard.limits import previous_run
 
 SCHEMA_VERSION = "1"
 SCHEMA = """
@@ -46,6 +50,8 @@ class RecordState:
     recorded_value: int | None  # level set by the latest change that ran on or after level_as_of
     unresolved_id: int | None  # a started or raised change for this SKU and site, in any run
     run_change_id: int | None  # the change that already used this run
+    raised_before: tuple[bool, bool] = (False, False)  # a raise that ran, in the month before and the one before that
+    run_raises: tuple[tuple[str, int, int], ...] = ()  # (sku, old, new) of every raise in this run that may have run
 
 
 @dataclass(frozen=True)
@@ -88,31 +94,9 @@ class ChangeRecord:
         return record
 
     def state(self, sku: str, site: str, run: str, level_as_of: date) -> RecordState:
+        """The state outside any transaction, for a preview. A decision that reserves reads it with read_state."""
         with Connection(self.path) as conn:
-            return _state(conn, sku, site, run, level_as_of)
-
-    def reserve(
-        self, sku: str, site: str, run: str, level_as_of: date,
-        decide: Callable[[RecordState], Verdict], tool: str, now: datetime,
-        log: Callable[[Verdict, int | None], None] | None = None,
-    ) -> tuple[Verdict, int | None]:
-        """Read the state, decide and write a started row in one transaction, so two callers cannot both pass.
-
-        `log(verdict, change_id)` is called before the commit. If it raises, the row is rolled back.
-        """
-        with transaction(self.path) as conn:
-            verdict = decide(_state(conn, sku, site, run, level_as_of))
-            change_id = None
-            if verdict.allowed:
-                cursor = conn.execute(
-                    "INSERT INTO changes (sku, site, run_id, old_value, new_value, status, started_at, tool)"
-                    " VALUES (?, ?, ?, ?, ?, 'started', ?, ?)",
-                    (sku, site, run, verdict.old_value, verdict.new_value, utc(now), tool),
-                )
-                change_id = cursor.lastrowid
-            if log is not None:
-                log(verdict, change_id)
-        return verdict, change_id
+            return read_state(conn, sku, site, run, level_as_of)
 
     def finish(self, change_id: int, status: Literal["done", "raised"], now: datetime) -> None:
         if status not in ("done", "raised"):
@@ -126,14 +110,8 @@ class ChangeRecord:
         self._update(change_id, UNKNOWN, "applied" if applied else "not_applied", now, note.strip())
 
     def _update(self, change_id: int, from_statuses: tuple[str, ...], status: str, now: datetime, note: str | None) -> None:
-        marks = ", ".join("?" for _ in from_statuses)
         with Connection(self.path) as conn:
-            cursor = conn.execute(
-                f"UPDATE changes SET status = ?, finished_at = ?, note = COALESCE(?, note) WHERE id = ? AND status IN ({marks})",
-                (status, utc(now), note, change_id, *from_statuses),
-            )
-            if cursor.rowcount != 1:
-                raise RecordError(f"change #{change_id} is not {' or '.join(from_statuses)}; cannot mark it {status}")
+            close_change(conn, change_id, from_statuses, status, now, note)
 
 
 class Connection:
@@ -178,7 +156,38 @@ def utc(now: datetime) -> str:
     return now.astimezone(timezone.utc).isoformat()
 
 
-def _state(conn: sqlite3.Connection, sku: str, site: str, run: str, level_as_of: date) -> RecordState:
+def start_change(
+    conn: sqlite3.Connection, sku: str, site: str, run: str, old_value: int, new_value: int, tool: str, now: datetime,
+) -> int:
+    """Write the started row that uses the run. The caller's transaction has read the state and judged the change."""
+    return conn.execute(
+        "INSERT INTO changes (sku, site, run_id, old_value, new_value, status, started_at, tool)"
+        " VALUES (?, ?, ?, ?, ?, 'started', ?, ?)",
+        (sku, site, run, old_value, new_value, utc(now), tool),
+    ).lastrowid
+
+
+def close_change(
+    conn: sqlite3.Connection, change_id: int, from_statuses: tuple[str, ...], status: str, now: datetime,
+    note: str | None,
+) -> None:
+    marks = ", ".join("?" for _ in from_statuses)
+    cursor = conn.execute(
+        f"UPDATE changes SET status = ?, finished_at = ?, note = COALESCE(?, note) WHERE id = ? AND status IN ({marks})",
+        (status, utc(now), note, change_id, *from_statuses),
+    )
+    if cursor.rowcount != 1:
+        raise RecordError(f"change #{change_id} is not {' or '.join(from_statuses)}; cannot mark it {status}")
+
+
+def change_status(conn: sqlite3.Connection, change_id: int) -> str:
+    found = conn.execute("SELECT status FROM changes WHERE id = ?", (change_id,)).fetchone()
+    if found is None:
+        raise RecordError(f"there is no change #{change_id}")
+    return found[0]
+
+
+def read_state(conn: sqlite3.Connection, sku: str, site: str, run: str, level_as_of: date) -> RecordState:
     try:
         return _read_state(conn, sku, site, run, level_as_of)
     except (ValueError, TypeError) as err:
@@ -200,6 +209,36 @@ def _read_state(conn: sqlite3.Connection, sku: str, site: str, run: str, level_a
         "SELECT id FROM changes WHERE sku = ? AND site = ? AND run_id = ? AND status != 'not_applied' LIMIT 1",
         (sku, site, run),
     ).fetchone()
-    if recorded is not None and (isinstance(recorded, bool) or not isinstance(recorded, int) or recorded < 0):
+    if recorded is not None and not _is_level(recorded):
         raise RecordError(f"change record holds an invalid level {recorded!r} for {sku} at {site}")
-    return RecordState(recorded, unresolved[0] if unresolved else None, used[0] if used else None)
+    month_before = previous_run(run)
+    raised_before = tuple(_raised(conn, sku, site, month) for month in (month_before, previous_run(month_before)))
+    return RecordState(recorded, unresolved[0] if unresolved else None, used[0] if used else None, raised_before,
+                       _run_raises(conn, run))
+
+
+def _raised(conn: sqlite3.Connection, sku: str, site: str, run: str) -> bool:
+    """True if a raise ran for this SKU and site in that run: a done or applied change that went up."""
+    rows = conn.execute(
+        "SELECT old_value, new_value FROM changes WHERE sku = ? AND site = ? AND run_id = ? AND status IN ('done', 'applied')",
+        (sku, site, run),
+    ).fetchall()
+    for old, new in rows:
+        if not (_is_level(old) and _is_level(new)):
+            raise RecordError(f"change record holds an invalid level for {sku} at {site} in run {run}")
+    return any(new > old for old, new in rows)
+
+
+def _run_raises(conn: sqlite3.Connection, run: str) -> tuple[tuple[str, int, int], ...]:
+    """Every raise in the run, on any item, except those a person found did not reach the planning system."""
+    rows = conn.execute(
+        "SELECT sku, old_value, new_value FROM changes WHERE run_id = ? AND status != 'not_applied' ORDER BY id", (run,),
+    ).fetchall()
+    for sku, old, new in rows:
+        if not (isinstance(sku, str) and _is_level(old) and _is_level(new)):
+            raise RecordError(f"change record holds an unreadable change for {sku!r} in run {run}")
+    return tuple((sku, old, new) for sku, old, new in rows if new > old)
+
+
+def _is_level(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0

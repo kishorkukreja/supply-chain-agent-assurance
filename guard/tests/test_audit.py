@@ -17,6 +17,7 @@ from guard.change_record import ChangeRecord
 from guard.guard import ACTIONS_FILE, Outcome, check, guarded_call, load_actions, load_mapping
 from guard.settings import REPO_DIR, SettingsError, load_settings
 from guard.tests.helpers import (
+    LABEL_SETTINGS,
     MAPPING,
     SITE,
     SKU,
@@ -32,7 +33,8 @@ from guard.tests.helpers import (
 )
 
 FIELDS = ["at", "event", "client", "agent", "tool", "args", "args_exact", "args_repr", "action", "params", "effect",
-          "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id"]
+          "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id",
+          "labels", "measures"]
 AT = "2026-12-23T09:00:00+00:00"
 READ_ARGS = {"sku": SKU, "site": SITE}
 
@@ -62,7 +64,7 @@ def line_for(decision, call_args, **changes) -> dict:
         "args": call_args, "args_exact": True, "args_repr": None, "action": decision.action, "params": decision.params,
         "effect": None if decision.effect is None else decision.effect.value, "outcome": decision.outcome.value,
         "result": None, "error": None, "reason": decision.reason, "hold_id": None, "change_id": None, "person": None,
-        "trace_id": None, **changes,
+        "trace_id": None, "labels": decision.labels, "measures": decision.measures, **changes,
     }
 
 
@@ -765,7 +767,7 @@ GOOD = {
     "history_days": 365, "record_path": "records/r.sqlite", "audit_path": "records/r-audit.jsonl",
     "shelf_life_divisor": 3, "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31,
     "linked_values": {"reorder_point": "lead_time"},
-    "approvers": ["demo-planner-1"], "hold_expires_after_hours": 24,
+    "approvers": ["demo-planner-1"], "hold_expires_after_hours": 24, **LABEL_SETTINGS,
 }
 
 

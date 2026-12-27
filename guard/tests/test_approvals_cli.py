@@ -10,11 +10,11 @@ import yaml
 from guard.approvals import INVISIBLE, WIDTH, details, list_order, main, shown, summary
 from guard.holds import HoldRequest
 from guard.settings import REPO_DIR
-from guard.tests.helpers import DEC_2026, FakeTool, propose
+from guard.tests.helpers import DEC_2026, LABEL_SETTINGS, FakeTool, propose
 from guard.tests.message_helpers import DEADLINE, PLANNER, Desk, message
 
 PREFIXES = ("  | ", "  + ")
-OWN_WORDS = ("Hold #", "Status: ", "Action", "Client", "Agent", "Tool", "Created: ", "Expires: ", "Trace ID",
+OWN_WORDS = ("Hold #", "Status: ", "Action", "Client", "Agent", "Tool", "Created: ", "Waited ", "Expires: ", "Trace ID",
              "Why a person is needed:", "Label", "Numbers", "Recipient", "Contact", "Subject:", "Body:", "Parameters:",
              "Looked up", "Approved or rejected by", "Decided at", "Rejection reason", "Closed at", "Closed because")
 
@@ -30,7 +30,7 @@ def settings_file(desk, **changes):
         "history_days": 365, "record_path": str(desk.ctx.record.path), "audit_path": str(desk.ctx.audit.path),
         "shelf_life_divisor": 3, "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31,
         "linked_values": {"reorder_point": "lead_time"}, "approvers": [PLANNER, "demo-planner-2"],
-        "hold_expires_after_hours": 24, **changes,
+        "hold_expires_after_hours": 24, **LABEL_SETTINGS, **changes,
     }
     path = desk.folder / "client.yaml"
     path.write_text(yaml.safe_dump(doc))
@@ -242,11 +242,11 @@ def test_nothing_hides_in_what_is_shown(desk, character, escape):
         desk, agent=bad, client=bad, tool=bad, trace_id=bad,
         params={"supplier_id": bad, "subject": bad, "body": bad}, resolved={"contact_email": bad},
         labels=[{"name": bad, "reason": bad, "numbers": {"x": bad}}])
-    out = details(hold)
+    out = details(hold, DEC_2026)
     text = "\n".join(out)
     assert all(line.isprintable() for line in out) and not (INVISIBLE & set(text))
     assert text.count(want) >= 10
-    line = summary(hold)
+    line = summary(hold, DEC_2026)
     assert line.isprintable() and line.count(want) == 4 and not (INVISIBLE & set(line))
 
 
@@ -273,18 +273,18 @@ def test_text_in_a_message_cannot_pass_for_the_commands_own_words(desk, cli):
 def test_a_very_long_line_is_wrapped_with_a_prefix(desk, text):
     hold = hold_directly(desk, params={"supplier_id": text, "subject": text, "body": text}, agent=text, tool=text,
                          resolved={"contact_email": text})
-    out = details(hold)
+    out = details(hold, DEC_2026)
     assert all(sum(2 if c == "中" else 1 for c in line) <= WIDTH + 4 for line in out)
     body = out[out.index("Body:") + 1:]  # the body is the last thing on a hold nobody has decided
     assert body[0].startswith("  | ") and all(line.startswith("  + ") for line in body[1:])
     assert "".join(line[4:] for line in body) == shown(text)  # nothing is lost, and no escape is cut in two
     assert all(line[4:].count("\\u202e") * 6 == len(line[4:]) for line in body if "\\" in line)
-    line = summary(hold)
+    line = summary(hold, DEC_2026)
     assert "[cut]" in line and len(line) < 300 and "\n" not in line
 
 
 def test_a_short_value_is_not_marked_as_cut(desk):
-    assert "[cut]" not in summary(hold_directly(desk))
+    assert "[cut]" not in summary(hold_directly(desk), DEC_2026)
 
 
 def test_a_safety_stock_change_made_meanwhile_is_untouched(desk, cli):
