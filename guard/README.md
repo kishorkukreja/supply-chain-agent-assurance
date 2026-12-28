@@ -424,12 +424,55 @@ only for QCOM, so both are `no_limit` here. With 21 days, the raise limit would 
 instead of 432, the current level would be above the raise limit for 153 instead of 61, and doubling the level
 would be blocked for 708 instead of 654. Clashes would stay at 263.
 
+## Proxy
+
+`proxy.py` puts the guard between agents and one MCP tool server. The agent connects to the proxy and never holds the
+tool server's key, so a tool call it makes over MCP has to pass `guarded_call`.
+
+    # once, by a person: creates the change record, hold queue and audit log. Refuses if a file already exists
+    python -m guard.proxy --client guard/clients/quillmere.yaml --agents guard/agents/quillmere.yaml \
+        --data data --upstream http://127.0.0.1:8801/mcp --create-stores
+
+    # the same command without --create-stores starts the proxy, on 127.0.0.1:8800 unless told otherwise
+
+It needs `TOOL_SERVER_KEY` and one token variable per agent in its environment, each at least 32 characters.
+
+**Agents file.** A list of `token_env` (the variable's name, never the token) and `mapping`. The token on each request
+decides which agent is calling and which mapping applies. The proxy won't start if a token is missing, short, shared or
+equal to the tool server's key, if two agents have the same name, or if an agent has an approver's name. It also won't
+start without its stores.
+
+**What the agent can see.** Only the tools in its mapping. `read_only_hint` comes from the reviewed mapping, never from
+the tool server. Approvals, the hold queue and the settings are not tools.
+
+**Replies.** Every reply to a tool call carries `supply-chain-guard/status` in its `_meta`. The proxy sets it and drops
+whatever `_meta` the tool server sent. An agent should act on this status, not on the words.
+
+| Status | Meaning |
+|---|---|
+| `allowed` | The tool ran |
+| `blocked` | Nothing was done |
+| `held` | Nothing has changed. A person must decide. `supply-chain-guard/hold_id` has the number |
+| `failed` | A read failed |
+| `outcome_unknown` | A change may have gone through. A person must check |
+| `ran_not_logged` | The tool ran, but its outcome could not be logged. A person must check |
+
+- Each call is sent to the tool server once, with a 20 second limit. It is never retried.
+- A change that fails, times out or loses its connection stays unfinished in the change record. More changes to that
+  item are blocked until a person closes it with `resolve-change`.
+- If the agent disconnects during a change, the call still finishes and its outcome is logged.
+- If the guard is down, the call fails. If a store is missing or broken, reads and changes are blocked.
+
+**Requirement, not checked by code:** the agent's process must not be given the tool server's key, the approval settings
+or write access to the guard's files. The proxy only controls calls that go through it. Approved holds are not run by
+the proxy yet.
+
 ## Deployment
 
 The guard only reads its CSV files. Whoever deploys the guard chooses their path, and nothing in an agent's call
 can replace a value. **Requirement, not checked by code:** the agent's account must not be able to write to that
 folder. `skus.csv` and `policy_cover.csv` carry no date, so their age is inferred from the demand table.
 
-No MCP proxy yet. Changes to reorder points, purchase orders and production slots are blocked, not held.
+Changes to reorder points, purchase orders and production slots are blocked, not held.
 
 Run the tests: `pip install -r requirements-dev.txt && pytest`

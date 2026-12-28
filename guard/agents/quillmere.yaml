@@ -1,0 +1,3 @@
+agents:
+  - token_env: GUARD_AGENT_TOKEN
+    mapping: guard/mappings/reference_agent.yaml
