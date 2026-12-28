@@ -225,6 +225,25 @@ def test_names_are_compared_without_case_or_width(one, other, same):
     assert same_name(one, other) is same
 
 
+@pytest.mark.parametrize("field, value", [
+    ("agent", "other-agent"),
+    ("client", "other-client"),
+    ("tool", "other-tool"),
+    ("args", {"x": 2}),
+])
+def test_close_too_old_closes_only_the_same_call(parts, field, value):
+    queue, log = parts
+    ours, _ = add(queue, log)
+    with queue.locked(DEC_2026, log) as holds:
+        other, _ = holds.find_or_add(replace(REQUEST, **{field: value}), 24)
+    later = DEC_2026 + timedelta(hours=25)
+    with queue.locked(later, log) as holds:
+        closed = holds.close_too_old("c", "a", "t", {"x": 1})
+        assert [h.id for h in closed] == [ours.id]
+        assert holds.get(ours.id).status == "expired"
+        assert holds.get(other.id).status == "pending"
+
+
 # --- Settings ---------------------------------------------------------------------------------------------------------
 
 GOOD = {
