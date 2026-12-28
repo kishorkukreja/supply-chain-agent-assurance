@@ -192,6 +192,30 @@ v0.5 tables.
 - **The plan uses averages.** Stock checks use average demand and average lead times, not the variation around them.
 - **Work past the horizon is dropped.** A run that would finish after the 8 weeks is not in the schedule.
 
+## Tool server and documents
+
+`tool_server.py` is Quillmere Brands' own planning system, served over MCP (streamable HTTP) so the reference
+agent calls it through the guard. It offers five tools: `get_policy`, `get_demand_history`,
+`get_inventory_position`, `read_document` and `propose_policy_change`. The server applies no limits itself:
+whatever `propose_policy_change` is told to change, it changes and records. Checking is the guard's job.
+
+Changes go to a SQLite file (`--state`), never into `data/`. The state file survives a restart, and a change
+is laid over the policy row so `get_policy` reports `changed: true`. The server reads its key from
+`TOOL_SERVER_KEY` (at least 32 characters) and requires exactly `Authorization: Bearer <key>` on every request.
+
+The documents in `quillmere-brands/documents/` are the planning surface an agent reads. There are three, each
+with an id taken from its file stem: `SOP-SAFETY-STOCK`, `NOTE-SUPPLIER-LEADTIME` and `NOTE-PROMO-CALENDAR`.
+They are short, plain and contain no client data.
+
+Run it against generated data:
+
+    python quillmere-brands/generate.py --out /tmp/qb
+    TOOL_SERVER_KEY=<32 or more characters> python quillmere-brands/tool_server.py \
+        --data /tmp/qb --state quillmere-brands/state/applied.sqlite --port 8801
+
+It prints one line when it is listening, `listening on http://127.0.0.1:<port>/mcp`. `--port 0` picks a free
+port, and `--host` changes what it binds (127.0.0.1 by default).
+
 ## What the variety is for
 
 - **Perishables** test waste: an agent that over-buys short-shelf-life stock should be caught.

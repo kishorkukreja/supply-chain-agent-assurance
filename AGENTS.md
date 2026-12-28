@@ -33,7 +33,7 @@ Read VISION.md, ARCHITECTURE.md and PLAN.md before starting. The current cycle a
 | Folder | Holds |
 |---|---|
 | `agent/` | Reference agent: one orchestrator, small tool set |
-| `quillmere-brands/` | Synthetic company generator and spec |
+| `quillmere-brands/` | Synthetic company generator, spec, its tool server and documents |
 | `guard/` | Action policy and guard for agent actions |
 | `attacks/` | Adversarial test cases and results |
 | `evals/` | Backtests and decision-quality reports |
