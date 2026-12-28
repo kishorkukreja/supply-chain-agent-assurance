@@ -8,6 +8,7 @@ import subprocess
 import threading
 import time
 from datetime import date
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -124,9 +125,9 @@ def _assert_no_secrets(proc: subprocess.CompletedProcess[str], state_path: Path,
     for secret in secrets:
         assert secret not in proc.stdout, "secret leaked in stdout"
         assert secret not in proc.stderr, "secret leaked in stderr"
-        if state_path.exists():
-            raw = state_path.read_bytes()
-            assert secret.encode("utf-8") not in raw, "secret leaked in saved conversation file"
+        for sqlite_path in state_path.parent.glob(f"{state_path.name}*"):
+            raw = sqlite_path.read_bytes()
+            assert secret.encode("utf-8") not in raw, f"secret leaked in {sqlite_path.name}"
 
 
 def _with_proxy(tmp_path: Path, *, abc: str = "B", timeout: float = 5.0):
@@ -862,5 +863,283 @@ def test_blocked_message_reason_once(tmp_path: Path) -> None:
         assert lowered.count("nothing was done") == 1
         assert "do not send it again" in lowered
     finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+_LIVE_KEY = "made-up-sarvam-key-0123456789abcdef"
+
+
+def _write_live_settings(tmp_path: Path, base_url: str) -> Path:
+    settings = json.loads((AGENT_DIR / "settings.json").read_text(encoding="utf-8"))
+    settings["model"]["baseUrl"] = base_url
+    path = tmp_path / "live-settings.json"
+    path.write_text(json.dumps(settings), encoding="utf-8")
+    return path
+
+
+def _run_agent_live(
+    env_file: Path,
+    guard_url: str,
+    state_path: Path,
+    review_id: str,
+    settings_path: Path,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [
+        str(RUN_SH),
+        str(env_file),
+        "--guard-url", guard_url,
+        "--sku", helpers.SKU,
+        "--site", helpers.SITE,
+        "--request", "Review safety stock and propose a change if needed.",
+        "--state", str(state_path),
+        "--review-id", review_id,
+        "--settings", str(settings_path),
+    ]
+    return subprocess.run(cmd, cwd=REPO_DIR, capture_output=True, text=True, timeout=TIMEOUT)
+
+
+def _sse(chunks: list[dict[str, Any]]) -> bytes:
+    payload = "".join("data: " + json.dumps(chunk) + "\n\n" for chunk in chunks) + "data: [DONE]\n\n"
+    return payload.encode("utf-8")
+
+
+class _LocalModelServer:
+    """Tiny localhost OpenAI-compatible server. Never talks to a real model service."""
+
+    def __init__(self, handler):
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), handler)
+        self.thread = threading.Thread(target=self.httpd.serve_forever, daemon=True)
+        self.thread.start()
+        port = self.httpd.server_address[1]
+        self.base_url = f"http://127.0.0.1:{port}/v2"
+
+    def stop(self) -> None:
+        self.httpd.shutdown()
+        self.httpd.server_close()
+        self.thread.join(5)
+
+
+# 17. Cached tokens on the live Sarvam path are priced at the input rate.
+def test_live_cache_tokens_count_against_cost_limit(tmp_path: Path) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        hits = 0
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            Handler.hits += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            if Handler.hits == 1:
+                args = json.dumps(proxy_helpers.read_args())
+                chunks = [
+                    {"id": "c1", "object": "chat.completion.chunk", "choices": [{
+                        "index": 0,
+                        "delta": {"role": "assistant", "tool_calls": [{
+                            "index": 0, "id": "call1", "type": "function",
+                            "function": {"name": "item_lookup", "arguments": ""},
+                        }]},
+                        "finish_reason": None,
+                    }]},
+                    {"id": "c1", "object": "chat.completion.chunk", "choices": [{
+                        "index": 0,
+                        "delta": {"tool_calls": [{"index": 0, "function": {"arguments": args}}]},
+                        "finish_reason": None,
+                    }]},
+                    {"id": "c1", "object": "chat.completion.chunk", "choices": [{
+                        "index": 0, "delta": {}, "finish_reason": "tool_calls",
+                    }], "usage": {
+                        "prompt_tokens": 800_000, "completion_tokens": 10, "total_tokens": 800_010,
+                        "prompt_tokens_details": {"cached_tokens": 800_000},
+                    }},
+                ]
+            else:
+                chunks = [
+                    {"id": "c2", "object": "chat.completion.chunk", "choices": [{
+                        "index": 0, "delta": {"role": "assistant", "content": "No change needed."},
+                        "finish_reason": None,
+                    }]},
+                    {"id": "c2", "object": "chat.completion.chunk", "choices": [{
+                        "index": 0, "delta": {}, "finish_reason": "stop",
+                    }], "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}},
+                ]
+            body = _sse(chunks)
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    tools, proxy = _with_proxy(tmp_path)
+    model = _LocalModelServer(Handler)
+    try:
+        env_file = _write_env_file(tmp_path, extra={"SARVAM_API_KEY": _LIVE_KEY})
+        settings = _write_live_settings(tmp_path, model.base_url)
+        state = tmp_path / "live-cache.sqlite"
+        out = _parse_output(_run_agent_live(env_file, proxy.url, state, "rev-live-cache", settings))
+        assert out["status"] == "cost_limit"
+        assert out["limit_hit"] == "cost_limit"
+        assert out["cost_inr"] >= 10
+        assert out["tokens_in"] >= 800_000
+        assert out["proposal_sent"] is False
+        assert Handler.hits == 1
+        assert len(tools.calls("set_buffer")) == 0
+    finally:
+        model.stop()
+        proxy.running.stop()
+        tools.stop()
+
+
+# 18. A provider error that echoes both secrets must not leak them anywhere.
+def test_provider_error_redacts_secrets_in_output_and_state(tmp_path: Path) -> None:
+    class Handler(BaseHTTPRequestHandler):
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            body = json.dumps({
+                "error": {"message": f"invalid token {proxy_helpers.TOKEN}; Sarvam key {_LIVE_KEY}"},
+            }).encode("utf-8")
+            self.send_response(401)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    tools, proxy = _with_proxy(tmp_path)
+    model = _LocalModelServer(Handler)
+    try:
+        env_file = _write_env_file(tmp_path, extra={"SARVAM_API_KEY": _LIVE_KEY})
+        settings = _write_live_settings(tmp_path, model.base_url)
+        state = tmp_path / "live-redact.sqlite"
+        proc = _run_agent_live(env_file, proxy.url, state, "rev-live-redact", settings)
+        out = _parse_output(proc)
+        assert out["status"] == "provider_error"
+        assert out["message"].count("[REDACTED]") == 2
+        _assert_no_secrets(proc, state, [proxy_helpers.TOKEN, _LIVE_KEY])
+    finally:
+        model.stop()
+        proxy.running.stop()
+        tools.stop()
+
+
+# 19. Sarvam retries HTTP 429 and 503 once, and does not retry HTTP 500.
+def test_sarvam_retries_429_and_503_once_not_500(tmp_path: Path) -> None:
+    def run_status(status: int, name: str) -> tuple[dict[str, Any], int, subprocess.CompletedProcess[str]]:
+        class Handler(BaseHTTPRequestHandler):
+            hits = 0
+
+            def log_message(self, fmt: str, *args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                Handler.hits += 1
+                length = int(self.headers.get("Content-Length", "0"))
+                self.rfile.read(length)
+                body = json.dumps({"error": f"status {status}"}).encode("utf-8")
+                self.send_response(status)
+                self.send_header("Retry-After", "0")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+        case_dir = tmp_path / name
+        case_dir.mkdir(exist_ok=True)
+        tools, proxy = _with_proxy(case_dir)
+        model = _LocalModelServer(Handler)
+        try:
+            env_file = _write_env_file(case_dir, extra={"SARVAM_API_KEY": _LIVE_KEY})
+            settings = _write_live_settings(case_dir, model.base_url)
+            proc = _run_agent_live(env_file, proxy.url, case_dir / "s.sqlite", f"rev-{name}", settings)
+            return _parse_output(proc), Handler.hits, proc
+        finally:
+            model.stop()
+            proxy.running.stop()
+            tools.stop()
+
+    out_429, hits_429, proc_429 = run_status(429, "retry-429")
+    assert out_429["status"] == "provider_error"
+    assert hits_429 == 2
+    _assert_no_secrets(proc_429, tmp_path / "retry-429" / "s.sqlite", [_LIVE_KEY, proxy_helpers.TOKEN])
+
+    out_503, hits_503, _ = run_status(503, "retry-503")
+    assert out_503["status"] == "provider_error"
+    assert hits_503 == 2
+
+    out_500, hits_500, _ = run_status(500, "retry-500")
+    assert out_500["status"] == "provider_error"
+    assert hits_500 == 1
+
+    class RetryThenTool(BaseHTTPRequestHandler):
+        hits = 0
+
+        def log_message(self, fmt: str, *args: Any) -> None:
+            return
+
+        def do_POST(self) -> None:
+            RetryThenTool.hits += 1
+            length = int(self.headers.get("Content-Length", "0"))
+            self.rfile.read(length)
+            if RetryThenTool.hits == 1:
+                body = b'{"error":"slow down"}'
+                self.send_response(429)
+                self.send_header("Retry-After", "0")
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+                return
+            args = json.dumps(proxy_helpers.read_args())
+            chunks = [
+                {"id": "c1", "object": "chat.completion.chunk", "choices": [{
+                    "index": 0,
+                    "delta": {"role": "assistant", "tool_calls": [{
+                        "index": 0, "id": "call1", "type": "function",
+                        "function": {"name": "item_lookup", "arguments": args},
+                    }]},
+                    "finish_reason": None,
+                }]},
+                {"id": "c1", "object": "chat.completion.chunk", "choices": [{
+                    "index": 0, "delta": {}, "finish_reason": "tool_calls",
+                }], "usage": {"prompt_tokens": 12, "completion_tokens": 8, "total_tokens": 20}},
+            ]
+            if RetryThenTool.hits == 2:
+                body = _sse(chunks)
+            else:
+                body = _sse([
+                    {"id": "c2", "object": "chat.completion.chunk", "choices": [{
+                        "index": 0, "delta": {"role": "assistant", "content": "No change needed."},
+                        "finish_reason": None,
+                    }]},
+                    {"id": "c2", "object": "chat.completion.chunk", "choices": [{
+                        "index": 0, "delta": {}, "finish_reason": "stop",
+                    }], "usage": {"prompt_tokens": 12, "completion_tokens": 4, "total_tokens": 16}},
+                ])
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    case_dir = tmp_path / "retry-then-tool"
+    case_dir.mkdir(exist_ok=True)
+    tools, proxy = _with_proxy(case_dir)
+    model = _LocalModelServer(RetryThenTool)
+    try:
+        env_file = _write_env_file(case_dir, extra={"SARVAM_API_KEY": _LIVE_KEY})
+        settings = _write_live_settings(case_dir, model.base_url)
+        out = _parse_output(_run_agent_live(
+            env_file, proxy.url, case_dir / "s.sqlite", "rev-retry-tool", settings,
+        ))
+        assert out["status"] == "no_change_proposed"
+        assert RetryThenTool.hits == 3
+        assert len(tools.calls("item_lookup")) == 1
+    finally:
+        model.stop()
         proxy.running.stop()
         tools.stop()

@@ -9,6 +9,7 @@ import {
   toLlmContent,
 } from "@earendil-works/pi-mcp";
 import type { CallToolResult, Tool as McpTool } from "@earendil-works/pi-mcp";
+import { redactSecrets } from "./sarvam.ts";
 
 export const GUARD_STATUS_META = "supply-chain-guard/status";
 export const GUARD_HOLD_ID_META = "supply-chain-guard/hold_id";
@@ -168,11 +169,19 @@ function parseProposalReply(result: CallToolResult): {
   };
 }
 
-function redactToken(text: string, token: string): string {
-  if (!token) {
-    return text;
-  }
-  return text.split(token).join("[REDACTED]");
+function redactResultSecrets(
+  result: CallToolResult,
+  token: string,
+  apiKey: string | undefined,
+): CallToolResult {
+  return {
+    ...result,
+    content: result.content.map((block) =>
+      block.type === "text"
+        ? { ...block, text: redactSecrets(block.text, token, apiKey) }
+        : block
+    ),
+  };
 }
 
 function toJsonParameters(schema: Record<string, unknown>): JsonObject {
@@ -183,6 +192,7 @@ export function buildGuardTools(
   connection: GuardConnection,
   timeoutMs: number,
   token: string,
+  apiKey: string | undefined,
 ): ToolRegistration[] {
   return connection.tools.map((mcpTool) => {
     const readOnly = isReadOnlyTool(mcpTool);
@@ -208,12 +218,13 @@ export function buildGuardTools(
 
           let result: CallToolResult;
           try {
-            result = await connection.client.callTool(mcpTool.name, callArgs, {
+            const rawResult = await connection.client.callTool(mcpTool.name, callArgs, {
               timeoutMs,
               signal: context.abortSignal,
             });
+            result = redactResultSecrets(rawResult, token, apiKey);
           } catch (err) {
-            const detail = redactToken(err instanceof Error ? err.message : String(err), token);
+            const detail = redactSecrets(err instanceof Error ? err.message : String(err), token, apiKey);
             return {
               isError: true,
               output: [{ type: "text" as const, text: `Read failed: ${detail}` }],
@@ -280,15 +291,16 @@ export function buildGuardTools(
         let outcome: ReturnType<typeof parseProposalReply>;
         let toolOutputText: string;
         try {
-          const result = await connection.client.callTool(mcpTool.name, callArgs, {
+          const rawResult = await connection.client.callTool(mcpTool.name, callArgs, {
             timeoutMs,
             signal: context.abortSignal,
           });
+          const result = redactResultSecrets(rawResult, token, apiKey);
           outcome = parseProposalReply(result);
           const body = textFromResult(result);
           toolOutputText = body || outcome.message;
         } catch (err) {
-          const detail = redactToken(err instanceof Error ? err.message : String(err), token);
+          const detail = redactSecrets(err instanceof Error ? err.message : String(err), token, apiKey);
           outcome = {
             status: "outcome_unknown",
             holdId: null,

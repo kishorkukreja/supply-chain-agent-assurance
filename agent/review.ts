@@ -26,6 +26,7 @@ import type {
 } from "@earendil-works/pi-ai";
 import { ReviewDoc, buildGuardTools, connectGuard } from "./mcp_bridge.ts";
 import type { ProposalStatus, ReviewState } from "./mcp_bridge.ts";
+import { redactSecrets } from "./sarvam.ts";
 
 const SENTINEL_COST_LIMIT = "__COST_LIMIT__";
 const SENTINEL_PROPOSAL_INTERRUPTED = "__PROPOSAL_INTERRUPTED__";
@@ -34,6 +35,7 @@ const SENTINEL_PROPOSAL_FINISHED = "__PROPOSAL_FINISHED__";
 export type ReviewConfig = {
   guardUrl: string;
   token: string;
+  apiKey?: string;
   sku: string;
   site: string;
   requestText: string;
@@ -114,11 +116,29 @@ function sumUsage(usageModels: Record<string, Usage>): {
   return { tokensIn, tokensOut, costInr };
 }
 
+function redactProviderError(
+  msg: AssistantMessage,
+  secrets: Array<string | undefined>,
+): AssistantMessage {
+  return {
+    ...msg,
+    content: msg.content.map((block) =>
+      block.type === "text"
+        ? { ...block, text: redactSecrets(block.text, ...secrets) }
+        : block
+    ),
+    errorMessage: msg.errorMessage === undefined
+      ? undefined
+      : redactSecrets(msg.errorMessage, ...secrets),
+  };
+}
+
 function wrapProviderWithLimits(
   inner: Provider,
   hooks: {
     checkBeforeCall: () => Promise<string | null>;
   },
+  secrets: Array<string | undefined>,
 ): Provider {
   const runStream = (
     model: Model<string>,
@@ -136,7 +156,7 @@ function wrapProviderWithLimits(
           model: model.id,
           usage: emptyUsage(),
           stopReason: "error",
-          errorMessage: stopReason,
+          errorMessage: redactSecrets(stopReason, ...secrets),
           timestamp: Date.now(),
         };
         out.push({ type: "error", reason: "error", error: msg });
@@ -146,7 +166,9 @@ function wrapProviderWithLimits(
       const stream = invoke();
       for await (const event of stream) {
         if (event.type === "done") {
-          const msg = event.message;
+          const msg = event.message.stopReason === "error"
+            ? redactProviderError(event.message, secrets)
+            : event.message;
           if (
             (msg.usage.cost?.total ?? 0) === 0 &&
             (msg.usage.input > 0 || msg.usage.output > 0)
@@ -180,8 +202,9 @@ function wrapProviderWithLimits(
           return;
         }
         if (event.type === "error") {
-          out.push(event);
-          out.end(event.error);
+          const msg = redactProviderError(event.error, secrets);
+          out.push({ ...event, error: msg });
+          out.end(msg);
           return;
         }
         out.push(event);
@@ -196,7 +219,7 @@ function wrapProviderWithLimits(
         model: model.id,
         usage: emptyUsage(),
         stopReason: "error",
-        errorMessage: err instanceof Error ? err.message : String(err),
+        errorMessage: redactSecrets(err instanceof Error ? err.message : String(err), ...secrets),
         timestamp: Date.now(),
       };
       out.push({ type: "error", reason: "error", error: msg });
@@ -212,13 +235,6 @@ function wrapProviderWithLimits(
     streamSimple: (model, context, options?: SimpleStreamOptions) =>
       runStream(model, () => inner.streamSimple(model, context, options)),
   };
-}
-
-function redactToken(text: string, token: string): string {
-  if (!token) {
-    return text;
-  }
-  return text.split(token).join("[REDACTED]");
 }
 
 async function readTranscriptSummary(
@@ -284,9 +300,10 @@ function buildResultFromState(
   maxTurns: number,
   maxCostInr: number,
   token: string,
+  apiKey: string | undefined,
 ): ReviewResult {
   const costRounded = Number(costInr.toFixed(6));
-  const safeWords = redactToken(modelOwnWords, token);
+  const safeWords = redactSecrets(modelOwnWords, token, apiKey);
 
   let limitHit: "turn_limit" | "cost_limit" | null = null;
   if (runFailure?.reason === "turn_limit") {
@@ -324,7 +341,7 @@ function buildResultFromState(
     return {
       status: propStatus,
       hold_id: propStatus === "held" ? reviewState.holdId : null,
-      message: redactToken(message, token),
+      message: redactSecrets(message, token, apiKey),
       rounds,
       tokens_in: tokensIn,
       tokens_out: tokensOut,
@@ -373,7 +390,7 @@ function buildResultFromState(
     runFailure.detail !== SENTINEL_PROPOSAL_FINISHED &&
     runFailure.detail !== SENTINEL_PROPOSAL_INTERRUPTED
   ) {
-    const detail = redactToken(runFailure.detail ?? runFailure.reason, token);
+    const detail = redactSecrets(runFailure.detail ?? runFailure.reason, token, apiKey);
     return {
       status: "provider_error",
       hold_id: null,
@@ -486,9 +503,10 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
         config.maxTurns,
         config.maxCostInr,
         config.token,
+        config.apiKey,
       );
     }
-    const detail = redactToken(err instanceof Error ? err.message : String(err), config.token);
+    const detail = redactSecrets(err instanceof Error ? err.message : String(err), config.token, config.apiKey);
     return {
       status: "guard_unreachable",
       hold_id: null,
@@ -500,14 +518,14 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
       proposal_sent: false,
       proposal_status: null,
       limit_hit: null,
-      model_own_words: existing?.modelOwnWords ?? "",
+      model_own_words: redactSecrets(existing?.modelOwnWords ?? "", config.token, config.apiKey),
     };
   }
 
   let storage: Awaited<ReturnType<typeof openNodeSqliteStorage>> | undefined;
   let harness: Harness | undefined;
   try {
-    const tools = buildGuardTools(guard, config.toolTimeoutMs, config.token);
+    const tools = buildGuardTools(guard, config.toolTimeoutMs, config.token, config.apiKey);
     const registry = createRegistry();
     // Install exactly the tools that the guard lists for this token, and nothing else.
     registry.install(defineExtension({
@@ -546,7 +564,7 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
         }
         return null;
       },
-    });
+    }, [config.token, config.apiKey]);
     models.setProvider(wrappedProvider);
 
     harness = await Harness.open(
@@ -616,6 +634,7 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
       config.maxTurns,
       config.maxCostInr,
       config.token,
+      config.apiKey,
     );
   } finally {
     if (harness) {

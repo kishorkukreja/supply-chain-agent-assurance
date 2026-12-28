@@ -20,6 +20,16 @@ export type SarvamSettings = {
 const MAX_RETRY_DELAY_MS = 10_000;
 const DEFAULT_RETRY_DELAY_MS = 1_000;
 
+export function redactSecrets(text: string, ...secrets: Array<string | undefined>): string {
+  let out = text;
+  for (const secret of secrets) {
+    if (secret) {
+      out = out.split(secret).join("[REDACTED]");
+    }
+  }
+  return out;
+}
+
 function sleepWithAbort(ms: number, signal?: AbortSignal | null): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) {

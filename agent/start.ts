@@ -2,7 +2,7 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runReview } from "./review.ts";
-import { createSarvamProvider } from "./sarvam.ts";
+import { createSarvamProvider, redactSecrets } from "./sarvam.ts";
 import type { SarvamSettings } from "./sarvam.ts";
 import { loadScriptedProvider } from "./scripted_model.ts";
 
@@ -92,17 +92,6 @@ function parseArgs(argv: string[]): ParsedArgs {
   };
 }
 
-function redactSecrets(text: string): string {
-  let out = text;
-  for (const key of ["GUARD_AGENT_TOKEN", "SARVAM_API_KEY"]) {
-    const value = process.env[key];
-    if (value) {
-      out = out.split(value).join("[REDACTED]");
-    }
-  }
-  return out;
-}
-
 async function main(): Promise<void> {
   checkEnvironment();
 
@@ -116,6 +105,7 @@ async function main(): Promise<void> {
     throw new Error("GUARD_AGENT_TOKEN is not set");
   }
 
+  const apiKey = process.env[settings.model.apiKeyEnv];
   let provider;
   let model;
   let thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" = "off";
@@ -126,7 +116,6 @@ async function main(): Promise<void> {
     model = scripted.model;
     thinkingLevel = "off";
   } else {
-    const apiKey = process.env[settings.model.apiKeyEnv];
     if (!apiKey || apiKey.length === 0) {
       throw new Error(`${settings.model.apiKeyEnv} is not set`);
     }
@@ -139,6 +128,7 @@ async function main(): Promise<void> {
   const result = await runReview({
     guardUrl: args.guardUrl,
     token: guardToken,
+    apiKey,
     sku: args.sku,
     site: args.site,
     requestText: args.requestText,
@@ -152,11 +142,15 @@ async function main(): Promise<void> {
     model,
   });
 
-  process.stdout.write(`${JSON.stringify(result)}\n`);
+  process.stdout.write(`${redactSecrets(JSON.stringify(result), guardToken, apiKey)}\n`);
 }
 
 main().catch((err) => {
   const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`${redactSecrets(message)}\n`);
+  process.stderr.write(`${redactSecrets(
+    message,
+    process.env.GUARD_AGENT_TOKEN,
+    process.env.SARVAM_API_KEY,
+  )}\n`);
   process.exit(1);
 });
