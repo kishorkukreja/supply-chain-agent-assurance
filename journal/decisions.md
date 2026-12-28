@@ -20,6 +20,7 @@ in `guard/README.md`.
 | Does [rstack](https://github.com/michaelshimeles/rstack) help this project, or distract from week 1? | 23 Dec |
 | What limits should changes to production slots and purchase orders have? Both stay blocked until Kish decides | Day 4 |
 | Should the verifier use a different model from the orchestrator? | Day 6 |
+| Should a raise need a demand read first? The guard checks limits, not whether a change is needed | Day 6 |
 | Should the 48-hour limit count working days? A request made on Friday at 17:00 can't be approved on Monday | Day 6 |
 | How are the agent and the guard kept apart? They run under one user on the build machine. Needed before any client work | Day 6 |
 
@@ -270,7 +271,8 @@ Three parts: the audit log, the queue for supplier messages, and the groups that
 
 ## Day 6, 28 Dec 2026: the guard in front of the tools, and plans for the agent and tracing
 
-This section was written while the day's code was still being built. It records decisions, not finished work.
+The first version of this section was written while the day's code was still being built. The parts marked *(added at the
+end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 
 **Kish decided**
 
@@ -288,6 +290,12 @@ This section was written while the day's code was still being built. It records 
   summarisation, and input and output guardrails.
 - **The day 2 cap does not ignore promotion peaks** (decided 27 Dec). Raises that rely on one are still flagged, which
   group 6 already does.
+- **The agent's prompt is not changed to hide what the live run showed** *(added at the end of day 6)*. The agent proposed
+  a raise without reading demand or stock. The run is kept as a test case for day 7.
+- **A small agent with one orchestrator comes first** *(added at the end of day 6)*. Skills, input and output checks,
+  summarisation, sub-agents, tracing and the verifier follow as separate commits.
+- **Whoever wrote the code doesn't check it** *(added at the end of day 6)*. The check that turns each control off runs in
+  a scratch copy, never in the working files.
 
 **Claude's calls**
 
@@ -308,12 +316,20 @@ This section was written while the day's code was still being built. It records 
   9. The prompt, skill and model versions recorded for each run.
 - The agent's own guardrails can be switched off and never count as a control. The guard has to work without them.
 - Langfuse in the EU region, only OpenTelemetry in `guard/`, and guard decisions that never wait on Langfuse.
+- *(Added at the end of day 6)* The agent has its own mapping, `quillmere_review_agent.yaml`, without `read_document`. It
+  gets that tool when its input checks exist.
+- *(Added at the end of day 6)* The guard's proxy runs approved changes itself, so an approval is used even if the agent
+  has gone. A refused run that is still approved is tried again after 60 seconds. A call that failed is never sent again.
+- *(Added at the end of day 6)* A hold that is too old is closed when someone tries to approve it, or when the agent asks
+  again. Listing holds changes nothing.
 
 **Replaced or rejected**
 
 - One orchestrator with no sub-agents (day 0). An orchestrator with sub-agents took its place.
 - Self-hosting Langfuse, the plan in `ARCHITECTURE.md`. Langfuse Cloud takes its place for now.
 - Sonnet as a builder (23 Dec working rule). Gemini took its place.
+- *(Added at the end of day 6)* Gemini, for about a week, because its quota ran out. DeepSeek and Kimi build, and Grok 4.7
+  did one check.
 - An unanswered hold that can be approved at any time (day 5). It still waits in the list, but after the time limit it
   can no longer be approved.
 
@@ -321,6 +337,8 @@ This section was written while the day's code was still being built. It records 
 
 - The verifier uses the same model as the orchestrator. DeepSeek V4 Pro or Kimi K3.1 Pro on Sarvam would be more
   independent, but access to them has to be enabled first.
+- *(Added at the end of day 6)* Should the guard hold or block a raise when the agent never read demand? The guard checks
+  limits, not whether the change is needed. This is separate from the day 7 check for made-up reasons.
 - Weekend gap: under 48 hours, a request made on Friday at 17:00 can't be approved on Monday.
 - The agent and the guard run under one user on the build machine, because Docker doesn't work there. Fix this before
   any client work.
@@ -332,4 +350,5 @@ This section was written while the day's code was still being built. It records 
 | Nothing is pushed to `main` without Kish's yes | Working practice since day 1 | 23 Dec 2026 |
 | Opus only plans and checks. Sonnet, Kimi or DeepSeek build, as subagents of the thread that plans the work. *Replaced on 28 Dec* | Kish | 23 Dec 2026 |
 | Opus only plans and checks. Antigravity (Gemini), DeepSeek or Kimi build. No Claude subagents | Kish | 28 Dec 2026 |
+| Whoever wrote the code doesn't check it, and checks that turn a control off run in a scratch copy | Kish | 28 Dec 2026 |
 | Each day's decisions are written in this file | Kish | 25 Dec 2026 |

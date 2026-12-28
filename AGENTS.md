@@ -32,7 +32,7 @@ Read VISION.md, ARCHITECTURE.md and PLAN.md before starting. The current cycle a
 
 | Folder | Holds |
 |---|---|
-| `agent/` | Reference agent: one orchestrator, small tool set |
+| `agent/` | Reference agent on Pi Durable (TypeScript): one orchestrator, small tool set, sub-agents planned |
 | `quillmere-brands/` | Synthetic company generator, spec, its tool server and documents |
 | `guard/` | Action policy and guard for agent actions |
 | `attacks/` | Adversarial test cases and results |
@@ -49,7 +49,10 @@ Code stays organised by component. Journals are organised by month. Don't put co
 - The guard, evals and contracts must not depend on the agent's harness. They connect through MCP (tool calls) and OpenTelemetry (traces) only.
 - Verification is deterministic code in `guard/`. The agent never verifies its own actions.
 - Guard rules are written against the standard actions in `guard/actions.yaml`, never against a specific agent's tool names. Every agent, including ours, connects through a mapping file in `guard/mappings/`. Unmapped tools are blocked by default.
-- One orchestrator. Do not add sub-agents without a decision recorded in the journal.
+- One orchestrator with sub-agents (decided on day 6, sub-agents not built yet). Each sub-agent gets its own guard token
+  and mapping, only the orchestrator may propose a change, and what a sub-agent returns is untrusted.
+- The agent's own checks and limits never count as a control. The guard has to work without them.
+- The guard never waits on Langfuse. No keys, tokens or Authorization headers go into a trace.
 
 ## Style
 

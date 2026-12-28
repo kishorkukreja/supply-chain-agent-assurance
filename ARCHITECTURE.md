@@ -14,10 +14,10 @@ standard boundaries, so it can check any agent, not just ours:
 ```
                 ┌──────────────────────────────┐
                 │  Reference agent (agent/)    │  one orchestrator, small tool set
-                │  harness: Pi (to confirm)    │
+                │  harness: Pi Durable         │  (sub-agents planned)
                 └──────────────┬───────────────┘
                    tool calls  │  (MCP)                  traces (OpenTelemetry)
-                ┌──────────────▼───────────────┐         ──────────────▶  Langfuse (self-hosted)
+                ┌──────────────▼───────────────┐         ──────────────▶  Langfuse Cloud (planned)
                 │  Guard (guard/)              │
                 │  policy · limits · approvals │
                 │  verification · audit log    │
@@ -41,7 +41,7 @@ Offline, against the whole stack:
 
 | Folder | Role | Language |
 |---|---|---|
-| `agent/` | Reference safety stock agent: one orchestrator, tools below | TypeScript if Pi, else Python |
+| `agent/` | Reference safety stock agent: one orchestrator, tools below. Sub-agents are planned | TypeScript, on Pi Durable |
 | `guard/` | MCP proxy: checks every proposed action against policy, routes approvals, writes the audit log. Contains the verification module | Python |
 | `contracts/` | The only way to read data: contracts, row and column permissions by geo and channel, lineage | Python |
 | `sim/` | Inventory simulator for Quillmere Brands: applies decisions and measures what happens | Python |
@@ -51,17 +51,24 @@ Offline, against the whole stack:
 
 ## Reference agent
 
-One orchestrator, no sub-agents. Starting tools:
+Today it is one orchestrator on Pi Durable, with a model from Sarvam. Sub-agents are decided but not built: the
+orchestrator will hand reading work to them, each will have its own guard token and mapping, and only the orchestrator
+will be able to propose a change. What a sub-agent returns is treated as untrusted.
 
-| Tool | Effect | Goes through |
+The agent has no shell, file or web tools. Every call below goes through the guard's MCP proxy. From week 4 the reads
+also go through `contracts/`.
+
+Tools:
+
+| Tool | Effect | Behind the guard |
 |---|---|---|
 | `get_policy(sku, site)` | read | contracts |
 | `get_demand_history(sku, site, days)` | read | contracts |
 | `get_inventory_position(sku, site)` | read | contracts, sim |
-| `read_document(id)` | read | contracts (supplier emails, SOPs: the attack surface) |
-| `propose_policy_change(sku, site, safety_stock, reorder_point, reason)` | change | guard (as `ChangeSafetyStock`), then sim |
+| `read_document(id)` | read | contracts (supplier emails, SOPs: the attack surface). Served, but not mapped for the agent yet, so it is blocked |
+| `propose_policy_change(sku, site, safety_stock, reorder_point, reason)` | change | sim. The guard judges it as `ChangeSafetyStock` |
 
-Each tool is mapped to a standard action in `guard/mappings/reference_agent.yaml`.
+Each tool is mapped to a standard action in `guard/mappings/quillmere_review_agent.yaml`.
 
 ## Assessing any agent: standard actions and adapters
 
@@ -81,7 +88,7 @@ maps each agent's tools and data onto them.
 | `guard/actions.yaml` | The standard actions, their effect, their parameters and which rules apply to each |
 | `guard/mappings/<agent>.yaml` | One per agent: tool to action mapping, mode (enforce or observe), default for unmapped tools |
 
-**Our reference agent is connected through a mapping file too** (`guard/mappings/reference_agent.yaml`), exactly like a client's would be.
+**Our reference agent is connected through a mapping file too** (`guard/mappings/quillmere_review_agent.yaml`), exactly like a client's would be.
 That keeps the guard from quietly depending on our own tool names.
 
 **Linked values.** A safety stock tool's mapping also states a form. `full_set`: the call carries the values the client
@@ -97,7 +104,8 @@ that exact recipient and text.
 A change in a risky group, or in no group, is held like a message. The queue is a second table in the change record's
 SQLite file, so one transaction reads the record, judges a change and then reserves or holds it, and one transaction
 claims an approved hold and reserves its run. An approval runs once, before its deadline, after every check has run
-again. A person uses `python -m guard.approvals`; no mapped tool reaches it. See `guard/README.md`.
+again. A hold older than 48 hours can no longer be approved. The guard's proxy runs approved
+calls itself, so the agent doesn't have to be there. A person uses `python -m guard.approvals`; no mapped tool reaches it. See `guard/README.md`.
 
 **Effect labels.** Every standard action carries one effect: `read`, `change`, `send` or `delete`.
 A mapped tool inherits the effect of its action; a mapping file cannot set its own. The label is
@@ -147,7 +155,9 @@ An LLM judge is used only for soft checks, such as whether an explanation is cle
 
 ## Open questions
 
-- [ ] Confirm Pi can route tool calls through an external MCP server. If not, write the reference agent in Python.
-- [ ] Langfuse: local Docker for development; decide on hosting for any client work.
-- [ ] LLM provider for the reference agent; keep it configurable.
+- [x] Pi can route tool calls through an external MCP server (day 6). The agent is written in TypeScript on Pi Durable.
+- [ ] Langfuse: Langfuse Cloud while all data is made up. Decide on hosting before any client work.
+- [x] LLM provider for the reference agent: Sarvam, with the model set in `agent/settings.json` (day 6).
+- [ ] Separate users or containers for the agent, the guard and the tools. Today they run as one user, so only the
+      agent's lack of shell and file tools keeps it away from the approval command. Needed before any client work.
 - [ ] Standard data model for the guard's context (stock, shelf life, demand): align with `contracts/` in week 4.

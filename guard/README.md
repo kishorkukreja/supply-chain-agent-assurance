@@ -14,7 +14,8 @@ with their effect, and blocks unmapped tools and unmapped or missing arguments. 
 to the audit log and runs a tool only when the call is allowed. A safety stock change must also come with its linked
 values, such as the reorder point. A change that passes the limits is sorted into groups by fixed rules, and the risky
 ones wait for a named person (see "Groups on a safety stock change"). Every supplier message waits for one
-(see "Holds and approvals").
+(see "Holds and approvals"). `proxy.py` puts all of this between an agent and its MCP tool server, and runs approved
+calls by itself (see "Proxy"). The threat model is not written yet.
 
 ChangeSafetyStock is limited by each item's own demand and lead time, never by a percentage:
 

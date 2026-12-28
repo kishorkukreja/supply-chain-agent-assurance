@@ -37,7 +37,7 @@ See ARCHITECTURE.md for how the pieces fit.
 
 | Week | Dates | Project | Ship |
 |---|---|---|---|
-| 1 | 22 to 28 Dec | **Agent skeleton and guard**: reference agent (one orchestrator, five tools), guard as an MCP proxy with policy, limits and audit log, Langfuse tracing, property tests on guard invariants | Agent proposing safety stock changes on Quillmere, guard allowing, blocking or holding them, traces visible, one-page threat model |
+| 1 | 22 to 28 Dec | **Agent skeleton and guard**: reference agent (one orchestrator, with sub-agents to follow), guard as an MCP proxy with policy, limits and audit log, tracing to Langfuse Cloud, property tests on guard invariants | Agent proposing safety stock changes on Quillmere, guard allowing, blocking or holding them, traces visible, one-page threat model |
 | 2 | 29 Dec to 4 Jan | **Attack suite**: 20 adversarial cases (injected supplier email, poisoned SOP, malicious tool, privilege-escalating call); mutation tests on the guard | `attacks/` with pass rate and fixes; mutation score for `guard/` |
 | 3 | 5 to 11 Jan | **Simulator and decision evals**: inventory simulator, backtest against the cover policy and a stockpyl baseline, golden regression set | `sim/`, `evals/` report by vertical, geo and channel, with failure modes |
 | 4 | 12 to 18 Jan | **Data contracts and end to end**: agent reads only through contracts (permissions by geo and channel, lineage); end-to-end tests on fixed seeds | `contracts/`, e2e suite, two-page Agent Assurance overview (the offer) sent to 5 named contacts |
