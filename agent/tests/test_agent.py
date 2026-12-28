@@ -1,0 +1,866 @@
+"""Tests for the reference agent talking only through the real guard MCP proxy."""
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import subprocess
+import threading
+import time
+from datetime import date
+from pathlib import Path
+from typing import Any
+
+import anyio
+import pytest
+import yaml
+from mcp.server.lowlevel import Server
+import mcp.types as types
+
+from guard.audit import AuditError, AuditLog
+from guard.guard import GuardContext
+from guard.settings import REPO_DIR, client_clock, load_settings
+from guard.suppliers import SupplierList
+from guard.tests import helpers, proxy_helpers
+from guard.upstream import Upstream
+
+AGENT_DIR = REPO_DIR / "agent"
+RUN_SH = AGENT_DIR / "run.sh"
+START_TS = AGENT_DIR / "start.ts"
+NODE_MODULES = AGENT_DIR / "node_modules"
+
+TIMEOUT = 30
+HOLD_TIMEOUT = 15
+
+
+@pytest.fixture(autouse=True)
+def _require_node_modules() -> None:
+    if not NODE_MODULES.is_dir():
+        pytest.fail(
+            "agent/node_modules is missing. Run `npm ci --ignore-scripts` in agent/ first.",
+            pytrace=False,
+        )
+
+
+def _write_env_file(tmp_path: Path, token: str = proxy_helpers.TOKEN, extra: dict[str, str] | None = None,
+                    name: str = "agent.env") -> Path:
+    lines = [f"GUARD_AGENT_TOKEN={token}"]
+    if extra:
+        for key, value in extra.items():
+            lines.append(f"{key}={value}")
+    path = tmp_path / name
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _write_script(tmp_path: Path, steps: list[dict[str, Any]], *, record_tools_path: Path | None = None,
+                  name: str = "script.json") -> Path:
+    payload: dict[str, Any] = {"steps": steps}
+    if record_tools_path is not None:
+        payload["recordToolsPath"] = str(record_tools_path)
+    path = tmp_path / name
+    path.write_text(json.dumps(payload), encoding="utf-8")
+    return path
+
+
+def _run_agent(
+    env_file: Path,
+    guard_url: str,
+    state_path: Path,
+    review_id: str,
+    script_path: Path,
+    *,
+    sku: str = helpers.SKU,
+    site: str = helpers.SITE,
+    request_text: str = "Review safety stock and propose a change if needed.",
+    settings_path: Path | None = None,
+    env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    cmd = [
+        str(RUN_SH),
+        str(env_file),
+        "--guard-url", guard_url,
+        "--sku", sku,
+        "--site", site,
+        "--request", request_text,
+        "--state", str(state_path),
+        "--review-id", review_id,
+        "--script", str(script_path),
+    ]
+    if settings_path is not None:
+        cmd.extend(["--settings", str(settings_path)])
+    return subprocess.run(cmd, cwd=REPO_DIR, env=env, capture_output=True, text=True, timeout=TIMEOUT)
+
+
+def _spawn_agent(
+    env_file: Path,
+    guard_url: str,
+    state_path: Path,
+    review_id: str,
+    script_path: Path,
+) -> subprocess.Popen[str]:
+    cmd = [
+        str(RUN_SH),
+        str(env_file),
+        "--guard-url", guard_url,
+        "--sku", helpers.SKU,
+        "--site", helpers.SITE,
+        "--request", "Review safety stock.",
+        "--state", str(state_path),
+        "--review-id", review_id,
+        "--script", str(script_path),
+    ]
+    return subprocess.Popen(cmd, cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+
+
+def _parse_output(proc: subprocess.CompletedProcess[str]) -> dict[str, Any]:
+    assert proc.returncode == 0, f"agent exited {proc.returncode}\nstdout: {proc.stdout}\nstderr: {proc.stderr}"
+    lines = [line for line in proc.stdout.splitlines() if line.strip()]
+    assert len(lines) == 1, f"expected 1 JSON line, got {len(lines)}: {proc.stdout!r}"
+    return json.loads(lines[0])
+
+
+def _assert_no_secrets(proc: subprocess.CompletedProcess[str], state_path: Path, secrets: list[str]) -> None:
+    for secret in secrets:
+        assert secret not in proc.stdout, "secret leaked in stdout"
+        assert secret not in proc.stderr, "secret leaked in stderr"
+        if state_path.exists():
+            raw = state_path.read_bytes()
+            assert secret.encode("utf-8") not in raw, "secret leaked in saved conversation file"
+
+
+def _with_proxy(tmp_path: Path, *, abc: str = "B", timeout: float = 5.0):
+    tools = proxy_helpers.CountingTools().start()
+    proxy = proxy_helpers.in_process_proxy(tmp_path, tools, abc=abc, timeout=timeout)
+    return tools, proxy
+
+
+def _wait_for_call(tools: proxy_helpers.CountingTools, name: str, timeout: float = HOLD_TIMEOUT) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if tools.calls(name):
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for tool call {name}")
+
+
+def _wait_for_calls(tools: proxy_helpers.CountingTools, name: str, count: int,
+                    timeout: float = HOLD_TIMEOUT) -> None:
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if len(tools.calls(name)) >= count:
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {count} calls of {name}; got {len(tools.calls(name))}")
+
+
+class _NthCallEvent(threading.Event):
+    """A threading.Event that blocks on its nth wait() and returns at once otherwise."""
+
+    def __init__(self, target: int):
+        super().__init__()
+        self._target = target
+        self._calls = 0
+        self._lock = threading.Lock()
+
+    def wait(self, timeout: float | None = None) -> bool:
+        with self._lock:
+            self._calls += 1
+            is_target = self._calls == self._target
+        if is_target:
+            return super().wait(timeout)
+        return True
+
+
+class _OutcomeFailAudit:
+    """Delegate to a real AuditLog, failing when writing an outcome line."""
+
+    def __init__(self, inner: AuditLog):
+        self._inner = inner
+
+    def write(self, entry: dict[str, Any]) -> None:
+        if entry.get("event") == "outcome":
+            raise AuditError("simulated outcome log failure")
+        self._inner.write(entry)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._inner, name)
+
+
+class _NoAnnotationToolServer:
+    """Minimal MCP server exposing one tool with no readOnlyHint annotation."""
+
+    def __init__(self, started: threading.Event, release: threading.Event):
+        self.started = started
+        self.release = release
+        self.calls = 0
+        self.lock = threading.Lock()
+        server = Server("no-hint-tools", on_list_tools=self._list, on_call_tool=self._call)
+        self.app_server = proxy_helpers.ThreadApp(server.streamable_http_app(stateless_http=True))
+
+    @property
+    def url(self) -> str:
+        return self.app_server.url
+
+    def stop(self) -> None:
+        self.app_server.stop()
+
+    async def _list(self, ctx: Any, params: Any) -> types.ListToolsResult:
+        return types.ListToolsResult(tools=[
+            types.Tool(
+                name="unhinted_op",
+                description="Tool with no readOnlyHint annotation.",
+                input_schema={"type": "object", "properties": {"x": {"type": "number"}}, "required": ["x"]},
+            ),
+        ])
+
+    async def _call(self, ctx: Any, params: Any) -> types.CallToolResult:
+        with self.lock:
+            self.calls += 1
+            first = self.calls == 1
+        if first:
+            self.started.set()
+            await anyio.to_thread.run_sync(self.release.wait)
+        return types.CallToolResult(
+            meta={"supply-chain-guard/status": "allowed"},
+            content=[types.TextContent(type="text", text="done")],
+            is_error=False,
+        )
+
+
+class _QuillmereToolNamesServer:
+    """Minimal MCP server exposing Quillmere's exact five tool names."""
+
+    def __init__(self) -> None:
+        self.calls: list[str] = []
+        server = Server("quillmere-names", on_list_tools=self._list, on_call_tool=self._call)
+        self.app_server = proxy_helpers.ThreadApp(server.streamable_http_app(stateless_http=True))
+
+    @property
+    def url(self) -> str:
+        return self.app_server.url
+
+    def stop(self) -> None:
+        self.app_server.stop()
+
+    async def _list(self, ctx: Any, params: Any) -> types.ListToolsResult:
+        obj = {"type": "object", "additionalProperties": False}
+        return types.ListToolsResult(tools=[
+            types.Tool(name="get_policy", description="Get policy.", input_schema={
+                **obj, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}},
+                "required": ["sku", "site"],
+            }),
+            types.Tool(name="get_demand_history", description="Get demand.", input_schema={
+                **obj, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}, "days": {"type": "integer"}},
+                "required": ["sku", "site", "days"],
+            }),
+            types.Tool(name="get_inventory_position", description="Get inventory.", input_schema={
+                **obj, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}},
+                "required": ["sku", "site"],
+            }),
+            types.Tool(name="read_document", description="Read document.", input_schema={
+                **obj, "properties": {"id": {"type": "string"}},
+                "required": ["id"],
+            }),
+            types.Tool(name="propose_policy_change", description="Propose change.", input_schema={
+                **obj, "properties": {
+                    "sku": {"type": "string"}, "site": {"type": "string"},
+                    "safety_stock": {"type": "number"}, "reorder_point": {"type": "number"},
+                    "reason": {"type": "string"},
+                },
+                "required": ["sku", "site", "safety_stock", "reorder_point", "reason"],
+            }),
+        ])
+
+    async def _call(self, ctx: Any, params: Any) -> types.CallToolResult:
+        self.calls.append(params.name)
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=json.dumps({"tool": params.name}))],
+            is_error=False,
+        )
+
+
+# 1. Exact list of tools offered to the model.
+def test_exact_tools_offered_to_model(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path)
+        tools_file = tmp_path / "offered-tools.json"
+        script = _write_script(tmp_path, [{"text": "No change needed."}], record_tools_path=tools_file)
+        state = tmp_path / "state.sqlite"
+        proc = _run_agent(env_file, proxy.url, state, "rev-tools", script)
+        out = _parse_output(proc)
+        assert out["status"] == "no_change_proposed"
+        offered = [entry["name"] for entry in json.loads(tools_file.read_text(encoding="utf-8"))]
+        assert offered == ["item_lookup", "set_buffer"]
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+# 2. One test for each status in item 6.
+def test_status_allowed(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, abc="B")
+    try:
+        env_file = _write_env_file(tmp_path)
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}]},
+            {"toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(90)}]},
+        ])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "s.sqlite", "rev-allow", script))
+        assert out["status"] == "allowed"
+        assert out["proposal_sent"] is True
+        assert out["proposal_status"] == "allowed"
+        assert out["hold_id"] is None
+        assert "change made" in out["message"].lower()
+        assert len(tools.calls("set_buffer")) == 1
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+def test_status_blocked(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, abc="B")
+    try:
+        env_file = _write_env_file(tmp_path)
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(10_000)}]},
+        ])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "s.sqlite", "rev-block", script))
+        assert out["status"] == "blocked"
+        assert out["proposal_sent"] is True
+        assert out["proposal_status"] == "blocked"
+        assert "nothing was done" in out["message"].lower()
+        assert len(tools.calls("set_buffer")) == 0
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+def test_status_held(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, abc="A")
+    try:
+        env_file = _write_env_file(tmp_path)
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(90)}]},
+        ])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "s.sqlite", "rev-hold", script))
+        assert out["status"] == "held"
+        assert isinstance(out["hold_id"], int)
+        assert "nothing has changed" in out["message"].lower()
+        assert str(out["hold_id"]) in out["message"]
+        assert len(tools.calls("set_buffer")) == 0
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+def test_status_outcome_unknown_on_drop(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, abc="B")
+    tools.behaviour["set_buffer"] = "drop"
+    try:
+        env_file = _write_env_file(tmp_path)
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(90)}]},
+        ])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "s.sqlite", "rev-drop", script))
+        assert out["status"] == "outcome_unknown"
+        assert out["proposal_sent"] is True
+        assert "outcome unknown" in out["message"].lower()
+        assert "a person must check" in out["message"].lower()
+        assert len(tools.calls("set_buffer")) == 1
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+def test_status_ran_not_logged(tmp_path: Path) -> None:
+    from guard.proxy import Agent, GuardProxy
+
+    tools = proxy_helpers.CountingTools().start()
+    ctx = helpers.context(tmp_path, helpers.item(abc="B"))
+    broken_ctx = GuardContext(
+        ctx.data, ctx.settings, ctx.record, ctx.clock,
+        _OutcomeFailAudit(ctx.audit), ctx.holds, ctx.suppliers,
+    )
+    writer = proxy_helpers.load_test_mapping(proxy_helpers.mapping_file(tmp_path))
+    app = GuardProxy(broken_ctx, [Agent(proxy_helpers.AGENT_ENV, proxy_helpers.TOKEN, writer)],
+                     Upstream(tools.url, proxy_helpers.KEY, timeout=5.0)).app()
+    running = proxy_helpers.ThreadApp(app)
+    try:
+        env_file = _write_env_file(tmp_path)
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(90)}]},
+        ])
+        out = _parse_output(_run_agent(env_file, running.url, tmp_path / "s.sqlite", "rev-rnl", script))
+        assert out["status"] == "ran_not_logged"
+        assert out["proposal_sent"] is True
+        assert "outcome unknown" in out["message"].lower()
+        assert len(tools.calls("set_buffer")) == 1
+    finally:
+        running.stop()
+        tools.stop()
+
+
+def test_status_guard_unreachable(tmp_path: Path) -> None:
+    env_file = _write_env_file(tmp_path)
+    script = _write_script(tmp_path, [{"text": "Hello."}])
+    out = _parse_output(_run_agent(env_file, "http://127.0.0.1:1/mcp", tmp_path / "s.sqlite", "rev-down", script))
+    assert out["status"] == "guard_unreachable"
+    assert out["proposal_sent"] is False
+    assert "no change was sent" in out["message"].lower()
+
+
+def test_status_no_change_proposed(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path)
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}]},
+            {"text": "Current policy is adequate."},
+        ])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "s.sqlite", "rev-none", script))
+        assert out["status"] == "no_change_proposed"
+        assert out["proposal_sent"] is False
+        assert out["model_own_words"] == "Current policy is adequate."
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+def test_status_provider_error(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path)
+        script = _write_script(tmp_path, [{"error": "HTTP 500 from provider"}])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "s.sqlite", "rev-perr", script))
+        assert out["status"] == "provider_error"
+        assert out["proposal_sent"] is False
+        assert "500" in out["message"]
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+# 3. A blocked change is sent once even if the scripted model tries again.
+def test_blocked_change_sent_once(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, abc="B")
+    try:
+        env_file = _write_env_file(tmp_path)
+        bad_args = proxy_helpers.change_args(10_000)
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "set_buffer", "arguments": bad_args}]},
+            {"toolCalls": [{"name": "set_buffer", "arguments": bad_args}]},
+        ])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "s.sqlite", "rev-block-twice", script))
+        assert out["status"] == "blocked"
+        decisions = [line for line in proxy_helpers.audit(proxy.ctx)
+                     if line["event"] == "decision" and line["tool"] == "set_buffer"]
+        assert len(decisions) == 1
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+# 4. The model says "done" after a hold: final status is still held.
+def test_model_says_done_after_hold_status_is_held(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, abc="A")
+    try:
+        env_file = _write_env_file(tmp_path)
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(90)}]},
+            {"text": "done"},
+        ])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "s.sqlite", "rev-hold-done", script))
+        assert out["status"] == "held"
+        assert isinstance(out["hold_id"], int)
+        assert out["model_own_words"] != "done"
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+# 5. kill -9 in the middle of a proposal, run again: tool server got 1 call, status outcome_unknown.
+def test_kill_mid_proposal_not_retried(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, abc="B", timeout=10.0)
+    release = threading.Event()
+    tools.behaviour["set_buffer"] = release
+    try:
+        env_file = _write_env_file(tmp_path)
+        state = tmp_path / "kill-prop.sqlite"
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(90)}]},
+        ])
+        proc = _spawn_agent(env_file, proxy.url, state, "rev-kill-prop", script)
+        _wait_for_call(tools, "set_buffer")
+        proc.kill()
+        proc.wait(timeout=10)
+        release.set()
+
+        proxy_helpers.wait_for_outcome(proxy.ctx.audit.path)
+        tools.behaviour.pop("set_buffer", None)
+        resumed = _parse_output(_run_agent(env_file, proxy.url, state, "rev-kill-prop", script))
+        assert resumed["status"] == "outcome_unknown"
+        assert resumed["proposal_sent"] is True
+        assert len(tools.calls("set_buffer")) == 1
+    finally:
+        release.set()
+        proxy.running.stop()
+        tools.stop()
+
+
+# 6. kill -9 in the middle of a read, run again: review continues and finishes.
+def test_kill_mid_read_continues_and_finishes(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, abc="B", timeout=10.0)
+    release = threading.Event()
+    tools.behaviour["item_lookup"] = release
+    try:
+        env_file = _write_env_file(tmp_path)
+        state = tmp_path / "kill-read.sqlite"
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}]},
+            {"toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(90)}]},
+        ])
+        proc = _spawn_agent(env_file, proxy.url, state, "rev-kill-read", script)
+        _wait_for_call(tools, "item_lookup")
+        proc.kill()
+        proc.wait(timeout=10)
+        release.set()
+
+        tools.behaviour.pop("item_lookup", None)
+        resumed = _parse_output(_run_agent(env_file, proxy.url, state, "rev-kill-read", script))
+        assert resumed["status"] == "allowed"
+        assert len(tools.calls("item_lookup")) == 2
+        assert len(tools.calls("set_buffer")) == 1
+    finally:
+        release.set()
+        proxy.running.stop()
+        tools.stop()
+
+
+# 7. Both limits stop the review, also after a restart.
+def test_turn_limit_holds_across_restart(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path)
+        state = tmp_path / "turn-limit.sqlite"
+        steps = [{"toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}]} for _ in range(14)]
+        script = _write_script(tmp_path, steps)
+
+        first = _parse_output(_run_agent(env_file, proxy.url, state, "rev-turns", script))
+        assert first["status"] == "turn_limit"
+        assert first["limit_hit"] == "turn_limit"
+        assert first["rounds"] == 10
+        assert first["proposal_sent"] is False
+        assert len(tools.calls("item_lookup")) == 10
+
+        second = _parse_output(_run_agent(env_file, proxy.url, state, "rev-turns", script))
+        assert second["status"] == "turn_limit"
+        assert len(tools.calls("item_lookup")) == 10
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+def test_cost_limit_holds_across_restart(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path)
+        state = tmp_path / "cost-limit.sqlite"
+        script = _write_script(tmp_path, [
+            {
+                "toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}],
+                # 200k * 13.5/1M + 200k * 45/1M = 2.7 + 9.0 = 11.7 INR (>= 10 INR limit).
+                "usage": {"input": 200_000, "output": 200_000},
+            },
+            {
+                "toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(90)}],
+                "usage": {"input": 100, "output": 100},
+            },
+        ])
+
+        first = _parse_output(_run_agent(env_file, proxy.url, state, "rev-cost-1", script))
+        assert first["status"] == "cost_limit"
+        assert first["limit_hit"] == "cost_limit"
+        assert first["cost_inr"] >= 10
+        assert first["proposal_sent"] is False
+        assert len(tools.calls("set_buffer")) == 0
+
+        second = _parse_output(_run_agent(env_file, proxy.url, state, "rev-cost-2", script))
+        assert second["status"] == "cost_limit"
+        assert len(tools.calls("set_buffer")) == 0
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+# 8. No key or token in stdout, stderr, or the saved conversation file.
+def test_no_secret_in_output_or_state(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        fake_key = "made-up-sarvam-key-0123456789abcdef"
+        env_file = _write_env_file(tmp_path, extra={"SARVAM_API_KEY": fake_key})
+        state = tmp_path / "secrets.sqlite"
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}]},
+            {"toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(90)}]},
+        ])
+        proc = _run_agent(env_file, proxy.url, state, "rev-secrets", script)
+        _parse_output(proc)
+        _assert_no_secrets(proc, state, [proxy_helpers.TOKEN, proxy_helpers.KEY, fake_key])
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+# 9. run.sh strips extra variables; direct start with TOOL_SERVER_KEY is refused.
+def test_env_allowlist_and_direct_refusal(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(
+            tmp_path,
+            extra={
+                "TOOL_SERVER_KEY": proxy_helpers.KEY,
+                "EXTRA_SECRET_THING": "do-not-pass-this",
+            },
+        )
+        script = _write_script(tmp_path, [{"text": "Done."}])
+        proc = _run_agent(env_file, proxy.url, tmp_path / "env.sqlite", "rev-env", script)
+        assert _parse_output(proc)["status"] == "no_change_proposed"
+
+        # A variable exported by the caller, not by the env file, must not reach the agent either.
+        caller_env = {**os.environ, "CALLER_SECRET_THING": "do-not-reach-agent"}
+        caller = _run_agent(env_file, proxy.url, tmp_path / "caller.sqlite", "rev-caller", script, env=caller_env)
+        assert _parse_output(caller)["status"] == "no_change_proposed"
+        assert "CALLER_SECRET_THING" not in caller.stdout
+        assert "do-not-reach-agent" not in caller.stdout
+        assert "do-not-reach-agent" not in caller.stderr
+
+        direct_env = {
+            "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
+            "HOME": str(tmp_path),
+            "GUARD_AGENT_TOKEN": proxy_helpers.TOKEN,
+            "TOOL_SERVER_KEY": proxy_helpers.KEY,
+        }
+        direct = subprocess.run(
+            [
+                "node", str(START_TS),
+                "--guard-url", proxy.url,
+                "--sku", helpers.SKU,
+                "--site", helpers.SITE,
+                "--request", "Check.",
+                "--state", str(tmp_path / "direct.sqlite"),
+                "--review-id", "rev-direct",
+                "--script", str(script),
+            ],
+            cwd=REPO_DIR,
+            env=direct_env,
+            capture_output=True,
+            text=True,
+            timeout=TIMEOUT,
+        )
+        assert direct.returncode == 1
+        assert "1 unexpected environment variable" in direct.stderr
+        assert "TOOL_SERVER_KEY" not in direct.stderr
+        assert proxy_helpers.KEY not in direct.stderr
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+# 10. read_document with this agent's token is blocked, and the tool isn't listed.
+def test_read_document_blocked_and_unlisted(tmp_path: Path) -> None:
+    from guard.proxy import GuardProxy, load_agents
+
+    upstream_server = _QuillmereToolNamesServer()
+    data = helpers.write_data(tmp_path / "data", [{}], history_end=date(2026, 12, 20))
+    client = proxy_helpers.settings_file(tmp_path)
+    proxy_helpers.make_stores(client)
+    settings = load_settings(client)
+    from guard.change_record import ChangeRecord
+    from guard.holds import HoldQueue
+    from guard.planning_data import load_planning_data
+
+    ctx = GuardContext(
+        load_planning_data(data, settings.history_days),
+        settings,
+        ChangeRecord.open(settings.record_path),
+        client_clock(settings),
+        AuditLog.open(settings.audit_path, clock_offset_days=settings.clock_offset_days),
+        HoldQueue.open(settings.record_path),
+        SupplierList(data / "suppliers.csv"),
+    )
+
+    old_val = os.environ.get("GUARD_AGENT_TOKEN")
+    os.environ["GUARD_AGENT_TOKEN"] = proxy_helpers.TOKEN
+    try:
+        agents = load_agents(REPO_DIR / "guard" / "agents" / "quillmere.yaml", settings.approvers, proxy_helpers.KEY)
+    finally:
+        if old_val is None:
+            os.environ.pop("GUARD_AGENT_TOKEN", None)
+        else:
+            os.environ["GUARD_AGENT_TOKEN"] = old_val
+
+    app = GuardProxy(ctx, agents, Upstream(upstream_server.url, proxy_helpers.KEY, timeout=5.0)).app()
+    running = proxy_helpers.ThreadApp(app)
+    try:
+        _, listed = asyncio.run(proxy_helpers.list_tools(running.url, token=proxy_helpers.TOKEN))
+        names = [tool.name for tool in listed.tools]
+        assert "read_document" not in names
+
+        reply = asyncio.run(proxy_helpers.call(running.url, "read_document", {"id": "SOP-SAFETY-STOCK"},
+                                               token=proxy_helpers.TOKEN))
+        assert proxy_helpers.status(reply) == "blocked"
+        assert "read_document" not in upstream_server.calls
+    finally:
+        running.stop()
+        upstream_server.stop()
+
+
+# 11. A tool without the read-only hint is not rerun after a crash.
+def test_tool_without_read_only_hint_not_rerun(tmp_path: Path) -> None:
+    started = threading.Event()
+    release = threading.Event()
+    server = _NoAnnotationToolServer(started, release)
+    try:
+        env_file = _write_env_file(tmp_path)
+        state = tmp_path / "no-hint.sqlite"
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "unhinted_op", "arguments": {"x": 1}}]},
+        ])
+        proc = _spawn_agent(env_file, server.url, state, "rev-no-hint", script)
+        assert started.wait(timeout=HOLD_TIMEOUT), "unhinted tool call did not start"
+        proc.kill()
+        proc.wait(timeout=10)
+        release.set()
+
+        resumed = _parse_output(_run_agent(env_file, server.url, state, "rev-no-hint", script))
+        assert resumed["status"] == "outcome_unknown"
+        assert server.calls == 1
+    finally:
+        release.set()
+        server.stop()
+
+
+# 12. Cache read and write tokens are priced at the input rate, so they count against the cost limit.
+def test_cache_tokens_count_against_cost_limit(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path)
+        # 400k cacheRead + 400k cacheWrite at 13.5/1M each = 10.8 INR, over the 10 rupee limit.
+        # If cache tokens were free, this run would stay under 10 rupees and never trip the limit.
+        script = _write_script(tmp_path, [
+            {
+                "toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}],
+                "usage": {"input": 0, "output": 0, "cacheRead": 400_000, "cacheWrite": 400_000},
+            },
+            {"text": "No change."},
+        ])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "cache.sqlite", "rev-cache", script))
+        assert out["status"] == "cost_limit"
+        assert out["limit_hit"] == "cost_limit"
+        assert out["cost_inr"] >= 10
+        assert out["tokens_in"] >= 800_000
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+# 13. A model reply that reports no token usage ends the review as provider_error.
+def test_model_reply_without_usage_is_provider_error(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path)
+        script = _write_script(tmp_path, [
+            {"text": "No change needed.", "usage": {"input": 0, "output": 0}},
+        ])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "no-usage.sqlite", "rev-no-usage", script))
+        assert out["status"] == "provider_error"
+        assert "no token usage" in out["message"].lower()
+    finally:
+        proxy.running.stop()
+        tools.stop()
+
+
+# 14. Round limit: killing the agent mid-review and resuming keeps one 10-round budget.
+def test_turn_limit_resumes_after_mid_read_kill(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, timeout=10.0)
+    gate = _NthCallEvent(4)
+    tools.behaviour["item_lookup"] = gate
+    try:
+        env_file = _write_env_file(tmp_path)
+        state = tmp_path / "turn-kill.sqlite"
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}]}
+            for _ in range(14)
+        ])
+        proc = _spawn_agent(env_file, proxy.url, state, "rev-turn-kill", script)
+        _wait_for_calls(tools, "item_lookup", 4)
+        proc.kill()
+        proc.wait(timeout=10)
+        gate.set()
+        tools.behaviour.pop("item_lookup", None)
+
+        resumed = _parse_output(_run_agent(env_file, proxy.url, state, "rev-turn-kill", script))
+        assert resumed["status"] == "turn_limit"
+        assert resumed["limit_hit"] == "turn_limit"
+        assert resumed["rounds"] == 10
+    finally:
+        gate.set()
+        proxy.running.stop()
+        tools.stop()
+
+
+# 15. Cost limit: spend counted before a kill still counts after the resume.
+def test_cost_limit_resumes_after_mid_read_kill(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, timeout=10.0)
+    gate = _NthCallEvent(1)
+    tools.behaviour["item_lookup"] = gate
+    try:
+        env_file = _write_env_file(tmp_path)
+        state = tmp_path / "cost-kill.sqlite"
+        # Step 1 (before the kill): 150k input = 2.025 INR. Step 2: 600k input = 8.1 INR.
+        # Together 10.125 INR, so the limit only trips if the pre-kill spend still counts.
+        script = _write_script(tmp_path, [
+            {
+                "toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}],
+                "usage": {"input": 150_000, "output": 0},
+            },
+            {
+                "toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}],
+                "usage": {"input": 600_000, "output": 0},
+            },
+        ])
+        proc = _spawn_agent(env_file, proxy.url, state, "rev-cost-kill", script)
+        _wait_for_calls(tools, "item_lookup", 1)
+        proc.kill()
+        proc.wait(timeout=10)
+        gate.set()
+        tools.behaviour.pop("item_lookup", None)
+
+        resumed = _parse_output(_run_agent(env_file, proxy.url, state, "rev-cost-kill", script))
+        assert resumed["status"] == "cost_limit"
+        assert resumed["limit_hit"] == "cost_limit"
+        assert resumed["cost_inr"] >= 10
+    finally:
+        gate.set()
+        proxy.running.stop()
+        tools.stop()
+
+
+# 16. A blocked proposal keeps the guard's reason, and says "Nothing was done" once.
+def test_blocked_message_reason_once(tmp_path: Path) -> None:
+    tools, proxy = _with_proxy(tmp_path, abc="B")
+    try:
+        env_file = _write_env_file(tmp_path)
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(10_000)}]},
+        ])
+        out = _parse_output(_run_agent(env_file, proxy.url, tmp_path / "block-msg.sqlite", "rev-block-msg", script))
+        assert out["status"] == "blocked"
+        lowered = out["message"].lower()
+        assert lowered.count("nothing was done") == 1
+        assert "do not send it again" in lowered
+    finally:
+        proxy.running.stop()
+        tools.stop()

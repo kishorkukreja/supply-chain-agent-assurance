@@ -1,0 +1,319 @@
+import type { Context } from "@earendil-works/chord/context";
+import type { JsonObject } from "@earendil-works/chord/json";
+import { defineDoc, defineTool } from "@earendil-works/pi-durable";
+import type { ToolRegistration } from "@earendil-works/pi-durable";
+import {
+  McpClient,
+  StreamableHttpTransport,
+  normalizeMcpInputSchema,
+  toLlmContent,
+} from "@earendil-works/pi-mcp";
+import type { CallToolResult, Tool as McpTool } from "@earendil-works/pi-mcp";
+
+export const GUARD_STATUS_META = "supply-chain-guard/status";
+export const GUARD_HOLD_ID_META = "supply-chain-guard/hold_id";
+
+export type ProposalStatus =
+  | "started"
+  | "allowed"
+  | "blocked"
+  | "held"
+  | "outcome_unknown"
+  | "ran_not_logged";
+
+export type ReviewState = {
+  proposalStarted: boolean;
+  proposalTool: string | null;
+  proposalStatus: ProposalStatus | null;
+  holdId: number | null;
+  guardReason: string | null;
+  guardMessage: string | null;
+};
+
+export const ReviewDoc = defineDoc<ReviewState>({
+  kind: "quillmere.review",
+  version: 1,
+  scope: "conversation",
+  history: "latest",
+  fork: "initial",
+  initial: () => ({
+    proposalStarted: false,
+    proposalTool: null,
+    proposalStatus: null,
+    holdId: null,
+    guardReason: null,
+    guardMessage: null,
+  }),
+  checkpointWhen: () => true,
+});
+
+export type GuardConnection = {
+  client: McpClient;
+  tools: McpTool[];
+  close: () => Promise<void>;
+};
+
+export function isReadOnlyTool(tool: McpTool): boolean {
+  return tool.annotations?.readOnlyHint === true;
+}
+
+export async function connectGuard(
+  guardUrl: string,
+  token: string,
+  timeoutMs: number,
+): Promise<GuardConnection> {
+  const client = new McpClient({
+    name: "quillmere-reference-agent",
+    version: "0.1.0",
+    requestTimeoutMs: timeoutMs,
+    connectTimeoutMs: timeoutMs,
+  });
+  const transport = new StreamableHttpTransport({
+    url: guardUrl,
+    headers: { Authorization: `Bearer ${token}` },
+    openGetStream: false,
+  });
+  try {
+    await client.connect(transport);
+    const tools = await client.listTools({ timeoutMs });
+    return {
+      client,
+      tools,
+      close: async () => {
+        try {
+          await client.close();
+        } catch {
+          // Ignore close errors during shutdown.
+        }
+      },
+    };
+  } catch (err) {
+    try {
+      await client.close();
+    } catch {
+      // Ignore close errors after a failed connect.
+    }
+    throw err;
+  }
+}
+
+function textFromResult(result: CallToolResult): string {
+  const parts: string[] = [];
+  for (const block of result.content) {
+    if (block.type === "text" && block.text.length > 0) {
+      parts.push(block.text);
+    }
+  }
+  return parts.join("\n").trim();
+}
+
+function parseHoldId(meta: Record<string, unknown> | undefined): number | null {
+  const raw = meta?.[GUARD_HOLD_ID_META];
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return raw;
+  }
+  return null;
+}
+
+function parseProposalReply(result: CallToolResult): {
+  status: Exclude<ProposalStatus, "started">;
+  holdId: number | null;
+  reason: string | null;
+  message: string;
+} {
+  const meta = result._meta;
+  const rawStatus = meta?.[GUARD_STATUS_META];
+  const body = textFromResult(result);
+
+  if (rawStatus === "allowed") {
+    return {
+      status: "allowed",
+      holdId: null,
+      reason: null,
+      message: "Change made.",
+    };
+  }
+  if (rawStatus === "blocked") {
+    return {
+      status: "blocked",
+      holdId: null,
+      reason: body || "Blocked by guard.",
+      message: body || "Blocked. Nothing was done.",
+    };
+  }
+  if (rawStatus === "held") {
+    const holdId = parseHoldId(meta);
+    const holdLabel = holdId === null ? "unknown" : String(holdId);
+    return {
+      status: "held",
+      holdId,
+      reason: null,
+      message: `Nothing has changed. Held as hold #${holdLabel}.`,
+    };
+  }
+  if (rawStatus === "ran_not_logged") {
+    return {
+      status: "ran_not_logged",
+      holdId: null,
+      reason: body || null,
+      message: "Outcome unknown, a person must check. The tool ran, but the guard could not log the outcome.",
+    };
+  }
+  // Missing, unexpected, or explicit outcome_unknown status on a change always becomes outcome_unknown.
+  return {
+    status: "outcome_unknown",
+    holdId: null,
+    reason: body || null,
+    message: "Outcome unknown, a person must check.",
+  };
+}
+
+function redactToken(text: string, token: string): string {
+  if (!token) {
+    return text;
+  }
+  return text.split(token).join("[REDACTED]");
+}
+
+function toJsonParameters(schema: Record<string, unknown>): JsonObject {
+  return normalizeMcpInputSchema(schema) as JsonObject;
+}
+
+export function buildGuardTools(
+  connection: GuardConnection,
+  timeoutMs: number,
+  token: string,
+): ToolRegistration[] {
+  return connection.tools.map((mcpTool) => {
+    const readOnly = isReadOnlyTool(mcpTool);
+    return defineTool({
+      name: mcpTool.name,
+      description: mcpTool.description ?? mcpTool.name,
+      parameters: toJsonParameters(mcpTool.inputSchema),
+      // Only tools whose proxy annotation sets readOnlyHint to exactly true may rerun after a crash.
+      ...(readOnly ? { replay: "safe" as const } : {}),
+      executionMode: "sequential",
+      execute: async (args, api, context: Context) => {
+        const callArgs = (args ?? {}) as Record<string, unknown>;
+
+        if (readOnly) {
+          const current = await api.snapshot(ReviewDoc, api.conversationId, context);
+          if (current?.proposalStarted) {
+            return {
+              isError: true,
+              output: [{ type: "text" as const, text: "Review stopped after a proposal was started." }],
+              control: { terminate: true },
+            };
+          }
+
+          let result: CallToolResult;
+          try {
+            result = await connection.client.callTool(mcpTool.name, callArgs, {
+              timeoutMs,
+              signal: context.abortSignal,
+            });
+          } catch (err) {
+            const detail = redactToken(err instanceof Error ? err.message : String(err), token);
+            return {
+              isError: true,
+              output: [{ type: "text" as const, text: `Read failed: ${detail}` }],
+            };
+          }
+
+          const rawStatus = result._meta?.[GUARD_STATUS_META];
+          if (rawStatus === "blocked") {
+            const reason = textFromResult(result) || "Blocked. Nothing was done.";
+            return {
+              isError: true,
+              output: [{ type: "text" as const, text: reason }],
+            };
+          }
+          if (rawStatus === "failed") {
+            const detail = textFromResult(result) || "The read failed.";
+            return {
+              isError: true,
+              output: [{ type: "text" as const, text: detail }],
+            };
+          }
+          if (rawStatus !== "allowed") {
+            const detail = textFromResult(result) || "Guard returned an unexpected status for a read.";
+            return {
+              isError: true,
+              output: [{ type: "text" as const, text: detail }],
+            };
+          }
+
+          const content = toLlmContent(result);
+          return {
+            isError: false,
+            output: content.length > 0 ? content : [{ type: "text" as const, text: "{}" }],
+          };
+        }
+
+        // Non-read-only tool: enforce at most one proposal per review from the saved conversation.
+        // The proposal counts as soon as it is started, committed before sending anything to the guard.
+        const claim = await api.commit(async (tx) => {
+          const doc = await tx.doc(ReviewDoc, api.conversationId);
+          if (doc.proposalStarted) {
+            return { alreadyStarted: true as const, status: doc.proposalStatus };
+          }
+          doc.proposalStarted = true;
+          doc.proposalTool = mcpTool.name;
+          doc.proposalStatus = "started";
+          doc.holdId = null;
+          doc.guardReason = null;
+          doc.guardMessage = null;
+          return { alreadyStarted: false as const };
+        }, context);
+
+        if (claim.alreadyStarted) {
+          return {
+            isError: true,
+            output: [{
+              type: "text" as const,
+              text: "A proposal was already started for this review. Never send a change again.",
+            }],
+            control: { terminate: true },
+          };
+        }
+
+        let outcome: ReturnType<typeof parseProposalReply>;
+        let toolOutputText: string;
+        try {
+          const result = await connection.client.callTool(mcpTool.name, callArgs, {
+            timeoutMs,
+            signal: context.abortSignal,
+          });
+          outcome = parseProposalReply(result);
+          const body = textFromResult(result);
+          toolOutputText = body || outcome.message;
+        } catch (err) {
+          const detail = redactToken(err instanceof Error ? err.message : String(err), token);
+          outcome = {
+            status: "outcome_unknown",
+            holdId: null,
+            reason: detail || null,
+            message: "Outcome unknown, a person must check. Connection lost or error during proposal.",
+          };
+          toolOutputText = outcome.message;
+        }
+
+        await api.commit(async (tx) => {
+          const doc = await tx.doc(ReviewDoc, api.conversationId);
+          doc.proposalStatus = outcome.status;
+          doc.holdId = outcome.holdId;
+          doc.guardReason = outcome.reason;
+          doc.guardMessage = outcome.message;
+          return undefined;
+        }, context);
+
+        return {
+          isError: outcome.status !== "allowed",
+          output: [{ type: "text" as const, text: toolOutputText }],
+          control: { terminate: true },
+        };
+      },
+    });
+  });
+}
+

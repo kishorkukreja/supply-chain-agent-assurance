@@ -1,0 +1,19 @@
+{
+  "maxTurns": 10,
+  "maxCostInr": 10,
+  "toolTimeoutMs": 60000,
+  "model": {
+    "providerId": "sarvam",
+    "baseUrl": "https://api.sarvam.ai/v2",
+    "apiKeyEnv": "SARVAM_API_KEY",
+    "modelId": "glm5.3-flash",
+    "reasoning": "low",
+    "maxTokens": 4000,
+    "parallelToolCalls": false,
+    "costInrPerMillion": {
+      "input": 13.5,
+      "output": 45
+    },
+    "maxRetries": 1
+  }
+}

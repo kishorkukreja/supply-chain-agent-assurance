@@ -10,3 +10,4 @@ guard/records/
 *.sqlite-*
 *-audit.jsonl
 .hypothesis/
+node_modules/

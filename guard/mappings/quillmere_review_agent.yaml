@@ -1,0 +1,17 @@
+# Mapping for the Quillmere review agent (agent/).
+# The same reviewed tools as guard/mappings/reference_agent.yaml, minus read_document:
+# reading documents waits for the input checks, so the review agent does not get that tool yet.
+# Unmapped tools are blocked by default.
+
+agent: quillmere-review-agent
+mode: enforce
+unmapped_default: block
+
+tools:
+  get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}}
+  get_demand_history:     {action: ReadData, params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}}
+  get_inventory_position: {action: ReadData, params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}}
+  propose_policy_change:
+    action: ChangeSafetyStock
+    form: full_set
+    params: {sku: $sku, site: $site, new_value: $safety_stock, reorder_point: $reorder_point, reason: $reason}
