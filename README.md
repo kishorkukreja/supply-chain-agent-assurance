@@ -29,6 +29,19 @@ pip install numpy pandas
 python generate.py            # writes data/ in about 2 seconds, seed 42
 ```
 
+## Run the tests
+
+You need Python 3.11+ and Node 24. The tests use no model service and no keys.
+
+```bash
+pip install -r requirements-dev.txt
+(cd agent && npm ci --ignore-scripts)
+pytest
+```
+
+`pytest` runs the guard, Quillmere and agent tests. Without the Node packages the agent tests fail and say what to install.
+To run only the Python parts: `pytest guard/tests quillmere-brands/tests`.
+
 ## Ground rules
 
 - Synthetic or public data only. No client data, names or engagements.
