@@ -392,6 +392,10 @@ def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> l
     else:
         status = resolve_change(*who, options.applied, options.note, now)
         return [f"change #{options.id} is now {status}"]
+    if options.command == "approve":
+        expiry = hold.expires_at.isoformat() if hold.expires_at is not None else "an unknown time"
+        return [f"hold #{hold.id} is now approved; the guard will run it once while the guard is running, and the "
+                f"approval lasts until {expiry}"]
     return [f"hold #{hold.id} is now {hold.status}"]
 
 

@@ -52,6 +52,7 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `suppliers.py` | The client's supplier list, read fresh each time, and the checks on a message's text |
 | `approved.py` | `run_approved`: checks an approved hold again and runs it once |
 | `approvals.py` | A person's command: list, show, approve, reject, resolve, resolve-change |
+| `runner.py` | The proxy's background thread that runs approved holds, one at a time |
 | `audit.py` | The audit log: append-only JSON lines, one write at a time, on disk before the call goes on |
 | `exact.py` | The guard's own copy of a call's arguments, taken only if JSON holds them exactly |
 | `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values, both hold deadlines, label cut-offs), the approvers, and the paths of the change record and audit log |
@@ -474,9 +475,18 @@ whatever `_meta` the tool server sent. An agent should act on this status, not o
 - If the agent disconnects during a change, the call still finishes and its outcome is logged.
 - If the guard is down, the call fails. If a store is missing or broken, reads and changes are blocked.
 
+**Running approved holds.** A background thread in the proxy process (`runner.py`) polls the hold queue read only, about
+once a second, and hands each approved hold to `run_approved` one at a time with the hold's own stored tool and
+arguments, the mapping of the agent that made it, and the same upstream connection the proxy uses. So an approval is
+used even when the agent is gone, and it survives a restart. An idle poll writes nothing to the record or the log and
+takes no write lock. The runner never touches a running or raised hold, never adds checks of its own, and never retries
+a cancelled, expired or finished hold: `run_approved`'s claim decides, so two proxy processes on the same queue still
+run each hold once. A refused hold that is still approved, such as by a locked database or a broken log, is tried again
+no sooner than 60 seconds later. If the hold's agent is not in the agents file, it is skipped with one note. Stopping
+the proxy waits for a run in progress, so its outcome is recorded.
+
 **Requirement, not checked by code:** the agent's process must not be given the tool server's key, the approval settings
-or write access to the guard's files. The proxy only controls calls that go through it. Approved holds are not run by
-the proxy yet.
+or write access to the guard's files. The proxy only controls calls that go through it.
 
 ## Deployment
 

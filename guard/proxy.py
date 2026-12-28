@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import os
+import signal
 import socket
 import sys
 import traceback
@@ -29,6 +30,7 @@ from guard.change_record import ChangeRecord
 from guard.guard import Effect, GuardContext, Outcome, guarded_call, load_actions, load_mapping
 from guard.holds import HoldQueue, same_name
 from guard.planning_data import load_planning_data
+from guard.runner import Runner
 from guard.settings import REPO_DIR, ClientSettings, client_clock, load_settings
 from guard.suppliers import SupplierList
 from guard.upstream import Upstream, UpstreamToolError
@@ -286,8 +288,29 @@ def main() -> int:
         clock = context.clock()
         print(f"client {settings.client}; clock offset {settings.clock_offset_days} days; guard date {clock.date()}",
               flush=True)
-        app = GuardProxy(context, agents, Upstream(args.upstream, tool_key)).app()
-        run_server(app, args.host, args.port)
+        upstream = Upstream(args.upstream, tool_key)
+        app = GuardProxy(context, agents, upstream).app()
+        runner = Runner(context, [agent.mapping for agent in agents], upstream)
+        # uvicorn re-raises a captured SIGTERM/SIGINT with the previous handler restored; the default then kills the
+        # process before this finally can stop the runner. Raise SystemExit instead, so a run in progress finishes and
+        # its outcome is recorded. A second signal while stop() waits is ignored, not fatal.
+        shutting_down = False
+
+        def handle_signal(signum: int, frame: Any) -> None:
+            nonlocal shutting_down
+            if shutting_down:
+                return
+            shutting_down = True
+            raise SystemExit(signum)
+
+        previous = {signum: signal.signal(signum, handle_signal) for signum in (signal.SIGTERM, signal.SIGINT)}
+        runner.start()
+        try:
+            run_server(app, args.host, args.port)
+        finally:
+            runner.stop()
+            for signum, handler in previous.items():
+                signal.signal(signum, handler)
     except Exception as err:
         print(f"guard proxy: {err}", file=sys.stderr)
         return 1

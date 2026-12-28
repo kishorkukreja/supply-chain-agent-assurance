@@ -29,7 +29,7 @@ import hashlib
 import json
 import sqlite3
 import unicodedata
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -185,6 +185,23 @@ class HoldQueue:
         if not healthy or columns != COLUMNS or index is None or index[0] != SCHEMA[1]:
             raise HoldError(f"the hold queue in {path} is damaged or is not version {VERSION} {hint}")
         return queue
+
+    def approved_for(self, client: str) -> list[Hold]:
+        """The approved holds of `client`, read only. The runner polls with this.
+
+        Nothing is expired, written or locked for writing, so an idle proxy leaves the record and the log alone.
+        """
+        if not self.path.is_file():
+            raise HoldError(f"change record {self.path} is missing, so it has no hold queue")
+        with closing(sqlite3.connect(f"file:{self.path}?mode=ro", uri=True, timeout=30)) as conn:
+            _check_version(conn, self.path)
+            if _columns(conn) != COLUMNS:
+                raise HoldError(f"the hold queue in {self.path} is damaged or is not version {VERSION}")
+            rows = conn.execute(
+                f"SELECT {', '.join(COLUMNS)} FROM holds WHERE status = 'approved' AND client = ? ORDER BY id",
+                (client,),
+            ).fetchall()
+        return [_hold(dict(zip(COLUMNS, row))) for row in rows]
 
     @contextmanager
     def locked(self, now: datetime, audit: AuditLog) -> Iterator["QueueTransaction"]:

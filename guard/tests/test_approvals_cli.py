@@ -65,7 +65,9 @@ def hold_directly(desk, **changes):
 
 def test_approve_then_run(desk, cli):
     desk.held()
-    assert cli("approve", "1", "--as", PLANNER) == (0, "hold #1 is now approved\n", "")
+    assert cli("approve", "1", "--as", PLANNER) == (0, (
+        "hold #1 is now approved; the guard will run it once while the guard is running, and the approval lasts "
+        f"until {DEADLINE.isoformat()}\n"), "")
     assert desk.run(1)[0].allowed
     line = next(line for line in desk.lines() if line["event"] == "approved")
     assert line["person"] == PLANNER
@@ -154,7 +156,9 @@ def test_the_command_runs_as_a_module(desk, tmp_path):
         return subprocess.run([sys.executable, "-m", "guard.approvals", "--client", path, *argv], cwd=REPO_DIR,
                               capture_output=True, text=True, timeout=60)
 
-    assert call("approve", "1", "--as", PLANNER).stdout == "hold #1 is now approved\n"
+    approved_out = call("approve", "1", "--as", PLANNER).stdout
+    assert approved_out.startswith("hold #1 is now approved; the guard will run it once")
+    assert "approval lasts until" in approved_out
     assert "Status: approved" in call("show", "1").stdout
     failed = call("approve", "1", "--as", PLANNER)
     assert failed.returncode == 1 and failed.stderr.startswith("error: ") and "Traceback" not in failed.stderr
@@ -349,7 +353,8 @@ def test_approvals_and_guard_share_client_clock(tmp_path, capsys):
     code = cli_main(["--client", str(path), "approve", "1", "--as", PLANNER])
     after = datetime.now(timezone.utc) + timedelta(days=offset)
     out, err = capsys.readouterr()
-    assert code == 0 and out == "hold #1 is now approved\n" and err == ""
+    assert code == 0 and out.startswith("hold #1 is now approved; the guard will run it once") and err == ""
+    assert "approval lasts until" in out
     approved_line = next(line for line in audit_lines(ctx) if line["event"] == "approved")
     assert approved_line["clock_offset_days"] == offset
     with ctx.holds.locked(clock(), ctx.audit) as queue:
