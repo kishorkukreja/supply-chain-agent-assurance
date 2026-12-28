@@ -449,3 +449,199 @@ def test_the_approve_command_says_the_guard_runs_it_and_until_when(tmp_path, cap
     assert "the guard will run it once while the guard is running" in out
     assert f"approval lasts until {(helpers.DEC_2026 + timedelta(hours=24)).isoformat()}" in out
     assert "changed" not in out
+
+
+# 16. Idle polls take no write lock ------------------------------------------------------------------------------------------------
+def test_idle_polls_do_not_take_a_write_lock(tmp_path):
+    ctx, hold_id = held_ctx(tmp_path)
+    blocked = 0
+    with running(ctx, FakeUpstream()):
+        deadline = time.monotonic() + 0.4
+        while time.monotonic() < deadline:
+            conn = sqlite3.connect(ctx.record.path, timeout=0)
+            try:
+                conn.execute("BEGIN IMMEDIATE")
+                conn.rollback()
+            except sqlite3.OperationalError:
+                blocked += 1
+            finally:
+                conn.close()
+    assert blocked == 0, blocked
+    assert status(ctx, hold_id) == "pending"
+
+
+# 17. approved_for closes every connection it opens --------------------------------------------------------------------------------
+class _TrackedConn:
+    def __init__(self, inner, closed):
+        self._inner = inner
+        self._closed = closed
+
+    def close(self):
+        self._closed.append(True)
+        return self._inner.close()
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+def test_approved_for_closes_its_connection(tmp_path, monkeypatch):
+    ctx, hold_id = held_ctx(tmp_path)
+    opened = []
+    closed = []
+    real = sqlite3.connect
+
+    def tracking(*args, **kwargs):
+        conn = _TrackedConn(real(*args, **kwargs), closed)
+        opened.append(conn)
+        return conn
+
+    monkeypatch.setattr("guard.holds.sqlite3.connect", tracking)
+    with running(ctx, FakeUpstream()):
+        time.sleep(0.2)
+    monkeypatch.undo()
+    assert opened, "approved_for never opened a connection"
+    assert len(closed) == len(opened)
+    assert status(ctx, hold_id) == "pending"
+
+
+# 18. An exception is noted by type only, never with its message -------------------------------------------------------------------
+def test_a_hold_exception_is_noted_by_type_not_message(tmp_path, monkeypatch, capsys):
+    ctx, hold_id = held_ctx(tmp_path)
+    approve_hold(ctx, hold_id)
+    secret = "made-up-secret-key-should-not-print"
+
+    def boom(*args, **kwargs):
+        raise RuntimeError(secret)
+
+    monkeypatch.setattr(runner_mod, "run_approved", boom)
+    runner = Runner(ctx, [helpers.MAPPING], FakeUpstream(), interval=0.01, retry_delay=10)
+    runner.start()
+    try:
+        time.sleep(0.15)
+        err = capsys.readouterr().err
+    finally:
+        runner.stop()
+    assert "RuntimeError" in err
+    assert secret not in err
+    assert status(ctx, hold_id) == "approved"
+
+
+def test_a_poll_error_is_noted_by_type_not_message(tmp_path, capsys):
+    ctx, hold_id = held_ctx(tmp_path)
+    approve_hold(ctx, hold_id)
+    backup = tmp_path / "changes-backup.sqlite"
+    ctx.record.path.rename(backup)
+    runner = Runner(ctx, [helpers.MAPPING], FakeUpstream(), interval=0.01)
+    runner.start()
+    try:
+        time.sleep(0.15)
+        err = capsys.readouterr().err
+    finally:
+        runner.stop()
+        backup.rename(ctx.record.path)
+    assert "HoldError" in err
+    assert "missing" not in err
+    assert str(ctx.record.path) not in err
+
+
+# 19. A second signal while a run is in progress still records the outcome ---------------------------------------------------------
+@pytest.mark.parametrize("signum", [signal.SIGTERM, signal.SIGINT], ids=["SIGTERM", "SIGINT"])
+def test_a_second_signal_during_shutdown_still_records_the_outcome(tmp_path, signum):
+    client, agents, data, ctx, hold_ids = approved_changes(tmp_path, ("SKU1",))
+    hold_id = hold_ids[0]
+    tools = CountingTools().start()
+    tools.behaviour["set_buffer"] = 2.0
+    proc = None
+    try:
+        proc, _ = _spawn_proxy(client, agents, data, tools.url, env())
+        wait_until(lambda: len(tools.calls("set_buffer")) == 1, timeout=20)
+        proc.proc.send_signal(signum)
+        time.sleep(0.2)  # the first signal starts shutdown; a second one must not kill the wait
+        proc.proc.send_signal(signum)
+        proc.proc.wait(timeout=10)
+        assert status(ctx, hold_id) == "done"
+        lines = helpers.audit_lines(ctx)
+        assert any(line["event"] == "outcome" and line["result"] == "done" for line in lines)
+        assert len(tools.calls("set_buffer")) == 1
+    finally:
+        if proc is not None:
+            proc.stop()
+        tools.stop()
+
+
+# 20. The runner passes the hold's own trace id on ---------------------------------------------------------------------------------
+def test_the_runner_passes_the_hold_trace_id_on(tmp_path):
+    ctx = helpers.context(tmp_path, a_item())
+    decision, _ = guarded_call(
+        helpers.MAPPING, "propose_policy_change", helpers.args(21), helpers.FakeTool(), ctx, trace_id="trace-hold-1",
+    )
+    assert decision.outcome is Outcome.HOLD and decision.hold_id is not None
+    approve_hold(ctx, decision.hold_id)
+    upstream = FakeUpstream()
+    with running(ctx, upstream):
+        wait_until(lambda: status(ctx, decision.hold_id) == "done")
+    run_lines = [line for line in helpers.audit_lines(ctx) if line["event"] in ("run", "outcome")]
+    assert run_lines
+    assert all(line["trace_id"] == "trace-hold-1" for line in run_lines)
+
+
+# 21. The approve command does not say the change was made -------------------------------------------------------------------------
+def test_the_approve_command_does_not_say_the_change_was_made(tmp_path, capsys):
+    from guard.approvals import main as approvals_main
+
+    desk = Desk(tmp_path)
+    desk.held()
+    client = tmp_path / "client.yaml"
+    client.write_text(yaml.safe_dump({
+        "client": "test-client", "ordering_interval_days": 7, "run_length": "calendar_month", "timezone": "UTC",
+        "history_days": 365, "record_path": str(desk.ctx.record.path), "audit_path": str(desk.ctx.audit.path),
+        "shelf_life_divisor": 3, "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31,
+        "linked_values": {"reorder_point": "lead_time"}, "approvers": [PLANNER], "max_hold_age_hours": 24,
+        **helpers.LABEL_SETTINGS,
+    }))
+    code = approvals_main(["--client", str(client), "approve", "1", "--as", PLANNER],
+                          clock=lambda: helpers.DEC_2026)
+    out, err = capsys.readouterr()
+    assert code == 0 and err == ""
+    assert "the change was made" not in out
+    assert "was made" not in out
+
+
+# 22. stop() during a list of several approved holds does not start the next one ---------------------------------------------------
+def test_stop_during_a_run_does_not_start_the_next_approved_hold(tmp_path):
+    ctx = helpers.context(
+        tmp_path, a_item(), helpers.item(daily=helpers.steady_demand(), level=10, abc="A", cost=10.0, sku="SKU2"),
+    )
+    h1 = helpers.propose(ctx, 21)[0].hold_id
+    h2 = helpers.propose(ctx, 21, sku="SKU2")[0].hold_id
+    approve_hold(ctx, h1)
+    approve_hold(ctx, h2)
+    gate = threading.Event()
+
+    class BlockingUpstream:
+        def __init__(self):
+            self.calls = []
+
+        def call(self, name, arguments):
+            self.calls.append((name, dict(arguments)))
+            if len(self.calls) == 1:
+                gate.wait(timeout=10)
+            return {"ran": name}
+
+    upstream = BlockingUpstream()
+    runner = Runner(ctx, [helpers.MAPPING], upstream, interval=0.01)
+    runner.start()
+    try:
+        wait_until(lambda: len(upstream.calls) == 1)
+        stopper = threading.Thread(target=runner.stop)
+        stopper.start()
+        wait_until(lambda: runner._stop.is_set())
+        gate.set()
+        stopper.join(5)
+        assert not stopper.is_alive()
+    finally:
+        gate.set()
+        runner.stop()
+    assert len(upstream.calls) == 1
+    assert status(ctx, h1) == "done"
+    assert status(ctx, h2) == "approved"
