@@ -19,7 +19,9 @@ in `guard/README.md`.
 |---|---|
 | Does [rstack](https://github.com/michaelshimeles/rstack) help this project, or distract from week 1? | 23 Dec |
 | What limits should changes to production slots and purchase orders have? Both stay blocked until Kish decides | Day 4 |
-| Should the day 2 cap ignore promotion peaks? Group 6, a raise far above demand without promotions, is the only hold label on 127 of the 778 raises to the limit | Day 5 |
+| Should the verifier use a different model from the orchestrator? | Day 6 |
+| Should the 48-hour limit count working days? A request made on Friday at 17:00 can't be approved on Monday | Day 6 |
+| How are the agent and the guard kept apart? They run under one user on the build machine. Needed before any client work | Day 6 |
 
 ## Day 0, 21 to 23 Dec 2026: setting up the project
 
@@ -32,9 +34,9 @@ in `guard/README.md`.
   countries and channels, including ecom and quick commerce.
 - **A review on the last Saturday evening of each month** to plan the next month.
 - **The product is the assurance layer, not the agent.** The agent is what we test it on. Approved together with this:
-  - One simple reference agent with one orchestrator and no sub-agents.
-  - It runs on Pi, still to be confirmed. The guard, evals and contracts don't depend on Pi and connect only through
-    MCP and OpenTelemetry.
+  - One simple reference agent with one orchestrator and no sub-agents. *Replaced on day 6.*
+  - It runs on Pi, still to be confirmed (*confirmed on day 6*). The guard, evals and contracts don't depend on Pi and
+    connect only through MCP and OpenTelemetry.
   - Traces go to Langfuse.
   - Checks are fixed code outside the agent. The agent never checks its own work.
   - Unit, regression and property tests from week 1, mutation tests in week 2, end-to-end tests in week 4, and formal
@@ -191,7 +193,7 @@ Three parts: the audit log, the queue for supplier messages, and the groups that
 - 10 to 15 groups, checked by fixed rules. Learning from data may only suggest new ones.
 - The 13 groups in `guard/README.md`.
 - A change that fits no group is held.
-- An unanswered hold waits until someone answers.
+- An unanswered hold waits until someone answers. *Changed on day 6: after the time limit it can no longer be approved.*
 - Nothing new in part 2. It builds the control on the day 4 card: a person approves the exact recipient and text, any
   edit after that cancels the approval, and the recipient comes only from the client's supplier list.
 
@@ -266,10 +268,68 @@ Three parts: the audit log, the queue for supplier messages, and the groups that
 - The day 3 open question about the 12 Ecom perishable pairs. Group 3 answers it: it holds any raise that ends above what
   the item sells in its whole shelf life, so a person sees those raises.
 
+## Day 6, 28 Dec 2026: the guard in front of the tools, and plans for the agent and tracing
+
+This section was written while the day's code was still being built. It records decisions, not finished work.
+
+**Kish decided**
+
+- **Worst failure on the day 6 risk card:** three together. The agent calls the planning tool directly, the agent
+  approves its own change, or calls still go through while the guard is down.
+- **The guard runs an approved change if it is within the time limit.** Kish set the limit at "24 to 48 hours". After
+  that the agent has to ask again.
+- **Builders are Antigravity (Gemini), DeepSeek or Kimi.** No Claude subagents.
+- **The reference agent runs on Pi with Sarvam's API,** with Pi Durable for persistence. Memory is added later.
+- **An orchestrator with sub-agents, and models by tier.** Top tier for the orchestrator and verification, Gemma and
+  Sarvam models for the sub-agents, and medium tier for work such as exploring documents.
+- **Traces go to Langfuse Cloud, on the free plan, while the data is made up.** The tracing work uses the Langfuse
+  skill.
+- **The agent is not the product, but it must be representative.** Kish named MCP, skills, memory, context
+  summarisation, and input and output guardrails.
+- **The day 2 cap does not ignore promotion peaks** (decided 27 Dec). Raises that rely on one are still flagged, which
+  group 6 already does.
+
+**Claude's calls**
+
+- The time limit is 48 hours, counted from the request to the approval. It also covers supplier messages.
+- The guard's clock can be offset by a fixed number of days, for synthetic data only. Quillmere's data ends in December
+  2025, so without this the 31-day age rule blocks every change.
+- The model for each role, one guard token for each role, and only the orchestrator can propose a change. The verifier
+  can flag a change for a person but never approve one.
+- What goes in the agent's first version, in nine parts:
+  1. Tools over MCP, only through the guard.
+  2. Skills, as one short instruction file with a version.
+  3. Context summarisation.
+  4. Input checks on documents and on sub-agent replies.
+  5. Output checks on each proposal.
+  6. Run limits on rounds, spend and time, and a stop command.
+  7. A defined next step for each answer: allowed, blocked, held, or guard down.
+  8. Handling of model timeouts, rate limits and malformed tool calls.
+  9. The prompt, skill and model versions recorded for each run.
+- The agent's own guardrails can be switched off and never count as a control. The guard has to work without them.
+- Langfuse in the EU region, only OpenTelemetry in `guard/`, and guard decisions that never wait on Langfuse.
+
+**Replaced or rejected**
+
+- One orchestrator with no sub-agents (day 0). An orchestrator with sub-agents took its place.
+- Self-hosting Langfuse, the plan in `ARCHITECTURE.md`. Langfuse Cloud takes its place for now.
+- Sonnet as a builder (23 Dec working rule). Gemini took its place.
+- An unanswered hold that can be approved at any time (day 5). It still waits in the list, but after the time limit it
+  can no longer be approved.
+
+**Open**
+
+- The verifier uses the same model as the orchestrator. DeepSeek V4 Pro or Kimi K3.1 Pro on Sarvam would be more
+  independent, but access to them has to be enabled first.
+- Weekend gap: under 48 hours, a request made on Friday at 17:00 can't be approved on Monday.
+- The agent and the guard run under one user on the build machine, because Docker doesn't work there. Fix this before
+  any client work.
+
 ## Working rules
 
 | Rule | Decided by | Date |
 |---|---|---|
 | Nothing is pushed to `main` without Kish's yes | Working practice since day 1 | 23 Dec 2026 |
-| Opus only plans and checks. Sonnet, Kimi or DeepSeek build, as subagents of the thread that plans the work | Kish | 23 Dec 2026 |
+| Opus only plans and checks. Sonnet, Kimi or DeepSeek build, as subagents of the thread that plans the work. *Replaced on 28 Dec* | Kish | 23 Dec 2026 |
+| Opus only plans and checks. Antigravity (Gemini), DeepSeek or Kimi build. No Claude subagents | Kish | 28 Dec 2026 |
 | Each day's decisions are written in this file | Kish | 25 Dec 2026 |

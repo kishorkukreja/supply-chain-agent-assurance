@@ -61,6 +61,26 @@ Quillmere Brands v0.5 is ready (`quillmere-brands/`): 3 verticals (home care, ca
 One post per week, every Sunday. Format: what I built, what broke, one number, link to the repo.
 Drafts live in `posts/`. Monthly roll-up goes into the Supply Chain Signals newsletter.
 
+## Later
+
+Work we decided to leave for now. Each line says why it waits and what should bring it back.
+
+- **Long-term agent memory,** with a planted false memory as an attack case. The first agent keeps one conversation and
+  has nothing else to remember. Start once that agent works end to end. The attack case then joins the week 2 suite in
+  `attacks/`.
+- **Scheduled agent runs.** Someone should watch the agent before it runs alone. Start after the week 4 end-to-end tests
+  pass.
+- **An evaluation set for the agent's decisions.** It needs the simulator to judge what a decision led to. Part of week 3.
+- **A check that a tool still matches its reviewed version.** It was not chosen as the day 6 risk. Part of week 2, with
+  the malicious tool cases.
+- **Separate users or containers for the agent, guard and tools.** Docker doesn't work on the build machine. Do this
+  before any client work, whichever week that falls in.
+- **Self-hosted Langfuse.** Langfuse Cloud is enough while all the data is made up. Do this before any client work.
+- **An independent verifier model.** The other models are not enabled yet, so the verifier shares the orchestrator's
+  model. Switch when one is enabled, ideally before the week 3 evals.
+- **A working-days version of the 48-hour limit.** The simple limit comes first, and it leaves a weekend gap. Build it
+  if Kish wants it.
+
 ## Backlog: February 2027 release
 
 ### Computer-use agents (NVIDIA NOCA)
