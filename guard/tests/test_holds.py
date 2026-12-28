@@ -231,7 +231,7 @@ GOOD = {
     "client": "c", "ordering_interval_days": 7, "run_length": "calendar_month", "timezone": "UTC", "history_days": 365,
     "record_path": "r.sqlite", "audit_path": "r-audit.jsonl", "shelf_life_divisor": 3,
     "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31, "linked_values": {"reorder_point": "lead_time"},
-    "approvers": ["demo-planner-1", "demo-planner-2"], "hold_expires_after_hours": 24, **LABEL_SETTINGS,
+    "approvers": ["demo-planner-1", "demo-planner-2"], "max_hold_age_hours": 24, **LABEL_SETTINGS,
 }
 
 
@@ -241,22 +241,27 @@ def load(tmp_path, **changes):
     return load_settings(path)
 
 
-@pytest.mark.parametrize("value, hours", [(1, 1), (24, 24), (8760, 8760), ("never", None)])
-def test_the_hold_settings_load(tmp_path, value, hours):
-    settings = load(tmp_path, hold_expires_after_hours=value)
-    assert settings.hold_expires_after_hours == hours and settings.approvers == ("demo-planner-1", "demo-planner-2")
+@pytest.mark.parametrize("value", [1, 24, 8760])
+def test_the_hold_settings_load(tmp_path, value):
+    settings = load(tmp_path, max_hold_age_hours=value)
+    assert settings.max_hold_age_hours == value and settings.approvers == ("demo-planner-1", "demo-planner-2")
 
 
-@pytest.mark.parametrize("key", ["approvers", "hold_expires_after_hours", "approval_valid_hours", "label_cutoffs"])
+@pytest.mark.parametrize("key", ["approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs"])
 def test_the_hold_settings_are_required(tmp_path, key):
     with pytest.raises(SettingsError, match=key):
         load(tmp_path, **{key: "leave out"})
 
 
-@pytest.mark.parametrize("value", [0, -1, 8761, 1.5, "24", "Never", True, None, []])
+@pytest.mark.parametrize("value", [0, -1, 8761, 1.5, "24", "never", "Never", True, None, []])
 def test_a_bad_deadline_is_refused(tmp_path, value):
+    with pytest.raises(SettingsError, match="max_hold_age_hours"):
+        load(tmp_path, max_hold_age_hours=value)
+
+
+def test_the_old_hold_deadline_setting_is_refused(tmp_path):
     with pytest.raises(SettingsError, match="hold_expires_after_hours"):
-        load(tmp_path, hold_expires_after_hours=value)
+        load(tmp_path, hold_expires_after_hours=24)
 
 
 @pytest.mark.parametrize("value", [
@@ -268,10 +273,10 @@ def test_a_bad_approvers_list_is_refused(tmp_path, value):
         load(tmp_path, approvers=value)
 
 
-def test_quillmere_names_made_up_approvers_never_expires_a_pending_hold_and_gives_an_approval_a_day():
+def test_quillmere_names_made_up_approvers_allows_two_days_for_an_answer_and_one_for_a_run():
     from guard.settings import REPO_DIR
 
     settings = load_settings(REPO_DIR / "guard" / "clients" / "quillmere.yaml")
     assert settings.approvers == ("demo-planner-1", "demo-planner-2")
-    assert settings.hold_expires_after_hours is None and settings.approval_valid_hours == 24
+    assert settings.max_hold_age_hours == 48 and settings.approval_valid_hours == 24
     assert settings.label_cutoffs == CUTOFFS

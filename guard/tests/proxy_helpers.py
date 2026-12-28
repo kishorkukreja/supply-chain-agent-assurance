@@ -253,7 +253,7 @@ def settings_file(tmp_path: Path) -> Path:
         "audit_path": str(tmp_path / "audit.jsonl"), "shelf_life_divisor": 3,
         "channel_space_days": {"RETAIL": "no_limit", "ECOM": "no_limit", "QCOM": 3},
         "max_data_age_days": 31, "linked_values": {"reorder_point": "lead_time"},
-        "approvers": list(helpers.APPROVERS), "hold_expires_after_hours": 24, "approval_valid_hours": 24,
+        "approvers": list(helpers.APPROVERS), "max_hold_age_hours": 24, "approval_valid_hours": 24,
         "label_cutoffs": dict(helpers.LABEL_SETTINGS["label_cutoffs"]),
     }
     path = tmp_path / "client.yaml"

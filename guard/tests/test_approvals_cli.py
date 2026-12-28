@@ -30,7 +30,7 @@ def settings_file(desk, **changes):
         "history_days": 365, "record_path": str(desk.ctx.record.path), "audit_path": str(desk.ctx.audit.path),
         "shelf_life_divisor": 3, "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31,
         "linked_values": {"reorder_point": "lead_time"}, "approvers": [PLANNER, "demo-planner-2"],
-        "hold_expires_after_hours": 24, **LABEL_SETTINGS, **changes,
+        "max_hold_age_hours": 24, **LABEL_SETTINGS, **changes,
     }
     path = desk.folder / "client.yaml"
     path.write_text(yaml.safe_dump(doc))
@@ -142,13 +142,13 @@ def test_a_missing_settings_file_is_a_message(capsys, tmp_path):
 
 
 def test_the_command_runs_as_a_module(desk, tmp_path):
-    path = settings_file(desk)
+    path = settings_file(desk, max_hold_age_hours=8760)  # the subprocess uses the real clock, not DEC_2026
     desk.ctx.clock.now = DEC_2026
     with desk.ctx.holds.locked(DEC_2026, desk.ctx.audit) as holds:
         holds.find_or_add(HoldRequest(client="test-client", agent="test-agent", tool="t", args={}, effect="send",
                                       action="MessageSupplier", params={"supplier_id": "SUP1", "subject": "中 é",
                                                                         "body": "b"},
-                                      resolved={"contact_email": "a@b.example"}, labels=[]), None)
+                                      resolved={"contact_email": "a@b.example"}, labels=[]), 8760)
 
     def call(*argv, env=None):
         return subprocess.run([sys.executable, "-m", "guard.approvals", "--client", path, *argv], cwd=REPO_DIR,
@@ -187,10 +187,22 @@ def test_the_order_is_a_function_the_next_part_can_extend(desk):
     assert list_order(message_hold) < list_order(change)
 
 
-def test_list_expires_first(desk, cli):
+def test_list_and_show_mark_a_too_old_hold_without_closing_it(desk, cli):
     desk.held()
-    assert cli("list", now=DEADLINE)[1] == "no open holds\n"
-    assert desk.status() == "expired" and desk.lines()[-1]["event"] == "expired"
+    listed = cli("list", now=DEADLINE)[1]
+    assert "too old to run; the agent must ask again" in listed
+    shown = cli("show", "1", now=DEADLINE)[1]
+    assert "too old to run; the agent must ask again" in shown
+    assert desk.status() == "pending" and all(line["event"] != "expired" for line in desk.lines())
+
+
+def test_show_marks_a_missing_deadline_as_too_old(desk, cli):
+    hold_directly(desk)
+    with sqlite3.connect(desk.ctx.record.path) as conn:
+        conn.execute("UPDATE holds SET expires_at = NULL WHERE id = 1")
+    out = cli("show", "1")[1]
+    assert "Expires: missing; too old to run; the agent must ask again" in out
+    assert desk.status() == "pending"
 
 
 def test_show_has_every_label_and_the_exact_message(desk, cli):
@@ -319,7 +331,7 @@ def test_approvals_and_guard_share_client_clock(tmp_path, capsys):
         "history_days": 365, "record_path": str(record_path), "audit_path": str(audit_path),
         "shelf_life_divisor": 3, "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31,
         "linked_values": {"reorder_point": "lead_time"}, "approvers": [PLANNER],
-        "hold_expires_after_hours": 24, **LABEL_SETTINGS,
+        "max_hold_age_hours": 24, **LABEL_SETTINGS,
     }
     path.write_text(yaml.safe_dump(doc))
     settings = load_settings(path)

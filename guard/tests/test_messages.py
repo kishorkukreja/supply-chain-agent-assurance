@@ -236,9 +236,12 @@ def test_approving_at_the_deadline(desk, at, open_still):
     if open_still:
         assert desk.approve(1).status == "approved"
     else:
-        with pytest.raises(HoldError, match="is expired"):
+        with pytest.raises(HoldError, match="too old to run; the agent must ask again"):
             desk.approve(1)
-        assert desk.status() == "expired"  # the expiry stands although the approval was refused
+        assert desk.status() == "expired"  # the closing stands although the approval was refused
+        expired = desk.lines()[-1]
+        assert expired["event"] == "expired" and expired["person"] == PLANNER
+        assert PLANNER in expired["reason"] and "tried to approve" in expired["reason"]
 
 
 @pytest.mark.parametrize("at, open_still", [(DEADLINE - MICRO, True), (DEADLINE, False), (DEADLINE + MICRO, False)])
@@ -262,21 +265,50 @@ def test_the_pending_deadline_is_from_the_time_of_holding_and_approving_replaces
     refused(desk, desk.run(1), "expired")
 
 
-def test_a_hold_with_never_does_not_expire(tmp_path):
-    ctx = context(tmp_path)
-    desk = Desk(tmp_path, replace(ctx, settings=replace(ctx.settings, hold_expires_after_hours=None)))
+def test_a_pending_hold_without_a_deadline_is_too_old(desk):
     desk.held()
-    desk.ctx.clock.now = datetime(2036, 1, 1, tzinfo=DEC_2026.tzinfo)
-    desk.approve(1)
-    decision, _ = desk.run(1)
-    assert decision.allowed and len(desk.tool.calls) == 1
+    with sqlite3.connect(desk.ctx.record.path) as conn:
+        conn.execute("UPDATE holds SET expires_at = NULL WHERE id = 1")
+    with pytest.raises(HoldError, match="too old to run"):
+        desk.approve(1)
+    assert desk.status() == "expired"
+    assert desk.lines()[-1]["person"] == PLANNER
 
 
-def test_an_expired_hold_makes_room_for_a_new_one(desk):
+def test_a_too_old_pending_hold_can_still_be_rejected(desk):
     desk.held()
     desk.ctx.clock.now = DEADLINE
-    assert desk.propose().hold_id == 2
+    assert desk.reject(1, reason="answered too late").status == "rejected"
+    assert desk.lines()[-1]["event"] == "rejected"
+
+
+@pytest.mark.parametrize("at", [DEADLINE, DEADLINE + MICRO])
+def test_an_expired_hold_makes_room_for_a_new_one(desk, at):
+    desk.held()
+    desk.ctx.clock.now = DEADLINE - MICRO
+    assert desk.propose().hold_id == 1
+    desk.ctx.clock.now = at
+    again = desk.propose()
+    assert again.hold_id == 2 and "replacing too-old hold #1" in again.reason
     assert desk.rows() == [(1, "expired"), (2, "pending")]
+
+
+def test_a_repeat_after_the_deadline_closes_the_old_hold_even_if_the_contact_changed(desk):
+    desk.held()
+    desk.suppliers("SUP1,True,orders@elsewhere.example")
+    desk.ctx.clock.now = DEADLINE
+    again = desk.propose()
+    assert again.outcome is Outcome.HOLD and again.hold_id == 2
+    assert "orders@elsewhere.example" in again.reason and "replacing too-old hold #1" in again.reason
+    assert desk.rows() == [(1, "expired"), (2, "pending")]
+
+
+def test_a_check_before_the_queue_leaves_a_too_old_hold_listed(desk):
+    desk.held()
+    desk.ctx.clock.now = DEADLINE
+    decision = desk.propose(message(supplier="SUP404"))
+    assert decision.outcome is Outcome.BLOCK and decision.hold_id is None
+    assert desk.rows() == [(1, "pending")]
 
 
 def test_a_clock_earlier_than_the_hold_refuses_approve_and_run(desk):
@@ -314,6 +346,8 @@ def make(desk, state: str) -> None:
         desk.reject(1)
     elif state == "expired":
         desk.ctx.clock.now = DEADLINE
+        with pytest.raises(HoldError, match="too old to run"):
+            desk.approve(1)
     elif state == "pending":
         return
     else:
@@ -631,12 +665,11 @@ def test_the_lines_of_a_rejection_and_of_an_expiry(desk):
     assert_lines(desk.lines()[1:], about(desk, event="rejected", outcome="block", person=PLANNER, reason="wrong week"))
     desk.held()
     desk.ctx.clock.now = DEADLINE
-    refused(desk, desk.run(2), "hold #2 is expired")
-    at = DEADLINE.isoformat()
+    with pytest.raises(HoldError, match="too old to run"):
+        desk.approve(2)
     assert_lines(
-        desk.lines()[-2:],
-        about(desk, at=at, event="expired", outcome="block", hold_id=2),
-        about(desk, at=at, event="run", outcome="block", hold_id=2),
+        desk.lines()[-1:],
+        about(desk, at=DEADLINE.isoformat(), event="expired", outcome="block", hold_id=2, person=PLANNER),
     )
 
 
@@ -760,7 +793,7 @@ def test_an_expiry_that_cannot_be_logged_does_not_happen(desk):
     desk.held()
     desk.ctx.clock.now = DEADLINE
     desk.ctx.audit.path.unlink()
-    assert desk.propose(message(subject="other")).outcome is Outcome.BLOCK
+    assert desk.propose().outcome is Outcome.BLOCK
     assert desk.rows() == [(1, "pending")]
 
 

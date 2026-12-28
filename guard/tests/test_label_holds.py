@@ -597,7 +597,7 @@ def test_a_new_automatic_label_changes_nothing(tmp_path):
 @pytest.mark.parametrize("after, runs", [(24 * HOUR - MICRO, True), (24 * HOUR, False), (24 * HOUR + MICRO, False)])
 @pytest.mark.parametrize("waited_first", [timedelta(0), 23 * HOUR, 10 * DAY])
 def test_an_approval_lasts_24_hours_from_the_approval(tmp_path, waited_first, after, runs):
-    ctx = context(tmp_path, a_item(), hold_hours=None)
+    ctx = context(tmp_path, a_item(), hold_hours=8760)
     held(ctx, 21)
     ctx.clock.now = DEC_2026 + waited_first
     assert approved(ctx).expires_at == ctx.clock.now + 24 * HOUR
@@ -625,18 +625,51 @@ def test_a_pending_hold_past_its_deadline_says_which_deadline_passed(tmp_path):
     ctx = context(tmp_path, a_item(), hold_hours=24)
     held(ctx, 21)
     ctx.clock.now = DEC_2026 + 24 * HOUR
-    with pytest.raises(HoldError, match="is expired"):
+    with pytest.raises(HoldError, match="too old to run"):
         approved(ctx)
     [expired] = [line for line in audit_lines(ctx) if line["event"] == "expired"]
     assert "was not approved before" in expired["reason"] and "deadline for a pending hold" in expired["reason"]
+    assert expired["person"] == PLANNER and PLANNER in expired["reason"]
 
 
-def test_a_pending_hold_that_never_expires_waits_for_years(tmp_path):
-    ctx = context(tmp_path, a_item(), hold_hours=None)
+def test_a_fresh_call_after_the_deadline_is_held_again(tmp_path):
+    ctx = context(tmp_path, a_item(), hold_hours=24)
     held(ctx, 21)
-    ctx.clock.now = DEC_2026 + 3000 * DAY
-    assert approved(ctx).status == "approved"
-    cancelled(ctx, "days old")  # and it is still checked like any other
+    ctx.clock.now = DEC_2026 + 24 * HOUR
+    decision, tool = propose(ctx, 21)
+    assert decision.outcome is Outcome.HOLD and decision.hold_id == 2 and tool.calls == []
+    assert "replacing too-old hold #1" in decision.reason
+    assert [row[:2] for row in holds(ctx)] == [(1, "expired"), (2, "pending")]
+
+
+def test_a_fresh_call_after_the_deadline_can_run(tmp_path):
+    ctx = context(tmp_path, a_item(), hold_hours=24)
+    held(ctx, 21)
+    ctx = with_data(ctx, flat(level=9, cost=1.0))  # a new fingerprint, but the same client, agent, tool and arguments
+    ctx.clock.now = DEC_2026 + 24 * HOUR
+    decision, tool = propose(ctx, 21)
+    assert decision.allowed and len(tool.calls) == 1
+    assert [row[:2] for row in holds(ctx)] == [(1, "expired")]
+
+
+def test_a_fresh_call_after_the_deadline_can_be_blocked(tmp_path):
+    ctx = context(tmp_path, a_item(), hold_hours=24)
+    held(ctx, 21)
+    ctx = with_data(ctx, item(daily=np.ones(365), level=10, abc="A", cost=10.0))
+    ctx.clock.now = DEC_2026 + 24 * HOUR
+    decision, tool = propose(ctx, 21)
+    assert decision.outcome is Outcome.BLOCK and "above the cap" in decision.reason and tool.calls == []
+    assert [row[:2] for row in holds(ctx)] == [(1, "expired")]
+
+
+def test_a_failed_check_before_the_queue_leaves_the_old_hold_listed(tmp_path):
+    ctx = context(tmp_path, a_item(), hold_hours=24)
+    held(ctx, 21)
+    ctx = with_data(ctx, replace(a_item(), abc_class="D"))
+    ctx.clock.now = DEC_2026 + 24 * HOUR
+    decision, tool = propose(ctx, 21)
+    assert decision.outcome is Outcome.BLOCK and "ABC class" in decision.reason and tool.calls == []
+    assert [row[:2] for row in holds(ctx)] == [(1, "pending")]
 
 
 # --- Once only, crashes and restarts ---------------------------------------------------------------------------------
@@ -812,7 +845,7 @@ def cli_for(ctx, folder: Path, capsys):
         "client": "test-client", "ordering_interval_days": 7, "run_length": "calendar_month", "timezone": "UTC",
         "history_days": 365, "record_path": str(ctx.record.path), "audit_path": str(ctx.audit.path),
         "shelf_life_divisor": 3, "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31,
-        "linked_values": {"reorder_point": "lead_time"}, "approvers": [PLANNER], "hold_expires_after_hours": "never",
+        "linked_values": {"reorder_point": "lead_time"}, "approvers": [PLANNER], "max_hold_age_hours": 96,
         **LABEL_SETTINGS,
     }
     path = folder / "client.yaml"
@@ -828,11 +861,11 @@ def cli_for(ctx, folder: Path, capsys):
 
 
 def test_list_and_show_say_how_long_it_has_waited_and_when_the_approval_runs_out(tmp_path, capsys):
-    ctx = context(tmp_path, a_item(), hold_hours=None)
+    ctx = context(tmp_path, a_item(), hold_hours=96)
     held(ctx, 21)
     cli = cli_for(ctx, tmp_path, capsys)
     later = DEC_2026 + 3 * DAY + 4 * HOUR
-    assert "waited 3 days 4 hours  expires never" in cli("list", now=later)
+    assert f"waited 3 days 4 hours  expires {(DEC_2026 + 96 * HOUR).isoformat()}" in cli("list", now=later)
     assert "Waited 3 days 4 hours" in cli("show", "1", now=later).splitlines()
     cli("approve", "1", "--as", PLANNER, now=later)
     out = (later + 24 * HOUR).isoformat()
@@ -885,7 +918,7 @@ def load(tmp_path, **changed):
         "client": "c", "ordering_interval_days": 7, "run_length": "calendar_month", "timezone": "UTC",
         "history_days": 365, "record_path": "r.sqlite", "audit_path": "r-audit.jsonl", "shelf_life_divisor": 3,
         "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31,
-        "linked_values": {"reorder_point": "lead_time"}, "approvers": [PLANNER], "hold_expires_after_hours": "never",
+        "linked_values": {"reorder_point": "lead_time"}, "approvers": [PLANNER], "max_hold_age_hours": 24,
         **LABEL_SETTINGS, **changed,
     }
     path = tmp_path / "settings.yaml"
@@ -1001,15 +1034,20 @@ def play(folder: Path, steps, costs: dict, cutoff: float, seen: Counter) -> None
         items = (flat(model.levels[sku], cost=costs[sku], sku=sku) for sku in SKUS)
         return planning(*items, history_end=ctx.clock.now.date() - DAY)
 
-    ctx = context(folder, *(flat(sku=sku, cost=costs[sku]) for sku in SKUS), clock=Clock(start), hold_hours=None)
+    ctx = context(folder, *(flat(sku=sku, cost=costs[sku]) for sku in SKUS), clock=Clock(start))
     ctx = with_cutoffs(ctx, run_raise_value=cutoff)
     ctx = replace(ctx, data=data())
-    waiting: dict[int, tuple] = {}  # hold id -> (sku, level it was judged from, new level, reasons the person will see)
+    # hold id -> (sku, level it was judged from, new level, reasons the person will see, pending deadline)
+    waiting: dict[int, tuple] = {}
     for kind, *values in steps:
         if kind == "month":
             ctx.clock.now = next_month(ctx.clock.now)
             model.next_month()
             ctx = replace(ctx, data=data())
+            for hold_id, (*_, deadline) in list(waiting.items()):
+                if deadline <= ctx.clock.now:
+                    reject(ctx.settings, ctx.holds, ctx.audit, hold_id, PLANNER, "answered after the deadline", ctx.clock())
+                    del waiting[hold_id]
         elif kind == "propose":
             sku, move = values
             new = model.new_level(sku, move)
@@ -1020,7 +1058,7 @@ def play(folder: Path, steps, costs: dict, cutoff: float, seen: Counter) -> None
             elif want:
                 assert decision.outcome is Outcome.HOLD and tool.calls == [], decision.reason
                 assert set(held_for(decision)) == want, decision.reason
-                waiting.setdefault(decision.hold_id, (sku, model.levels[sku], new, want))
+                waiting.setdefault(decision.hold_id, (sku, model.levels[sku], new, want, ctx.clock.now + 24 * HOUR))
                 seen.update(want)
             else:
                 assert decision.allowed and len(tool.calls) == 1, decision.reason
@@ -1029,7 +1067,7 @@ def play(folder: Path, steps, costs: dict, cutoff: float, seen: Counter) -> None
         elif waiting:
             pick, answer = values
             hold_id = sorted(waiting)[pick % len(waiting)]
-            sku, level, new, saw = waiting.pop(hold_id)
+            sku, level, new, saw, _ = waiting.pop(hold_id)
             if answer == "reject":
                 reject(ctx.settings, ctx.holds, ctx.audit, hold_id, PLANNER, "no", ctx.clock())
                 continue

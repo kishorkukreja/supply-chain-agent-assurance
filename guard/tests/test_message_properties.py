@@ -41,8 +41,11 @@ class Model:
 
     def sweep(self):
         for hold in self.holds.values():
-            if hold["status"] in WAITING and hold["expires"] <= self.now:
+            if hold["status"] == "approved" and hold["expires"] <= self.now:
                 hold["status"] = "expired"
+
+    def too_old(self, hold):
+        return hold["status"] == "pending" and hold["expires"] <= self.now
 
 
 def pick_hold(model: Model, pick: int, wanted: str) -> int:
@@ -65,6 +68,10 @@ def play(desk: Desk, other_agent, steps, seen: Counter) -> None:
                 assert (decision.outcome, decision.hold_id) == (Outcome.BLOCK, None)
             else:
                 model.sweep()
+                found = [n for n, h in model.holds.items() if h["key"] == values[0] and h["status"] in OPEN]
+                for number in found:
+                    if model.too_old(model.holds[number]):
+                        model.holds[number]["status"] = "expired"
                 found = [n for n, h in model.holds.items() if h["key"] == values[0] and h["status"] in OPEN]
                 if not found:
                     number = len(model.holds) + 1
@@ -101,7 +108,10 @@ def play(desk: Desk, other_agent, steps, seen: Counter) -> None:
                     else:
                         getattr(desk, kind)(number)
                 except HoldError:
-                    assert status not in allowed_from
+                    if kind == "approve" and hold is not None and model.too_old(hold):
+                        hold["status"] = "expired"  # the refused approval still closes it
+                    else:
+                        assert status not in allowed_from
                 else:
                     assert status in allowed_from
                     if kind == "approve":

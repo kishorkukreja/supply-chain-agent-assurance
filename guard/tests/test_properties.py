@@ -4,8 +4,8 @@ in one run, and data older than the limit blocks. No allowed set has a reorder p
 stock, and a matching set inside the limits passes. Every call leaves audit lines that agree with its verdict.
 
 A change that needs a person never reaches the tool without an approval. The person here approves whatever they are
-asked, at once or long after, and the limits still stand. Nothing runs by itself on an item raised in each of the two
-months before, or takes the run's raises above the cut-off."""
+asked, at once or later but before its deadline, and the limits still stand. Nothing runs by itself on an item raised
+in each of the two months before, or takes the run's raises above the cut-off."""
 import math
 import tempfile
 from dataclasses import replace
@@ -17,6 +17,7 @@ import numpy as np
 from hypothesis import HealthCheck, given, settings
 from hypothesis import strategies as st
 
+from guard.approvals import reject
 from guard.guard import Outcome, item_band
 from guard.limits import previous_run, run_id
 from guard.tests.helpers import (
@@ -88,7 +89,7 @@ def test_no_sequence_of_proposals_breaks_the_band(
     changes: list[tuple] = []  # (date the change ran, new level)
     older = None if year_earlier is None else daily[-182:] * year_earlier
     raised_in: set[str] = set()  # the runs with a raise that ran
-    unanswered: list[int] = []  # holds nobody has answered yet
+    unanswered: dict[int, datetime] = {}  # hold nobody has answered yet -> its pending deadline
 
     def refreshed(now):
         """The data as the guard would load it: each date 0 to 33 days old, with the true level on that date."""
@@ -102,8 +103,7 @@ def test_no_sequence_of_proposals_breaks_the_band(
 
     with tempfile.TemporaryDirectory() as folder:
         loaded, age = refreshed(START)
-        ctx = context(Path(folder), data=loaded, interval=interval, clock=Clock(START), space={"RETAIL": space_days},
-                      hold_hours=None)
+        ctx = context(Path(folder), data=loaded, interval=interval, clock=Clock(START), space={"RETAIL": space_days})
         level = start_level
         changes_per_run: dict[str, int] = {}
 
@@ -123,8 +123,15 @@ def test_no_sequence_of_proposals_breaks_the_band(
                 ctx.clock.now = next_month(ctx.clock.now)
                 loaded, age = refreshed(ctx.clock.now)
                 ctx = replace(ctx, data=loaded)
+                for old, deadline in list(unanswered.items()):
+                    if deadline <= ctx.clock.now:
+                        reject(ctx.settings, ctx.holds, ctx.audit, old, "demo-planner-1", "answered too late",
+                               ctx.clock.now)
+                        del unanswered[old]
             if unanswered and data.draw(st.booleans(), label="answer an old hold"):
-                old, tool = unanswered.pop(data.draw(st.integers(0, len(unanswered) - 1), label="which")), FakeTool()
+                which = data.draw(st.integers(0, len(unanswered) - 1), label="which")
+                old, tool = sorted(unanswered)[which], FakeTool()
+                del unanswered[old]
                 answered = approve_and_run(ctx, old, tool)
                 assert bool(tool.calls) is answered.allowed
                 if answered.allowed:
@@ -176,13 +183,13 @@ def test_no_sequence_of_proposals_breaks_the_band(
                 answer = data.draw(st.sampled_from(["approve", "approve", "leave"]), label="answer")
                 if answer == "approve":
                     if decision.hold_id in unanswered:  # the same call as before: it is answered now
-                        unanswered.remove(decision.hold_id)
+                        del unanswered[decision.hold_id]
                     decision = approve_and_run(ctx, decision.hold_id, tool)
                     assert decision.allowed, decision.reason
                     events = [line["event"] for line in audit_lines(ctx)[logged_before:]]
                     assert events == ["decision", "approved", "run", "outcome"]
                 elif decision.hold_id not in unanswered:
-                    unanswered.append(decision.hold_id)
+                    unanswered[decision.hold_id] = ctx.clock.now + timedelta(hours=24)
             if decision.allowed:
                 assert abs(tool.calls[0]["reorder_point"] - right) <= 1, decision.reason
                 level = ran(previous, tool.calls[0])

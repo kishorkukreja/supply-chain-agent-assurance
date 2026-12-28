@@ -1,8 +1,8 @@
 """run_approved (day 05): run a held call once, with exactly what a named person approved.
 
 It imports from guard.py and never the other way round. Order:
-  1. one transaction: expire old holds; the hold must be this agent's and approved; the call, the approver and every
-     guard check must still match what was approved; for a safety stock change the limits must still pass, the current
+  1. one transaction: expire old approved holds; the hold must be this agent's and approved; the call, the approver
+     and every guard check must still match what was approved; for a safety stock change the limits must still pass, the current
      level must be the one the person saw and no new hold label may have appeared; then reserve the run in the change
      record, mark the hold running and write the run line;
   2. run the tool once, with the arguments stored in the hold;

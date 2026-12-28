@@ -13,7 +13,7 @@ channel_space_days: {QCOM: 3, RETAIL: no_limit, ECOM: no_limit}   # days of cove
 max_data_age_days: 31              # older data than this blocks every change
 linked_values: {reorder_point: lead_time}   # values that must change with safety stock, and each one's formula
 approvers: [demo-planner-1, demo-planner-2]   # made-up names: a person on this list may approve a held call
-hold_expires_after_hours: never    # a pending hold waits until someone answers (hours, or the word never)
+max_hold_age_hours: 48           # a pending hold this old cannot be approved; the agent must ask again
 approval_valid_hours: 24           # an approval not run within this has to be asked for again
 label_cutoffs:                     # the safety stock groups (guard/labels.py). Money is in the unit cost's currency unit
   a_raise_value: 100               # group 1: an A item raise above this is held

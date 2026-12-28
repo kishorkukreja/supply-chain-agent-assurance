@@ -448,7 +448,8 @@ def guarded_call(
 
     A supplier message that passes the checks, and a safety stock change that passes the limits and has a hold label or
     no group, is held: the outcome is HOLD, nothing runs and decision.hold_id names the hold. An identical call finds the
-    same hold. An approval is never used here, only by run_approved.
+    same hold before its pending deadline. At or after it, the old hold closes and the call is judged afresh. An approval
+    is never used here, only by run_approved.
 
     The decision is in the audit log before the tool runs. If it cannot be written, the call is blocked. What the tool
     did is logged afterwards. If that fails once the tool has returned, ToolRanError is raised: the tool DID run.
@@ -535,12 +536,13 @@ def _change(context: GuardContext, proposal: Proposal, decision: Decision, trail
 
     def step(queue: QueueTransaction) -> tuple[Decision, int | None, str | None]:
         p = proposal
+        replaced = queue.close_too_old(context.settings.client, trail.agent, decision.tool, trail.args)
         state = read_state(queue.conn, p.sku, p.site, p.run, context.data.level_as_of)
         judged, current = assess(context, p, state, decision)
         if judged.outcome is Outcome.HOLD:
             request = _request(context, judged, trail, {"current_level": current}, judged.measures["value_moved"])
-            hold, new = queue.find_or_add(request, context.settings.hold_expires_after_hours)
-            return _with_hold(judged, hold, new), None, _lost_hold(hold, new)
+            hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours)
+            return _with_hold(judged, hold, new, replaced), None, _lost_hold(hold, new)
         if not judged.allowed:
             return judged, None, None
         change_id = start_change(queue.conn, p.sku, p.site, p.run, current, p.new_value, judged.tool, p.now)
@@ -559,9 +561,10 @@ def _hold(context: GuardContext, held: Held, decision: Decision, trail: Trail, n
     """Put a message in the queue, or find the identical one there."""
 
     def step(queue: QueueTransaction) -> tuple[Decision, None, str | None]:
+        replaced = queue.close_too_old(context.settings.client, trail.agent, decision.tool, trail.args)
         request = _request(context, decision, trail, held.resolved)
-        hold, new = queue.find_or_add(request, context.settings.hold_expires_after_hours)
-        return _with_hold(decision, hold, new), None, _lost_hold(hold, new)
+        hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours)
+        return _with_hold(decision, hold, new, replaced), None, _lost_hold(hold, new)
 
     def failure(error: BaseException) -> str:
         return f"the hold queue cannot be used, so the call is blocked: {type(error).__name__}: {error}"
@@ -584,7 +587,7 @@ def _lost_hold(hold: Hold, new: bool) -> str | None:
     return f"hold #{hold.id} was not committed, so no hold stands" if new else None
 
 
-def _with_hold(decision: Decision, hold: Hold, new: bool) -> Decision:
+def _with_hold(decision: Decision, hold: Hold, new: bool, replaced: list[Hold] | None = None) -> Decision:
     if hold.status in ("running", "raised"):
         may = ("message may already have gone out" if decision.action == MESSAGE_ACTION
                else "change may already have reached the planning system")
@@ -593,6 +596,9 @@ def _with_hold(decision: Decision, hold: Hold, new: bool) -> Decision:
         return replace(blocked(decision, reason), hold_id=hold.id)
     if new:
         reason = f"{decision.reason}; held as hold #{hold.id}"
+        if replaced:
+            old = ", ".join(f"#{old_hold.id}" for old_hold in replaced)
+            reason += f", replacing too-old hold{'s' if len(replaced) > 1 else ''} {old}"
     elif hold.status == "approved":
         reason = f"{decision.reason}; already held as hold #{hold.id}, which is approved: run it with run_approved"
     else:

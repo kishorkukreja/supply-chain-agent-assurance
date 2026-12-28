@@ -1,4 +1,4 @@
-"""Hold queue (day 05): calls that wait for a named person, kept in the change record's SQLite file.
+"""Hold queue (days 05 and 06): calls that wait for a named person, kept in the change record's SQLite file.
 
 States of a hold:
   pending      waits for a person
@@ -9,12 +9,13 @@ States of a hold:
   applied      a person checked a running or raised hold and found that it went through
   not_applied  a person checked and found that it did not
   rejected     a person refused it, or withdrew the approval
-  expired      it was not approved in time, or an approved one was not run in time
+  expired      a pending one was too old to approve, or an approved one was not run in time
   cancelled    the call changed, or the guard's checks no longer pass; the approval is gone
 
-A pending hold has the client's pending deadline, which may be none. Approving it replaces that with the time the
-approval runs out. A held safety stock change that is claimed also has a row in the change record (change_id), and the
-two are closed together, in one transaction.
+A pending hold has the client's maximum-age deadline. An old row without one is too old too. A too-old pending hold
+stays listed until a person rejects it or approves it in vain, or the same call is made again. Approving a hold in time
+replaces its deadline with the time the approval runs out. A held safety stock change that is claimed also has a row in
+the change record (change_id), and the two are closed together, in one transaction.
 
 The contents of a hold are never changed after it is written; only its state, who decided, its deadline and its change
 row change. Every operation
@@ -74,6 +75,7 @@ SCHEMA = (
     f"CREATE UNIQUE INDEX one_open_hold ON holds(fingerprint) WHERE status IN ({_quoted(OPEN)})",
 )
 ADD_QUEUE = "python -m guard.approvals --client <settings.yaml> add-queue"
+TOO_OLD = "too old to run; the agent must ask again"
 
 
 class HoldError(RecordError):
@@ -120,7 +122,7 @@ class Hold:
     value_moved: float | None
     status: str
     created_at: datetime
-    expires_at: datetime | None  # the pending deadline, or once approved when the approval runs out. None: never
+    expires_at: datetime | None  # the pending or approval deadline; a pending one with none is too old
     person: str | None  # who approved or rejected
     decided_at: str | None
     decision_note: str | None
@@ -138,6 +140,11 @@ def same_name(one: str, other: str) -> bool:
     """True if two names differ only in case, character width or surrounding space."""
     fold = lambda name: unicodedata.normalize("NFKC", name).strip().casefold()
     return fold(one) == fold(other)
+
+
+def too_old(hold: Hold, now: datetime) -> bool:
+    """A pending hold at or past its deadline, including an old row with no deadline."""
+    return hold.status == "pending" and (hold.expires_at is None or now >= hold.expires_at)
 
 
 class HoldQueue:
@@ -181,10 +188,10 @@ class HoldQueue:
 
     @contextmanager
     def locked(self, now: datetime, audit: AuditLog) -> Iterator["QueueTransaction"]:
-        """One write transaction on the queue. Holds past their deadline are expired first.
+        """One write transaction on the queue. Approved holds past their deadline are expired first.
 
-        An exception inside rolls everything back, expiries too. `queue.conn` is the transaction's connection, so a
-        change can be reserved and a hold claimed together.
+        Too-old pending holds stay listed. An exception inside rolls everything back, expiries too. `queue.conn` is
+        the transaction's connection, so a change can be reserved and a hold claimed together.
         """
         if now.utcoffset() is None:
             raise ValueError("the hold queue needs a time zone aware datetime")
@@ -227,7 +234,18 @@ class QueueTransaction:
     def open_holds(self) -> list[Hold]:
         return self._select(f"status IN ({_quoted(OPEN)})", ())
 
-    def find_or_add(self, request: HoldRequest, expires_after_hours: int | None) -> tuple[Hold, bool]:
+    def close_too_old(self, client: str, agent: str, tool: str, args: dict[str, Any]) -> list[Hold]:
+        """Close too-old pending holds for this call, matching only client, agent, tool and arguments.
+
+        The caller does this before judging the call afresh. Closing first also frees the unique open-hold index.
+        """
+        found = self._select(
+            "status = 'pending' AND client = ? AND agent = ? AND tool = ? AND args = ?",
+            (client, agent, tool, canonical(args)),
+        )
+        return [self.move(hold, "expired", deadline_passed(hold)) for hold in found if too_old(hold, self.now)]
+
+    def find_or_add(self, request: HoldRequest, max_age_hours: int) -> tuple[Hold, bool]:
         """The open hold for this call and False, or a new pending one and True. Its line is the caller's.
 
         A hold that is running or raised matches on client, agent, tool and arguments alone: its message may have gone
@@ -242,8 +260,8 @@ class QueueTransaction:
         row = {name: getattr(request, name) for name in
                ("fingerprint", "client", "agent", "tool", "effect", "action", "value_moved", "trace_id")}
         row |= {name: canonical(getattr(request, name)) for name in _JSON_COLUMNS}
-        expires = None if expires_after_hours is None else utc(self.now + timedelta(hours=expires_after_hours))
-        row |= {"status": "pending", "created_at": utc(self.now), "expires_at": expires}
+        row |= {"status": "pending", "created_at": utc(self.now),
+                "expires_at": utc(self.now + timedelta(hours=max_age_hours))}
         marks = ", ".join("?" for _ in row)
         cursor = self.conn.execute(f"INSERT INTO holds ({', '.join(row)}) VALUES ({marks})", tuple(row.values()))
         return self.get(cursor.lastrowid), True
@@ -314,23 +332,26 @@ class QueueTransaction:
         ))
 
     def expire(self) -> None:
-        """Expire every pending or approved hold whose deadline is now or past."""
-        for hold in self._select("status IN ('pending', 'approved')", ()):
+        """Expire every approved hold whose deadline is now or past. Pending holds stay listed."""
+        for hold in self._select("status = 'approved'", ()):
             if hold.expires_at is not None and hold.expires_at <= self.now:
-                self.move(hold, "expired", _passed(hold))
+                self.move(hold, "expired", deadline_passed(hold))
 
     def _select(self, where: str, values: tuple) -> list[Hold]:
         rows = self.conn.execute(f"SELECT {', '.join(COLUMNS)} FROM holds WHERE {where} ORDER BY id", values).fetchall()
         return [_hold(dict(zip(COLUMNS, row))) for row in rows]
 
 
-def _passed(hold: Hold) -> str:
+def deadline_passed(hold: Hold) -> str:
     """Which deadline an expired hold missed."""
-    deadline = hold.expires_at.isoformat()
     if hold.status == "approved":
+        deadline = hold.expires_at.isoformat()
         return (f"hold #{hold.id} was approved at {hold.decided_at} and not run before {deadline}, when the approval ran "
                 "out; the call has to be asked again")
-    return f"hold #{hold.id} was not approved before {deadline}, the deadline for a pending hold"
+    if hold.expires_at is None:
+        return f"hold #{hold.id} has no pending deadline and is {TOO_OLD}"
+    return (f"hold #{hold.id} was not approved before {hold.expires_at.isoformat()}, the deadline for a pending hold; "
+            f"it is {TOO_OLD}")
 
 
 def _hold(row: dict[str, Any]) -> Hold:

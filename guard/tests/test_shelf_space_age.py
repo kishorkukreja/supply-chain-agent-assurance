@@ -177,7 +177,7 @@ GOOD = {
     "shelf_life_divisor": 3,
     "channel_space_days": {"QCOM": 3, "RETAIL": "no_limit"}, "max_data_age_days": 31,
     "linked_values": {"reorder_point": "lead_time"},
-    "approvers": ["demo-planner-1"], "hold_expires_after_hours": 24, **LABEL_SETTINGS,
+    "approvers": ["demo-planner-1"], "max_hold_age_hours": 24, **LABEL_SETTINGS,
 }
 NEW_KEYS = ["shelf_life_divisor", "channel_space_days", "max_data_age_days"]
 BAD = [0, True, "three", -1, None, 1.5]

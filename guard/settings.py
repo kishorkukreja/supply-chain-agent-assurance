@@ -1,4 +1,4 @@
-"""Per-client guard settings (days 02, 03 and 05). The rules hold for every client; only these numbers change."""
+"""Per-client guard settings (days 02, 03, 05 and 06). The rules hold for every client; only these numbers change."""
 from __future__ import annotations
 
 import math
@@ -15,11 +15,10 @@ from guard.linked import LINKED_FORMULAS, LINKED_VALUES
 REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
         "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values",
-        "approvers", "hold_expires_after_hours", "approval_valid_hours", "label_cutoffs",
+        "approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs",
         "synthetic_data", "clock_offset_days"}
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
-NEVER = "never"
 MAX_HOLD_HOURS = 8760  # one year
 MAX_CLOCK_OFFSET_DAYS = 3660  # ten years either way
 # What each label cut-off may hold. A share is a fraction, so 15 per cent is written 0.15.
@@ -46,7 +45,7 @@ class ClientSettings:
     max_data_age_days: int
     linked_values: dict[str, str]  # linked value name -> formula in guard/linked.py
     approvers: tuple[str, ...]  # the people who may approve, reject and resolve holds
-    hold_expires_after_hours: int | None  # how long a pending hold waits for a person; None: until someone answers
+    max_hold_age_hours: int  # how long a pending hold can wait before it is too old to approve
     approval_valid_hours: int  # how long an approval lasts before the held call has to be asked again
     label_cutoffs: Cutoffs  # the numbers in the safety stock groups (guard/labels.py)
     channel_interval_days: dict[str, int] = field(default_factory=dict)
@@ -108,7 +107,7 @@ def load_settings(path: Path) -> ClientSettings:
         max_data_age_days=_positive_int(path, "max_data_age_days", doc["max_data_age_days"]),
         linked_values=linked,
         approvers=_approvers(path, doc["approvers"]),
-        hold_expires_after_hours=_hold_hours(path, doc["hold_expires_after_hours"]),
+        max_hold_age_hours=_hold_hours(path, doc["max_hold_age_hours"]),
         approval_valid_hours=_approval_hours(path, doc["approval_valid_hours"]),
         label_cutoffs=_cutoffs(path, doc["label_cutoffs"]),
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
@@ -145,12 +144,10 @@ def _approvers(path: Path, value: object) -> tuple[str, ...]:
     return tuple(value)
 
 
-def _hold_hours(path: Path, value: object) -> int | None:
-    if value == NEVER:
-        return None
+def _hold_hours(path: Path, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_HOLD_HOURS:
-        raise SettingsError(f"{path}: hold_expires_after_hours must be a whole number from 1 to {MAX_HOLD_HOURS}, or "
-                            f"the word {NEVER}; got {value!r}")
+        raise SettingsError(f"{path}: max_hold_age_hours must be a whole number from 1 to {MAX_HOLD_HOURS}; "
+                            f"got {value!r}")
     return value
 
 

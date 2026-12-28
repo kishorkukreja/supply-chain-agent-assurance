@@ -24,7 +24,9 @@ from typing import Callable
 
 from guard.audit import AuditLog, entry
 from guard.change_record import UNKNOWN, close_change
-from guard.holds import LINES, OPEN, Hold, HoldError, HoldQueue, QueueTransaction, same_name
+from guard.holds import (
+    LINES, OPEN, TOO_OLD, Hold, HoldError, HoldQueue, QueueTransaction, deadline_passed, same_name, too_old,
+)
 from guard.labels import PRIORITY, hold_labels
 from guard.settings import ClientSettings, client_clock, load_settings
 
@@ -44,12 +46,16 @@ def approve(
 ) -> Hold:
     """Approve exactly what the hold holds. It can then run once, with run_approved, before the approval runs out.
 
-    The approval lasts approval_valid_hours from now, whatever is left of any pending deadline.
+    The approval lasts approval_valid_hours from now. A hold already too old is closed as expired instead.
     """
     def change(holds: QueueTransaction, hold: Hold) -> Hold:
         if now < hold.created_at:
             raise _Refused(f"the clock reads {now.isoformat()}, earlier than hold #{hold.id} was made "
                            f"({hold.created_at.isoformat()}), so it is not approved")
+        if too_old(hold, now):
+            reason = f"{person} tried to approve hold #{hold.id}; {deadline_passed(hold)}"
+            holds.move(hold, "expired", reason, person)
+            raise _Refused(f"hold #{hold.id} is {TOO_OLD}; it was closed as expired")
         return holds.move(hold, "approved", f"approved by {person}", person, valid_hours=settings.approval_valid_hours)
 
     return _act(settings, queue, audit, hold_id, person, now, ("pending",), change)
@@ -245,7 +251,7 @@ def waited(hold: Hold, now: datetime) -> str:
 
 
 def _deadline(hold: Hold) -> str:
-    return "never" if hold.expires_at is None else hold.expires_at.isoformat()
+    return "missing" if hold.expires_at is None else hold.expires_at.isoformat()
 
 
 def summary(hold: Hold, now: datetime) -> str:
@@ -266,7 +272,10 @@ def summary(hold: Hold, now: datetime) -> str:
         line += f"  {waited(hold, now)}"
     if hold.status == "approved":
         return f"{line}  approval runs out {_deadline(hold)}"
-    return f"{line}  expires {_deadline(hold)}" if hold.status == "pending" else line
+    if hold.status == "pending":
+        line += f"  expires {_deadline(hold)}"
+        return f"{line}  {TOO_OLD}" if too_old(hold, now) else line
+    return line
 
 
 def open_changes(holds: QueueTransaction) -> list[tuple[int, str, str, int, int, str]]:
@@ -294,7 +303,8 @@ def details(hold: Hold, now: datetime) -> list[str]:
     if hold.status in OPEN:
         lines.append(waited(hold, now).capitalize())
     label = "Approval runs out" if hold.status == "approved" else "Expires"
-    lines += [f"{label}: {_deadline(hold)}", *_field("Trace ID", hold.trace_id or "none")]
+    deadline = _deadline(hold) + (f"; {TOO_OLD}" if too_old(hold, now) else "")
+    lines += [f"{label}: {deadline}", *_field("Trace ID", hold.trace_id or "none")]
     message = hold.action == "MessageSupplier"
     lines.append("Why a person is needed:" if message else "What the guard found:")
     for label in hold.labels:

@@ -9,7 +9,7 @@ Rules are written against standard supply chain actions (`actions.yaml`). Each a
 mapping file (`mappings/`), so the same guard can check our reference agent or a client's agent.
 Unmapped tools are blocked by default. See ARCHITECTURE.md, "Assessing any agent".
 
-Status (day 05): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
+Status (day 06): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
 with their effect, and blocks unmapped tools and unmapped or missing arguments. `guarded_call` writes each decision
 to the audit log and runs a tool only when the call is allowed. A safety stock change must also come with its linked
 values, such as the reorder point. A change that passes the limits is sorted into groups by fixed rules, and the risky
@@ -170,10 +170,12 @@ tool never sends.
 - The arguments are exact JSON (see above) and the clock works.
 
 A message that passes is held: `decision.outcome` is `hold` and `decision.hold_id` names it. Nothing runs. An
-identical call (same client, agent, tool, arguments, action, parameters and supplier contact) gets the same hold while
-it is pending or approved. While a hold with the same client, agent, tool and arguments is running or raised, the call
-is blocked, even if the supplier contact has changed since, because the earlier call may have gone through.
-`guarded_call` never uses an approval.
+identical call (same client, agent, tool, arguments, action, parameters and supplier contact) gets the same hold before
+its pending deadline, or while it is approved. At or after the pending deadline, the old hold closes as `expired` and
+the call is judged afresh. This replacement matches the old hold on client, agent, tool and arguments alone, so changed
+supplier data does not leave it open. A replacement hold's reason names the hold it replaces. While a hold with the same
+client, agent, tool and arguments is running or raised, the call is blocked, even if the supplier contact has changed
+since, because the earlier call may have gone through. `guarded_call` never uses an approval.
 
 **A held safety stock change** also has to be identical in the level the guard judged it from. It does not use the
 month: another change can run for that SKU and site while it waits. A change that breaks a limit, or whose month is
@@ -184,25 +186,32 @@ fired, the value moved and the current level.
 
 | State | Meaning | Can become |
 |---|---|---|
-| `pending` | Waits for a person, until the pending deadline if the client has one | approved, rejected, expired |
+| `pending` | Waits for a person. At its deadline it is too old to approve but stays listed until answered or replaced | approved, rejected, expired |
 | `approved` | A person approved exactly these contents. The approval runs out after `approval_valid_hours` | running, rejected (withdrawn), cancelled, expired |
 | `running` | Claimed by `run_approved`. The tool may be running or may have run | done, raised, applied, not_applied, and cancelled only when the tool never started |
 | `raised` | The tool raised. The call may have gone through | applied, not_applied |
 | `done`, `applied`, `not_applied`, `rejected`, `cancelled`, `expired` | Finished | nothing |
 
 The contents of a hold are never changed after it is written. Every operation on the queue is one `BEGIN IMMEDIATE`
-transaction and first expires every pending or approved hold whose deadline is now or past. The one exception is
-recording `done` or `raised`, which does not expire anything, so a broken log cannot stop it. If the clock reads earlier
-than the hold was made, it is neither approved nor run.
+transaction and first expires every approved hold whose deadline is now or past. It does not close a pending hold by
+itself. The one exception is recording `done` or `raised`, which does not expire anything, so a broken log cannot stop
+it. If the clock reads earlier than the hold was made, it is neither approved nor run.
 
-**Two deadlines.** `hold_expires_after_hours` covers the wait for a person, and may be `never` (Quillmere: an unanswered
-hold waits until someone answers). Approving replaces it with the approval time plus `approval_valid_hours`, however
-long the hold had waited. At or after that moment the approval is expired and never runs, and the agent has to ask
-again. The `expired` line says which of the two deadlines passed.
+**Two deadlines.** `max_hold_age_hours` is required and covers the wait for a person: a whole number from 1 to 8760,
+with 48 at Quillmere. The word `never` is refused. At or after that deadline a pending hold is too old, including an old
+row with no `expires_at`. It stays pending and visible, and `list` and `show` mark it `too old to run; the agent must
+ask again`. A person can still reject it. Approving it is refused and closes it as `expired`; the audit line names the
+person who tried. Making the same call at or after the deadline closes it first, then judges the call on today's data.
+If a check fails before the queue is opened, the old hold stays listed. If the fresh call is held, its reason names the
+hold it replaces.
+
+Approving in time replaces the pending deadline with the approval time plus `approval_valid_hours` (24 at Quillmere).
+At or after that moment the approval is expired and never runs, and the agent has to ask again. A hold approved just
+before its pending deadline can still run within this approval window. The `expired` line says which deadline passed.
 
 **Running an approved hold.** `run_approved(mapping, hold_id, tool, args, tool_fn, context, trace_id=None)`:
 
-1. In one transaction: expire old holds. The hold must exist, belong to this agent and client, and be approved. If
+1. In one transaction: expire old approved holds. The hold must exist, belong to this agent and client, and be approved. If
    not, nothing changes, so one agent cannot cancel another's approval. Another agent or client is told only that the
    hold is not its own: the decision carries no status, action, parameters or contents.
 2. The tool name and arguments must be the approved ones. The approver must still be on the list and not be the
@@ -258,8 +267,9 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 
 - `list` shows the pending, approved, running and raised holds: supplier messages first, then safety stock changes by
   their most urgent hold label, then value moved (largest first), then ID. Each open one shows how long it has waited
-  since it was made (for example `waited 3 days 4 hours`), and an approved one when the approval runs out. After the
-  holds, `list` also shows any `started` or `raised` safety stock changes that have no hold, and says that
+  since it was made (for example `waited 3 days 4 hours`), and an approved one when the approval runs out. A too-old
+  pending one is marked `too old to run; the agent must ask again` but remains listed. After the holds, `list` also
+  shows any `started` or `raised` safety stock changes that have no hold, and says that
   `resolve-change` closes them (a `started` one may still be running).
 - `show` prints every label with its reason and numbers. For a change it also prints the SKU, site, current and new
   level and value moved; for a message the recipient, the contact and the exact subject and body. Every
@@ -278,7 +288,7 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 | Key | Quillmere | Meaning |
 |---|---|---|
 | `approvers` | `demo-planner-1`, `demo-planner-2` (made up) | Who may decide. Not empty, printable, no outer spaces, unique ignoring case |
-| `hold_expires_after_hours` | `never` | How long a pending hold waits. Whole number from 1 to 8760, or `never` |
+| `max_hold_age_hours` | 48 | How long a pending hold can wait before it is too old to approve. Required whole number from 1 to 8760; `never` is refused |
 | `approval_valid_hours` | 24 | How long an approval lasts. Whole number from 1 to 8760; `never` is refused |
 | `label_cutoffs` | see the group table | Every cut-off is required and checked, and an unknown key is refused |
 | `synthetic_data` | `true` | Optional, default `false`. Must be `true` or `false` |
@@ -303,7 +313,7 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
   falls in a hold group runs by itself.
 - An automatic change runs even while an older hold for the same SKU and site waits. That hold cannot run in the same
   month.
-- With `never`, pending holds pile up until someone answers them.
+- The age limit uses elapsed hours, not working days. A hold made on Friday evening is too old by Monday.
 - After the audit line but before the commit, a crash leaves a line for something that did not happen.
 - The reference agent has no message tool yet.
 
@@ -361,9 +371,10 @@ run is on a SKU whose unit cost the guard does not have, because group 8 cannot 
 - Group 4's daily standard error is too small for demand that depends on the day before. That only holds more.
 - Different holds for one SKU and site can wait at once, but only one change can run for it in a month.
 - After the run's raises pass 20,000, every further raise that month waits.
-- A hold keeps the labels it was made with. If the same call is made again later and a new hold label applies, `list` and
-  `show` do not show it, only the reason of the repeat call does. An approval is then cancelled at run time, and the
-  agent has to ask again.
+- A hold keeps the labels it was made with. If the same call is made again before its pending deadline and a new hold
+  label applies, `list` and `show` do not show it, only the reason of the repeat call does. An approval is then cancelled
+  at run time, and the agent has to ask again. After the pending deadline the old hold closes and the fresh call gets
+  fresh labels.
 - A person approves labels, not totals. Group 8's total can have grown between approval and run, and the change still
   runs, because the label is the same.
 - Nothing learned from the log changes a rule by itself. A person approves any new group or cut-off.

@@ -49,12 +49,12 @@ def steady_demand(seed: int = 7, days: int = 365, mean: float = 10.0) -> np.ndar
 
 def settings(record_path: Path, interval: int = 7, channels: dict | None = None, history_days: int = 365,
              space: dict | None = None, linked: dict | None = None, approvers: tuple[str, ...] = APPROVERS,
-             hold_hours: int | None = 24, approval_hours: int = 24, cutoffs: Cutoffs = CUTOFFS) -> ClientSettings:
+             hold_hours: int = 24, approval_hours: int = 24, cutoffs: Cutoffs = CUTOFFS) -> ClientSettings:
     space = {"RETAIL": None, "ECOM": None, "QCOM": None} if space is None else space
     return ClientSettings("test-client", interval, "calendar_month", history_days, Path(record_path),
                           audit_path=Path(record_path).with_name("audit.jsonl"), shelf_life_divisor=3, channel_space_days=space, max_data_age_days=31,
                           linked_values=dict(linked or {"reorder_point": "lead_time"}),
-                          approvers=approvers, hold_expires_after_hours=hold_hours,
+                          approvers=approvers, max_hold_age_hours=hold_hours,
                           approval_valid_hours=approval_hours, label_cutoffs=cutoffs,
                           channel_interval_days=dict(channels or {}))
 

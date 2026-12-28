@@ -773,7 +773,7 @@ GOOD = {
     "history_days": 365, "record_path": "records/r.sqlite", "audit_path": "records/r-audit.jsonl",
     "shelf_life_divisor": 3, "channel_space_days": {"RETAIL": "no_limit"}, "max_data_age_days": 31,
     "linked_values": {"reorder_point": "lead_time"},
-    "approvers": ["demo-planner-1"], "hold_expires_after_hours": 24, **LABEL_SETTINGS,
+    "approvers": ["demo-planner-1"], "max_hold_age_hours": 24, **LABEL_SETTINGS,
 }
 
 
