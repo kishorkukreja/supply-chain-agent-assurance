@@ -3,11 +3,12 @@
     python -m guard.approvals --client <settings.yaml> <command>
 
     add-queue                                  add the hold queue to an existing change record
-    list                                       the holds that are still open
+    list                                       the holds that are still open, and changes without a hold
     show ID                                    everything about one hold
     approve ID --as NAME
     reject ID --as NAME --reason TEXT          also withdraws an approval
     resolve ID --as NAME --applied|--not-applied --note TEXT
+    resolve-change ID --as NAME --applied|--not-applied --note TEXT
 
 NAME must be on the `approvers` list in the client's settings, and is never the agent that asked. A name is not a login:
 whoever deploys the guard must keep the agent's account away from this command and from the files it uses.
@@ -18,13 +19,14 @@ import argparse
 import json
 import sys
 import unicodedata
-from datetime import datetime, timezone
+from datetime import datetime
 from typing import Callable
 
-from guard.audit import AuditLog
-from guard.holds import OPEN, Hold, HoldError, HoldQueue, QueueTransaction, same_name
+from guard.audit import AuditLog, entry
+from guard.change_record import UNKNOWN, close_change
+from guard.holds import LINES, OPEN, Hold, HoldError, HoldQueue, QueueTransaction, same_name
 from guard.labels import PRIORITY, hold_labels
-from guard.settings import ClientSettings, load_settings
+from guard.settings import ClientSettings, client_clock, load_settings
 
 WIDTH = 76  # columns of someone else's text on a line, before the prefix
 SHORT = 30  # columns of one value in `list`
@@ -82,6 +84,50 @@ def resolve(
         return holds.move(hold, status, checked, person)
 
     return _act(settings, queue, audit, hold_id, person, now, ("running", "raised"), change)
+
+
+def resolve_change(
+    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, change_id: int, person: str, applied: bool, note: str,
+    now: datetime,
+) -> str:
+    """A person's verdict on a started or raised change that has no hold.
+
+    The row update and its audit line share one transaction: if the line cannot be written, the change stays as it was.
+    A change that belongs to a hold must be closed with resolve on that hold instead.
+    """
+    checked = _needed(note, "resolving a change needs a note saying what the person checked")
+    if person not in settings.approvers:
+        raise HoldError(f"{person!r} is not on the approvers list in the client's settings")
+    status = "applied" if applied else "not_applied"
+    refusal = None
+    with queue.locked(now, audit) as holds:
+        if type(change_id) is not int or not 0 < change_id < 2**63:
+            refusal = f"there is no change #{change_id}"
+        else:
+            row = holds.conn.execute(
+                "SELECT sku, site, old_value, new_value, status, tool FROM changes WHERE id = ?",
+                (change_id,),
+            ).fetchone()
+            held = holds.conn.execute("SELECT id FROM holds WHERE change_id = ? ORDER BY id LIMIT 1", (change_id,)).fetchone()
+            if row is None:
+                refusal = f"there is no change #{change_id}"
+            elif held is not None:
+                refusal = f"change #{change_id} belongs to hold #{held[0]}; use resolve {held[0]} to close both"
+            elif row[4] not in UNKNOWN:
+                refusal = f"change #{change_id} is {row[4]}; this needs it to be started or raised"
+            else:
+                sku, site, old_value, new_value, _, tool = row
+                close_change(holds.conn, change_id, UNKNOWN, status, holds.now, checked)
+                event, outcome = LINES[status]
+                audit.write(entry(
+                    at=holds.now, event=event, client=settings.client, agent=None, tool=tool,
+                    action="ChangeSafetyStock", effect="change",
+                    params={"sku": sku, "site": site, "old_value": old_value, "new_value": new_value},
+                    outcome=outcome, result=status, reason=checked, change_id=change_id, person=person,
+                ))
+    if refusal is not None:
+        raise HoldError(refusal)
+    return status
 
 
 class _Refused(Exception):
@@ -223,6 +269,24 @@ def summary(hold: Hold, now: datetime) -> str:
     return f"{line}  expires {_deadline(hold)}" if hold.status == "pending" else line
 
 
+def open_changes(holds: QueueTransaction) -> list[tuple[int, str, str, int, int, str]]:
+    """Started and raised changes that have no hold pointing at them."""
+    return holds.conn.execute(
+        "SELECT c.id, c.sku, c.site, c.old_value, c.new_value, c.status"
+        " FROM changes c"
+        " WHERE c.status IN ('started', 'raised')"
+        "   AND NOT EXISTS (SELECT 1 FROM holds h WHERE h.change_id = c.id)"
+        " ORDER BY c.id"
+    ).fetchall()
+
+
+def change_summary(row: tuple[int, str, str, int, int, str]) -> str:
+    change_id, sku, site, old_value, new_value, status = row
+    running = "may still be running; " if status == "started" else ""
+    return (f"change #{change_id}  {shown(status)}  {shown(str(sku))} at {shown(str(site))}"
+            f"  {shown(str(old_value))} to {shown(str(new_value))}  ({running}no hold; close with resolve-change)")
+
+
 def details(hold: Hold, now: datetime) -> list[str]:
     lines = [f"Hold #{hold.id}", f"Status: {hold.status}", *_field("Action", f"{hold.action} ({hold.effect})"),
              *_field("Client", hold.client), *_field("Agent", hold.agent), *_field("Tool", hold.tool),
@@ -273,30 +337,35 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--client", required=True, help="the client's settings file")
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     commands.add_parser("add-queue", help="add the hold queue to an existing change record")
-    commands.add_parser("list", help="the holds that are still open")
-    sub = {name: commands.add_parser(name) for name in ("show", "approve", "reject", "resolve")}
+    commands.add_parser("list", help="the holds that are still open, and changes without a hold")
+    sub = {name: commands.add_parser(name) for name in ("show", "approve", "reject", "resolve", "resolve-change")}
     for command in sub.values():
         command.add_argument("id", type=int)
-    for name in ("approve", "reject", "resolve"):
+    for name in ("approve", "reject", "resolve", "resolve-change"):
         sub[name].add_argument("--as", dest="person", required=True, help="your name, as on the approvers list")
     sub["reject"].add_argument("--reason", required=True)
-    verdict = sub["resolve"].add_mutually_exclusive_group(required=True)
-    verdict.add_argument("--applied", action="store_true", help="it went through")
-    verdict.add_argument("--not-applied", action="store_true", help="it did not")
-    sub["resolve"].add_argument("--note", required=True, help="what you checked")
+    for name in ("resolve", "resolve-change"):
+        verdict = sub[name].add_mutually_exclusive_group(required=True)
+        verdict.add_argument("--applied", action="store_true", help="it went through")
+        verdict.add_argument("--not-applied", action="store_true", help="it did not")
+        sub[name].add_argument("--note", required=True, help="what you checked")
     return parser
 
 
-def _run(options: argparse.Namespace, clock: Callable[[], datetime]) -> list[str]:
+def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> list[str]:
     settings = load_settings(options.client)
     if options.command == "add-queue":
         HoldQueue.create(settings.record_path)
         return [f"added the hold queue to {shown(str(settings.record_path))}"]
-    queue, audit, now = HoldQueue.open(settings.record_path), AuditLog.open(settings.audit_path), clock()
+    queue = HoldQueue.open(settings.record_path)
+    audit = AuditLog.open(settings.audit_path, clock_offset_days=settings.clock_offset_days)
+    now = (client_clock(settings) if clock is None else clock)()
     if options.command == "list":
         with queue.locked(now, audit) as holds:
             found = sorted(holds.open_holds(), key=list_order)
-        return [summary(hold, now) for hold in found] or ["no open holds"]
+            unheld = open_changes(holds)
+        lines = [summary(hold, now) for hold in found] + [change_summary(row) for row in unheld]
+        return lines or ["no open holds"]
     if options.command == "show":
         with queue.locked(now, audit) as holds:
             hold = holds.get(options.id)
@@ -308,12 +377,15 @@ def _run(options: argparse.Namespace, clock: Callable[[], datetime]) -> list[str
         hold = approve(*who, now)
     elif options.command == "reject":
         hold = reject(*who, options.reason, now)
-    else:
+    elif options.command == "resolve":
         hold = resolve(*who, options.applied, options.note, now)
+    else:
+        status = resolve_change(*who, options.applied, options.note, now)
+        return [f"change #{options.id} is now {status}"]
     return [f"hold #{hold.id} is now {hold.status}"]
 
 
-def main(argv: list[str] | None = None, clock: Callable[[], datetime] = lambda: datetime.now(timezone.utc)) -> int:
+def main(argv: list[str] | None = None, clock: Callable[[], datetime] | None = None) -> int:
     try:
         for line in _run(_parser().parse_args(argv), clock):
             print(line)

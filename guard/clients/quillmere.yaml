@@ -6,6 +6,8 @@ ordering_interval_days: 7          # protection window = lead time + this, round
 channel_interval_days: {QCOM: 1}   # Kish, day 02: quick commerce hubs are replenished daily
 run_length: calendar_month         # one ChangeSafetyStock per SKU and site in each run
 timezone: UTC                      # runs are counted on the guard's clock, in UTC
+synthetic_data: true               # made-up data from quillmere-brands/, so a fixed clock offset is allowed
+clock_offset_days: -362            # fixed shift back to the end of the data; 2026-12-28 reads 2025-12-31
 shelf_life_divisor: 3              # safety stock cover may not exceed a third of shelf life
 channel_space_days: {QCOM: 3, RETAIL: no_limit, ECOM: no_limit}   # days of cover the channel has space for
 max_data_age_days: 31              # older data than this blocks every change

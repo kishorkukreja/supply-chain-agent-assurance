@@ -65,6 +65,8 @@ def test_quillmere_settings_are_qcom_one_day_seven_elsewhere():
     settings = load_settings(QUILLMERE_SETTINGS)
     assert settings.interval_for("QCOM") == 1
     assert settings.interval_for("RETAIL") == settings.interval_for("ECOM") == 7
+    assert settings.synthetic_data is True
+    assert settings.clock_offset_days == -362
 
 
 def test_counts_with_qcom_at_one_day(quillmere):
@@ -99,8 +101,8 @@ def quillmere_context(data, tmp_path, now):
     settings = replace(load_settings(QUILLMERE_SETTINGS), record_path=tmp_path / "changes.sqlite",
                        audit_path=tmp_path / "audit.jsonl")
     return GuardContext(data, settings, ChangeRecord.create(settings.record_path), Clock(now),
-                        AuditLog.create(settings.audit_path), HoldQueue.create(settings.record_path),
-                        SupplierList(tmp_path / "suppliers.csv"))
+                        AuditLog.create(settings.audit_path, clock_offset_days=settings.clock_offset_days),
+                        HoldQueue.create(settings.record_path), SupplierList(tmp_path / "suppliers.csv"))
 
 
 def clashes(b):

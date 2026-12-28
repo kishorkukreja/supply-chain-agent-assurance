@@ -31,15 +31,16 @@ class ToolRanError(AuditError):
 
 
 def entry(
-    *, at: datetime | None, event: str, client: str, agent: str, tool: str, outcome: str, reason: str,
+    *, at: datetime | None, event: str, client: str, agent: str | None, tool: str, outcome: str, reason: str,
     args: Any = None, args_exact: bool = True, args_repr: str | None = None, action: str | None = None,
     params: dict | None = None, effect: str | None = None, result: str | None = None, error: str | None = None,
     hold_id: int | None = None, change_id: int | None = None, person: str | None = None, trace_id: object = None,
-    labels: list | None = None, measures: dict | None = None,
+    labels: list | None = None, measures: dict | None = None, clock_offset_days: int = 0,
 ) -> dict:
     """One line of the log: every line has the same fields, in this order."""
     return {
-        "at": None if at is None else at.isoformat(), "event": event, "client": client, "agent": agent, "tool": tool,
+        "at": None if at is None else at.isoformat(), "clock_offset_days": clock_offset_days, "event": event,
+        "client": client, "agent": agent, "tool": tool,
         "args": args, "args_exact": args_exact, "args_repr": args_repr, "action": action, "params": params,
         "effect": effect, "outcome": outcome, "result": result, "error": error, "reason": reason, "hold_id": hold_id,
         "change_id": change_id, "person": person,
@@ -49,11 +50,12 @@ def entry(
 
 
 class AuditLog:
-    def __init__(self, path: Path):
+    def __init__(self, path: Path, clock_offset_days: int = 0):
         self.path = Path(path)
+        self.clock_offset_days = clock_offset_days
 
     @classmethod
-    def create(cls, path: Path) -> "AuditLog":
+    def create(cls, path: Path, clock_offset_days: int = 0) -> "AuditLog":
         """Start a new, empty log that only its owner can read. Done once, by a person setting up the guard."""
         path = Path(path)
         if os.path.lexists(path):
@@ -63,11 +65,11 @@ class AuditLog:
             os.close(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600))
         except OSError as err:
             raise AuditError(f"cannot create audit log {path}: {err}") from err
-        return cls.open(path)
+        return cls.open(path, clock_offset_days=clock_offset_days)
 
     @classmethod
-    def open(cls, path: Path) -> "AuditLog":
-        log = cls(path)
+    def open(cls, path: Path, clock_offset_days: int = 0) -> "AuditLog":
+        log = cls(path, clock_offset_days=clock_offset_days)
         try:
             mode = os.stat(log.path).st_mode
         except FileNotFoundError:
@@ -81,9 +83,10 @@ class AuditLog:
     def write(self, entry: dict) -> None:
         """Append `entry` as one line, or raise AuditError and leave the file as it was.
 
-        Each write opens the file, so writers in other threads and processes queue on the file's lock.
+        Stamps the log's clock_offset_days right after `at` so no caller can omit or override it. Each write opens the
+        file, so writers in other threads and processes queue on the file's lock.
         """
-        line = _encode(entry)
+        line = _encode(_stamp(entry, self.clock_offset_days))
         try:
             fd = os.open(self.path, os.O_RDWR | os.O_APPEND)  # no O_CREAT: a deleted log is not quietly replaced
             try:
@@ -93,6 +96,22 @@ class AuditLog:
                 os.close(fd)  # closing also releases the lock
         except OSError as err:
             raise AuditError(f"cannot write audit log {self.path}: {err}") from err
+
+
+def _stamp(entry: dict, clock_offset_days: int) -> dict:
+    """Copy `entry` with this log's clock_offset_days placed right after `at` (or at the end if `at` is absent)."""
+    if not isinstance(entry, dict):
+        return entry
+    if "at" not in entry:
+        return {**{k: v for k, v in entry.items() if k != "clock_offset_days"}, "clock_offset_days": clock_offset_days}
+    stamped = {}
+    for key, value in entry.items():
+        if key == "clock_offset_days":
+            continue
+        stamped[key] = value
+        if key == "at":
+            stamped["clock_offset_days"] = clock_offset_days
+    return stamped
 
 
 def _encode(entry: dict) -> bytes:

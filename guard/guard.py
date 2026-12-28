@@ -375,6 +375,9 @@ class GuardContext:
         if Path(self.record.path).resolve() != Path(self.holds.path).resolve():
             raise ValueError(f"the change record {self.record.path} and the hold queue {self.holds.path} must be the "
                              "same file, so that one transaction covers both")
+        if self.audit.clock_offset_days != self.settings.clock_offset_days:
+            raise ValueError(f"the audit log uses clock_offset_days={self.audit.clock_offset_days}, which does not "
+                             f"match settings.clock_offset_days={self.settings.clock_offset_days}")
 
 
 @dataclass(frozen=True)
@@ -465,6 +468,10 @@ def guarded_call(
     elif isinstance(proposal, Held):
         decision = _hold(context, proposal, decision, trail, now)
     else:
+        if decision.allowed:
+            problem = _stores_problem(context)
+            if problem is not None:
+                decision = blocked(decision, problem)
         try:
             trail.write(decision, now)
         except AuditError as err:
@@ -480,6 +487,16 @@ def guarded_call(
         trail.write(line, read_clock(context)[0], event="outcome", change_id=change_id, **outcome)
 
     return decision, run_tool(tool_fn, copy.deepcopy(args), decision, record, write_outcome)
+
+
+def _stores_problem(context: GuardContext) -> str | None:
+    """None if the change record and hold queue can both be opened, else why a read is blocked."""
+    try:
+        ChangeRecord.open(context.record.path)
+        HoldQueue.open(context.holds.path)
+    except Exception as err:
+        return f"the change record or hold queue cannot be used, so the read is blocked: {err}"
+    return None
 
 
 Step = Callable[[QueueTransaction], tuple[Decision, int | None, str | None]]

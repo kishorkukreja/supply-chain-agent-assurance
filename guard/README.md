@@ -51,13 +51,15 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `holds.py` | The hold queue: a second table in the same SQLite file, its states and deadlines |
 | `suppliers.py` | The client's supplier list, read fresh each time, and the checks on a message's text |
 | `approved.py` | `run_approved`: checks an approved hold again and runs it once |
-| `approvals.py` | A person's command: list, show, approve, reject, resolve |
+| `approvals.py` | A person's command: list, show, approve, reject, resolve, resolve-change |
 | `audit.py` | The audit log: append-only JSON lines, one write at a time, on disk before the call goes on |
 | `exact.py` | The guard's own copy of a call's arguments, taken only if JSON holds them exactly |
 | `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values, both hold deadlines, label cut-offs), the approvers, and the paths of the change record and audit log |
 
 `guarded_call` needs a `GuardContext` (planning data, settings, change record, clock, audit log, hold queue,
-supplier list). Without one every call is blocked, reads included, because it could not be logged. Purchase orders,
+supplier list). Without one every call is blocked, reads included, because it could not be logged. An allowed read
+also checks that the change record and hold queue can be opened; if either cannot, the read is blocked, logged and
+not run. Purchase orders,
 production slots, reorder points and every other change or delete are blocked until they have limits of their own.
 Rules listed under `not_enforced` in `actions.yaml` are not checked yet.
 
@@ -71,7 +73,7 @@ commit. So the run's total in group 8 is read in the same transaction that reser
 queue and a change record that are two different files. Anything that fails inside rolls back, blocks and is logged.
 
 A change whose process died, or whose tool raised, blocks its SKU and site until a person checks the planning
-system and calls `ChangeRecord.resolve(change_id, applied, note, now)`, or, for a change that came from a hold,
+system and runs `python -m guard.approvals ... resolve-change`, or, for a change that came from a hold,
 `python -m guard.approvals ... resolve`, which closes both. Only `not_applied` frees the run.
 Create the record once with `ChangeRecord.create(path)`; the guard refuses a missing or corrupt record rather
 than starting a new one. Record files are git-ignored.
@@ -81,9 +83,10 @@ than starting a new one. Record files are git-ignored.
 Every `guarded_call` writes its decision to the audit log before any tool runs, whatever the verdict. If the line
 cannot be written, the tool does not run and the call is blocked.
 
-Create the log once with `AuditLog.create(path)` and open it with `AuditLog.open(path)`. The guard refuses a missing
-log or one that is not a regular file, and never starts a new one by itself. The path is `audit_path` in the client's
-settings, read like `record_path`. The two must be different files. `*-audit.jsonl` and `guard/records/` are
+Create the log once with `AuditLog.create(path)` and open it with `AuditLog.open(path, clock_offset_days=...)`.
+The guard refuses a missing log or one that is not a regular file, and never starts a new one by itself. It also
+refuses an audit log whose `clock_offset_days` differs from the client's settings. The path is `audit_path` in the
+client's settings, read like `record_path`. The two must be different files. `*-audit.jsonl` and `guard/records/` are
 git-ignored.
 
 One JSON object per line, ASCII only. Every field is on every line:
@@ -91,6 +94,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 | Field | Holds |
 |---|---|
 | `at` | The guard's clock in UTC, ISO 8601. Null if the clock could not be used |
+| `clock_offset_days` | The fixed shift in days stamped by the audit log itself (0 unless synthetic data shifts the clock). An entry cannot override it |
 | `event` | `decision`, or `outcome` once the tool has run. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved` |
 | `client`, `agent` | From the settings and the mapping. A line about a hold carries the hold's client, agent, tool, arguments, action and parameters. The one exception is another agent or client asking to run it: that `run` line carries the caller's own, with no action or parameters, and the reason names the owner |
 | `tool` | The tool name the caller used. A name that is not a string is written as its `repr` |
@@ -249,18 +253,24 @@ python -m guard.approvals --client ... show 3
 python -m guard.approvals --client ... approve 3 --as demo-planner-1
 python -m guard.approvals --client ... reject 3 --as demo-planner-1 --reason "wrong week"
 python -m guard.approvals --client ... resolve 3 --as demo-planner-1 --applied --note "found in the sent folder"
+python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --not-applied --note "not in the system"
 ```
 
 - `list` shows the pending, approved, running and raised holds: supplier messages first, then safety stock changes by
   their most urgent hold label, then value moved (largest first), then ID. Each open one shows how long it has waited
-  since it was made (for example `waited 3 days 4 hours`), and an approved one when the approval runs out.
+  since it was made (for example `waited 3 days 4 hours`), and an approved one when the approval runs out. After the
+  holds, `list` also shows any `started` or `raised` safety stock changes that have no hold, and says that
+  `resolve-change` closes them (a `started` one may still be running).
 - `show` prints every label with its reason and numbers. For a change it also prints the SKU, site, current and new
   level and value moved; for a message the recipient, the contact and the exact subject and body. Every
   character that is not printable, and the printable ones that show as nothing, appears as an escape such as
   `\u202e`, and a backslash appears as `\\`. Lines of other people's text start with `  | `, or `  + ` where a long
   line was wrapped, so a message cannot pass for the command's own output.
-- `approve`, `reject` and `resolve` need a name from `approvers`. The agent that asked is refused even if listed,
-  whatever the case or width of the letters. `reject` also withdraws an approval that has not run.
+- `approve`, `reject`, `resolve` and `resolve-change` need a name from `approvers`. The agent that asked is refused
+  even if listed, whatever the case or width of the letters. `reject` also withdraws an approval that has not run.
+  `resolve-change` closes a `started` or `raised` change with no hold, and writes the `resolved` audit line in the
+  same transaction. If a hold points at that change, use `resolve` on the hold instead.
+- `approvals` and the guard both read `client_clock(settings)` so an approval lasts the same time on both.
 - Errors go to stderr with exit code 1.
 
 **Settings** (required):
@@ -271,6 +281,8 @@ python -m guard.approvals --client ... resolve 3 --as demo-planner-1 --applied -
 | `hold_expires_after_hours` | `never` | How long a pending hold waits. Whole number from 1 to 8760, or `never` |
 | `approval_valid_hours` | 24 | How long an approval lasts. Whole number from 1 to 8760; `never` is refused |
 | `label_cutoffs` | see the group table | Every cut-off is required and checked, and an unknown key is refused |
+| `synthetic_data` | `true` | Optional, default `false`. Must be `true` or `false` |
+| `clock_offset_days` | `-362` | Optional, default `0`. Whole number within 3660 days either way. Non-zero only when `synthetic_data` is `true`. Fixed shift for `client_clock(settings)` so Quillmere's 2025 data stays testable without disabling the data age rule |
 
 **Limits.**
 

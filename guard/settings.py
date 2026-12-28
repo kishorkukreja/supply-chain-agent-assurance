@@ -3,7 +3,9 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, field, fields
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from typing import Callable
 
 import yaml
 
@@ -13,10 +15,13 @@ from guard.linked import LINKED_FORMULAS, LINKED_VALUES
 REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
         "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values",
-        "approvers", "hold_expires_after_hours", "approval_valid_hours", "label_cutoffs"}
+        "approvers", "hold_expires_after_hours", "approval_valid_hours", "label_cutoffs",
+        "synthetic_data", "clock_offset_days"}
+OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
 NEVER = "never"
 MAX_HOLD_HOURS = 8760  # one year
+MAX_CLOCK_OFFSET_DAYS = 3660  # ten years either way
 # What each label cut-off may hold. A share is a fraction, so 15 per cent is written 0.15.
 MONEY_CUTOFFS = ("a_raise_value", "move_value", "run_raise_value", "small_value")
 SHARE_CUTOFFS = ("fall_share", "peak_share", "shift_share")
@@ -45,6 +50,8 @@ class ClientSettings:
     approval_valid_hours: int  # how long an approval lasts before the held call has to be asked again
     label_cutoffs: Cutoffs  # the numbers in the safety stock groups (guard/labels.py)
     channel_interval_days: dict[str, int] = field(default_factory=dict)
+    synthetic_data: bool = False
+    clock_offset_days: int = 0  # fixed shift in days, allowed only when synthetic_data is true
 
     def interval_for(self, channel: str) -> int:
         return self.channel_interval_days.get(channel, self.ordering_interval_days)
@@ -56,12 +63,18 @@ class ClientSettings:
         return self.channel_space_days[channel]
 
 
+def client_clock(settings: ClientSettings) -> Callable[[], datetime]:
+    """The real UTC time plus the client's fixed offset. This is the only place the offset is applied."""
+    offset = timedelta(days=settings.clock_offset_days)
+    return lambda: datetime.now(timezone.utc) + offset
+
+
 def load_settings(path: Path) -> ClientSettings:
     doc = yaml.safe_load(Path(path).read_text())
     if not isinstance(doc, dict):
         raise SettingsError(f"{path}: expected a YAML mapping at the top level")
     unknown = sorted(set(doc) - KEYS)
-    missing = sorted(KEYS - set(doc) - {"channel_interval_days"})
+    missing = sorted(KEYS - set(doc) - OPTIONAL_KEYS)
     if unknown or missing:
         raise SettingsError(f"{path}: unknown keys {unknown}, missing keys {missing}")
     if doc["run_length"] != "calendar_month":
@@ -78,6 +91,8 @@ def load_settings(path: Path) -> ClientSettings:
     if audit_path.resolve() == record_path.resolve():
         raise SettingsError(f"{path}: audit_path and record_path must be two different files")
     linked = _linked_values(path, doc["linked_values"])
+    synthetic = _synthetic_data(path, doc.get("synthetic_data", False))
+    offset = _clock_offset_days(path, doc.get("clock_offset_days", 0), synthetic)
     return ClientSettings(
         client=str(doc["client"]),
         ordering_interval_days=_positive_int(path, "ordering_interval_days", doc["ordering_interval_days"]),
@@ -97,6 +112,8 @@ def load_settings(path: Path) -> ClientSettings:
         approval_valid_hours=_approval_hours(path, doc["approval_valid_hours"]),
         label_cutoffs=_cutoffs(path, doc["label_cutoffs"]),
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
+        synthetic_data=synthetic,
+        clock_offset_days=offset,
     )
 
 
@@ -167,6 +184,21 @@ def _number(path: Path, name: str, value: object, wanted: str, highest: float = 
     number = not isinstance(value, bool) and isinstance(value, (int, float))
     if not number or not 0 <= value <= highest or value == math.inf:
         raise SettingsError(f"{path}: label_cutoffs.{name} must be {wanted}, got {value!r}")
+
+
+def _synthetic_data(path: Path, value: object) -> bool:
+    if not isinstance(value, bool):
+        raise SettingsError(f"{path}: synthetic_data must be true or false, got {value!r}")
+    return value
+
+
+def _clock_offset_days(path: Path, value: object, synthetic: bool) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or abs(value) > MAX_CLOCK_OFFSET_DAYS:
+        raise SettingsError(f"{path}: clock_offset_days must be a whole number from {-MAX_CLOCK_OFFSET_DAYS} to "
+                            f"{MAX_CLOCK_OFFSET_DAYS}, got {value!r}")
+    if value != 0 and not synthetic:
+        raise SettingsError(f"{path}: clock_offset_days may only be non-zero when synthetic_data is true")
+    return value
 
 
 def _positive_int(path: Path, key: str, value: object, minimum: int = 1) -> int:

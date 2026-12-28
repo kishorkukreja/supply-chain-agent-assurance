@@ -28,8 +28,8 @@ from guard.tests.message_helpers import (
 )
 
 CONTACT = "planning@sup1.example"
-FIELDS = ["at", "event", "client", "agent", "tool", "args", "args_exact", "args_repr", "action", "params", "effect",
-          "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id",
+FIELDS = ["at", "clock_offset_days", "event", "client", "agent", "tool", "args", "args_exact", "args_repr", "action",
+          "params", "effect", "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id",
           "labels", "measures"]
 
 
@@ -595,7 +595,8 @@ def test_reject_and_resolve_need_words(desk, text):
 def about(desk, **changes) -> dict:
     """The whole line expected for hold #1 of the usual message."""
     return {
-        "at": DEC_2026.isoformat(), "event": "decision", "client": "test-client", "agent": AGENT, "tool": TOOL,
+        "at": DEC_2026.isoformat(), "clock_offset_days": 0, "event": "decision", "client": "test-client", "agent": AGENT,
+        "tool": TOOL,
         "args": message(), "args_exact": True, "args_repr": None, "action": "MessageSupplier",
         "params": {"supplier_id": "SUP1", "subject": message()["subject"], "body": message()["body"]}, "effect": "send",
         "outcome": "allow", "result": None, "error": None, "reason": None, "hold_id": 1, "change_id": None,

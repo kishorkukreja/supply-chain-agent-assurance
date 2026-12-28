@@ -32,8 +32,8 @@ from guard.tests.helpers import (
     propose,
 )
 
-FIELDS = ["at", "event", "client", "agent", "tool", "args", "args_exact", "args_repr", "action", "params", "effect",
-          "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id",
+FIELDS = ["at", "clock_offset_days", "event", "client", "agent", "tool", "args", "args_exact", "args_repr", "action",
+          "params", "effect", "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id",
           "labels", "measures"]
 AT = "2026-12-23T09:00:00+00:00"
 READ_ARGS = {"sku": SKU, "site": SITE}
@@ -60,7 +60,8 @@ def mapping_of(tmp_path, tools: str):
 def line_for(decision, call_args, **changes) -> dict:
     """The whole line expected for a call: every field, with the nulls a plain decision line has."""
     return {
-        "at": AT, "event": "decision", "client": "test-client", "agent": MAPPING.agent, "tool": decision.tool,
+        "at": AT, "clock_offset_days": 0, "event": "decision", "client": "test-client", "agent": MAPPING.agent,
+        "tool": decision.tool,
         "args": call_args, "args_exact": True, "args_repr": None, "action": decision.action, "params": decision.params,
         "effect": None if decision.effect is None else decision.effect.value, "outcome": decision.outcome.value,
         "result": None, "error": None, "reason": decision.reason, "hold_id": None, "change_id": None, "person": None,
@@ -593,7 +594,10 @@ def test_each_entry_is_one_ascii_line(tmp_path):
     log.write({"n": 2})
     raw = log.path.read_bytes()
     assert raw.isascii() and raw.count(b"\n") == 2 and raw.endswith(b"\n")
-    assert [json.loads(line) for line in raw.splitlines()] == [{"body": "naïve\nsecond \U0001F600", "n": 1}, {"n": 2}]
+    assert [json.loads(line) for line in raw.splitlines()] == [
+        {"body": "naïve\nsecond \U0001F600", "n": 1, "clock_offset_days": 0},
+        {"n": 2, "clock_offset_days": 0},
+    ]
 
 
 def circular():
@@ -617,7 +621,9 @@ def test_torn_last_line_does_not_swallow_the_next(tmp_path):
     log.path.write_bytes(b'{"n": 1}\n{"n": 2, "to')
     log.write({"n": 3})
     log.write({"n": 4})
-    assert log.path.read_bytes() == b'{"n": 1}\n{"n": 2, "to\n{"n": 3}\n{"n": 4}\n'
+    assert log.path.read_bytes() == (
+        b'{"n": 1}\n{"n": 2, "to\n{"n": 3, "clock_offset_days": 0}\n{"n": 4, "clock_offset_days": 0}\n'
+    )
 
 
 def short_write(monkeypatch):
@@ -654,7 +660,7 @@ def test_write_is_on_disk_before_it_returns(tmp_path, monkeypatch):
 
     monkeypatch.setattr("guard.audit.os.fsync", spy)
     log.write({"n": 1})
-    assert synced == [b'{"n": 1}\n']
+    assert synced == [b'{"n": 1, "clock_offset_days": 0}\n']
 
 
 def test_a_log_swapped_for_a_pipe_is_refused_not_waited_on(tmp_path):
@@ -688,7 +694,7 @@ def test_write_waits_for_the_lock(tmp_path):
     finally:
         os.close(holder)
     writer.join(10)
-    assert log.path.read_bytes() == b'{"n": 1}\n'
+    assert log.path.read_bytes() == b'{"n": 1, "clock_offset_days": 0}\n'
 
 
 # --- Writers in separate processes ----------------------------------------------------------------------------------
@@ -798,4 +804,87 @@ def test_audit_path_may_not_be_the_record(tmp_path, same):
 def test_quillmere_audit_log_is_git_ignored():
     path = load_settings(REPO_DIR / "guard" / "clients" / "quillmere.yaml").audit_path
     assert path == REPO_DIR / "guard" / "records" / "quillmere-audit.jsonl"
+
+
+# --- Day 06: clock_offset_days stamping, mismatch, and read store checks --------------------------------------------
+
+
+def test_entry_cannot_override_clock_offset_days(tmp_path):
+    log = AuditLog.create(tmp_path / "audit.jsonl", clock_offset_days=-362)
+    log.write({"at": AT, "clock_offset_days": 999, "event": "decision"})
+    log.write({"clock_offset_days": 999, "at": AT, "event": "outcome"})
+    log.write({"event": "other", "clock_offset_days": 999})
+    lines = [json.loads(line) for line in log.path.read_text(encoding="ascii").splitlines()]
+    assert lines == [
+        {"at": AT, "clock_offset_days": -362, "event": "decision"},
+        {"at": AT, "clock_offset_days": -362, "event": "outcome"},
+        {"event": "other", "clock_offset_days": -362},
+    ]
+    assert list(lines[0]) == ["at", "clock_offset_days", "event"]
+    assert list(lines[1]) == ["at", "clock_offset_days", "event"]
+
+
+def test_context_refuses_mismatched_audit_log_offset(tmp_path):
+    from dataclasses import replace as dc_replace
+    from guard.guard import GuardContext
+    ctx = context(tmp_path)
+    bad_audit = AuditLog.open(ctx.audit.path, clock_offset_days=-1)
+    with pytest.raises(ValueError, match="clock_offset_days"):
+        GuardContext(ctx.data, ctx.settings, ctx.record, ctx.clock, bad_audit, ctx.holds, ctx.suppliers)
+    bad_settings = dc_replace(ctx.settings, synthetic_data=True, clock_offset_days=-1)
+    with pytest.raises(ValueError, match="clock_offset_days"):
+        GuardContext(ctx.data, bad_settings, ctx.record, ctx.clock, ctx.audit, ctx.holds, ctx.suppliers)
+
+
+def test_clock_offset_is_on_held_approved_and_resolved_lines(tmp_path):
+    from dataclasses import replace as dc_replace
+    from guard.approvals import approve, resolve
+    from guard.approved import run_approved
+    from guard.guard import GuardContext
+    from guard.tests.message_helpers import TOOL, message, message_mapping
+    base = context(tmp_path)
+    shifted = dc_replace(base.settings, synthetic_data=True, clock_offset_days=-362)
+    audit = AuditLog.open(base.audit.path, clock_offset_days=-362)
+    ctx = GuardContext(base.data, shifted, base.record, base.clock, audit, base.holds, base.suppliers)
+    mapping = message_mapping(tmp_path)
+    held, _ = guarded_call(mapping, TOOL, message(), FakeTool(), ctx)
+    assert held.outcome is Outcome.HOLD
+    approve(ctx.settings, ctx.holds, ctx.audit, held.hold_id, ctx.settings.approvers[0], ctx.clock())
+    with pytest.raises(TimeoutError):
+        run_approved(mapping, held.hold_id, TOOL, message(), FakeTool(error=TimeoutError()), ctx)
+    resolve(ctx.settings, ctx.holds, ctx.audit, held.hold_id, ctx.settings.approvers[0], False, "not sent", ctx.clock())
+    lines = audit_lines(ctx)
+    assert [line["event"] for line in lines] == ["decision", "approved", "run", "outcome", "resolved"]
+    assert all(line["clock_offset_days"] == -362 for line in lines)
+    assert all(list(line) == FIELDS for line in lines)
+
+
+@pytest.mark.parametrize("how, words", [
+    ("missing", "missing"),
+    ("corrupt", "unreadable"),
+    ("bad_schema", "schema version"),
+    ("no_queue", "no hold queue"),
+])
+def test_read_blocked_when_record_or_queue_unusable(ctx, how, words):
+    if how == "missing":
+        ctx.record.path.unlink()
+    elif how == "corrupt":
+        ctx.record.path.write_bytes(b"not a sqlite database" * 100)
+    elif how == "bad_schema":
+        with sqlite3.connect(ctx.record.path) as conn:
+            conn.execute("ALTER TABLE changes ADD COLUMN extra TEXT")
+    else:
+        with sqlite3.connect(ctx.record.path) as conn:
+            conn.execute("DROP TABLE holds")
+            conn.execute("DELETE FROM meta WHERE key = 'holds_schema_version'")
+    decision, result, tool = read(ctx)
+    assert decision.outcome is Outcome.BLOCK and result is None and tool.calls == []
+    assert words in decision.reason
+    assert_only_line(ctx, decision, READ_ARGS, action="ReadData", effect="read", outcome="block")
+
+
+def test_read_runs_when_record_and_queue_are_healthy(ctx):
+    decision, result, tool = read(ctx)
+    assert decision.allowed and result == "ran" and len(tool.calls) == 1
+    assert [line["event"] for line in audit_lines(ctx)] == ["decision", "outcome"]
     assert "*-audit.jsonl" in (REPO_DIR / ".gitignore").read_text().splitlines()

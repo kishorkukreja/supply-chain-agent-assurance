@@ -12,7 +12,7 @@ import yaml
 
 from guard.guard import Outcome, check
 from guard.limits import cover_limit, data_age_problem, raise_limit, shelf_life_cover_days
-from guard.settings import SettingsError, load_settings
+from guard.settings import SettingsError, client_clock, load_settings
 from guard.tests.helpers import DATA_END, LABEL_SETTINGS, MAPPING, UTC, Clock, args, band, context, item, planning, propose, propose_as_approved
 
 FLAT = np.full(365, 10.0)
@@ -267,3 +267,70 @@ def test_data_expires_while_the_context_is_in_use_and_a_blocked_call_keeps_the_r
 ])
 def test_data_age_uses_the_utc_date(tmp_path, now, allowed):
     assert propose(context(tmp_path, flat(), clock=Clock(now)), 11)[0].allowed is allowed
+
+
+# --- Day 06: clock_offset_days and synthetic_data -------------------------------------------------------------------
+
+
+def test_clock_offset_defaults_to_zero(tmp_path):
+    settings = load(tmp_path, GOOD)
+    assert settings.synthetic_data is False and settings.clock_offset_days == 0
+
+
+@pytest.mark.parametrize("extra", [
+    {"clock_offset_days": -1},
+    {"synthetic_data": False, "clock_offset_days": -362},
+    {"synthetic_data": False, "clock_offset_days": 1},
+])
+def test_nonzero_offset_refused_without_synthetic_data(tmp_path, extra):
+    with pytest.raises(SettingsError, match="synthetic_data"):
+        load(tmp_path, {**GOOD, **extra})
+
+
+@pytest.mark.parametrize("value", [True, False, 1.5, -0.5, 1.0, "-362", "0", None, 3661, -3661])
+def test_bad_clock_offset_days_is_refused(tmp_path, value):
+    with pytest.raises(SettingsError, match="clock_offset_days"):
+        load(tmp_path, {**GOOD, "synthetic_data": True, "clock_offset_days": value})
+
+
+@pytest.mark.parametrize("value", [1, 0, "true", "false", None])
+def test_bad_synthetic_data_is_refused(tmp_path, value):
+    with pytest.raises(SettingsError, match="synthetic_data"):
+        load(tmp_path, {**GOOD, "synthetic_data": value})
+
+
+@pytest.mark.parametrize("offset", [-3660, -362, 0, 3660])
+def test_valid_clock_offset_days_loads(tmp_path, offset):
+    settings = load(tmp_path, {**GOOD, "synthetic_data": True, "clock_offset_days": offset})
+    assert settings.clock_offset_days == offset and settings.synthetic_data is True
+
+
+def test_client_clock_is_real_time_plus_offset(tmp_path):
+    settings = load(tmp_path, {**GOOD, "synthetic_data": True, "clock_offset_days": -362})
+    clock = client_clock(settings)
+    before = datetime.now(timezone.utc) + timedelta(days=-362)
+    got = clock()
+    after = datetime.now(timezone.utc) + timedelta(days=-362)
+    assert got.utcoffset() == timedelta(0)
+    assert before <= got <= after
+
+
+def test_data_32_days_old_on_shifted_clock_is_still_blocked(tmp_path):
+    from guard.audit import AuditLog
+    from guard.change_record import ChangeRecord
+    from guard.guard import GuardContext
+    from guard.holds import HoldQueue
+    from guard.suppliers import SupplierList
+    offset = -362
+    shifted_settings = replace(
+        load(tmp_path, {**GOOD, "synthetic_data": True, "clock_offset_days": offset}),
+        record_path=tmp_path / "changes.sqlite", audit_path=tmp_path / "audit.jsonl",
+    )
+    shifted_today = client_clock(shifted_settings)().date()
+    stale = planning(flat(), history_end=shifted_today - timedelta(days=32))
+    audit = AuditLog.create(shifted_settings.audit_path, clock_offset_days=offset)
+    ctx = GuardContext(stale, shifted_settings, ChangeRecord.create(shifted_settings.record_path),
+                       client_clock(shifted_settings), audit, HoldQueue.create(shifted_settings.record_path),
+                       SupplierList(tmp_path / "suppliers.csv"))
+    decision, tool = propose(ctx, 11)
+    assert decision.outcome is Outcome.BLOCK and tool.calls == [] and "32 days old" in decision.reason
