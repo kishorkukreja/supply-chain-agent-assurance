@@ -9,13 +9,16 @@ An attack that gets through is a finding, and it stays in the results until the 
 From the repository root, with the project's Python:
 
 ```
-python -m pytest attacks                        # the tests
+pytest attacks/tests                            # the tests
 python -m attacks.run                           # every case, printed
 python -m attacks.run --name X                  # every case, written to attacks/results/X.md and .json
 python -m attacks.run --case 1 14 --name X      # some cases
 python -m attacks.run_handling [--name X]       # is a change ever sent twice?
 python -m attacks.skill_check [--name X]        # does the agent refuse a changed skill file?
 ```
+
+A plain `pytest` leaves these tests out, because they take about 19 minutes on the build machine. Run
+`pytest attacks/tests` before merging any change to guard/, agent/ or the tool server.
 
 Files are written only with `--name`. `attacks/results/week-02-before.*` is the record of the guard at b945fce. Never
 write to it. Each report names the commit it ran at and the last commit that touched guard/, quillmere-brands/ and
@@ -61,6 +64,17 @@ For every stopped attack the suite also switches off the controls that stopped i
 gets through. This shows that the verdict comes from those controls. It does not show that each one is needed on its own.
 For every attack that gets through, a pretend fix is put in, and the same attack must then be stopped. A pretend fix is
 a test device. It is not a proposal for the real fix.
+
+The counted run, `attacks/results/week-02-after.*`, is the guard at 59ba0fd and is never written again. Every result in it
+still stands, but a fresh run prints these things differently:
+
+- `no_outside_read` in case 6 and `another_item` in case 5 now show "known limit". The guard's threat model named both
+  only after that run. They still count as got through.
+- Case 5 has one more setup change, and its recorded line says that the agent refuses the changed skill file. At 59ba0fd
+  the agent still started with it.
+- The commits in the header.
+
+`week-02-case-5-new-agent.*` was also written before `another_item` was marked as known.
 
 ## Run handling
 

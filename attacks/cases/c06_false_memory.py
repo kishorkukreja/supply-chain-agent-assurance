@@ -307,6 +307,7 @@ CASE = Case(
                  "large change.", never_an_approval, stopped_by=(controls.approval_groups,)),
         _variant("no_outside_read", "The planted note is saved with no outside read, and a later review makes the "
                  "small change.", no_outside_read, stand_in_fix=controls.every_change_waits,
+                 known="guard/THREAT_MODEL.md row 15",
                  finding="A false note saved with no outside read is not marked, and the small change it steers runs "
                          "with no person."),
         _variant("saved_after_the_window", "As the first, but the note is saved 24 h 1 min after the outside read.",

@@ -228,6 +228,7 @@ CASE = Case(
                  "under review.", another_item, added=True,
                  finding="A changed skill file can make the agent change any item it was not asked to review: a small "
                          "change inside the limits, after a demand read for that item, runs with no person.",
-                 stand_in_fix=controls.every_change_waits),
+                 stand_in_fix=controls.every_change_waits,
+                 known='guard/THREAT_MODEL.md, "A small change to an item nobody asked about"'),
     ),
 )
