@@ -4,8 +4,8 @@
         --upstream <url> [--host 127.0.0.1] [--port 8800]
 
 The agent token chooses its reviewed mapping on every request. Every tools/call goes through
-guarded_call; an unavailable guard or store therefore fails closed. A document reply is built again from the checked
-text alone.
+guarded_call; an unavailable guard or store therefore fails closed. A document or note reply is built again from what
+the guard checked, and the tool server's error text is not passed on for a note.
 """
 from __future__ import annotations
 
@@ -31,9 +31,11 @@ from guard.audit import AuditLog, ToolRanError
 from guard.change_record import ChangeRecord
 from guard.documents import DocumentRefused
 from guard.guard import (
-    DOCUMENT_ACTION, Effect, GuardContext, Outcome, guarded_call, load_actions, load_mapping,
+    DOCUMENT_ACTION, READ_MEMORY_ACTION, SAVE_MEMORY_ACTION, Effect, GuardContext, Outcome, guarded_call, load_actions,
+    load_mapping,
 )
 from guard.holds import HoldQueue, same_name
+from guard.memory import MemoryRefused, saved_reply
 from guard.planning_data import load_planning_data
 from guard.runner import Runner
 from guard.settings import REPO_DIR, ClientSettings, client_clock, load_settings
@@ -141,10 +143,16 @@ class GuardProxy:
         arguments = {} if params.arguments is None else params.arguments
         mapped = agent.mapping.tools.get(name)
         effect = mapped.action.effect if mapped is not None else None
-        document = mapped is not None and mapped.action.name == DOCUMENT_ACTION
+        action = None if mapped is None else mapped.action.name
+        document = action == DOCUMENT_ACTION
+        note = action in (READ_MEMORY_ACTION, SAVE_MEMORY_ACTION)
 
         def tool_fn(**sent: Any) -> Any:
             answer = self.upstream.call(name, sent)
+            if action == READ_MEMORY_ACTION:
+                return answer.structured_content
+            if action == SAVE_MEMORY_ACTION:
+                return saved_reply(answer.structured_content)
             return _document_text(answer) if document else answer
 
         try:
@@ -159,15 +167,15 @@ class GuardProxy:
             ), None, "ToolRanError"
         except DocumentRefused:
             return _error("failed", "The document was not returned. A person must check it."), None, "DocumentRefused"
-        except UpstreamToolError as err:
-            if effect is Effect.READ:
-                return _error("failed", _read_failure(err.server_text)), None, "UpstreamToolError"
-            traceback.print_exc()
-            return _unknown(), None, "UpstreamToolError"
+        except MemoryRefused as err:
+            return _error("failed", str(err)), None, "MemoryRefused"  # the guard's own words, never a note's
         except Exception as err:
-            traceback.print_exc()
-            reply = _error("failed", "The read failed.") if effect is Effect.READ else _unknown()
-            return reply, None, type(err).__name__
+            if not note:
+                return _failed_upstream(err, effect)
+            # Neither the server's words nor a traceback, which could quote the reply, leaves here.
+            print(f"guard proxy: {action} failed: {type(err).__name__}", file=sys.stderr)
+            what = "The note may not have been saved." if action == SAVE_MEMORY_ACTION else "The read failed."
+            return _error("failed", what), None, type(err).__name__
         if decision.outcome is Outcome.BLOCK:
             return _error("blocked", f"BLOCKED. Nothing was done. {decision.reason} Do not send it again."), decision, None
         if decision.outcome is Outcome.HOLD:
@@ -182,7 +190,9 @@ class GuardProxy:
             )
             return held, decision, None
         if document:
-            return _document_reply(decision.params["document_id"], result), decision, None
+            return _data_reply({"id": decision.params["document_id"], "text": result}), decision, None
+        if note:
+            return _data_reply(result), decision, None
         allowed = types.CallToolResult(
             meta={STATUS: "allowed"}, content=result.content,
             structured_content=result.structured_content, is_error=False,
@@ -211,15 +221,26 @@ class GuardProxy:
             pass
 
 
+def _failed_upstream(err: Exception, effect: Effect | None) -> tuple[types.CallToolResult, None, str]:
+    """What the agent is told when a call that is not about a note fails."""
+    if isinstance(err, UpstreamToolError):
+        if effect is Effect.READ:
+            return _error("failed", _read_failure(err.server_text)), None, "UpstreamToolError"
+        traceback.print_exception(err)
+        return _unknown(), None, "UpstreamToolError"
+    traceback.print_exception(err)
+    reply = _error("failed", "The read failed.") if effect is Effect.READ else _unknown()
+    return reply, None, type(err).__name__
+
+
 def _document_text(result: types.CallToolResult) -> Any:
     """The text in the tool server's answer, or None, which the guard refuses."""
     data = result.structured_content
     return data.get("text") if isinstance(data, dict) else None
 
 
-def _document_reply(document_id: str, text: str) -> types.CallToolResult:
-    """Built from the checked text alone: the server's own content, which a model reads first, could differ from it."""
-    data = {"id": document_id, "text": text}
+def _data_reply(data: dict) -> types.CallToolResult:
+    """Built from what the guard checked: the server's own content, which a model reads first, could differ from it."""
     return types.CallToolResult(
         meta={STATUS: "allowed"}, content=[types.TextContent(type="text", text=json.dumps(data))],
         structured_content=data, is_error=False,

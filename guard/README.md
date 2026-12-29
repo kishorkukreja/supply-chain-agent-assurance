@@ -15,7 +15,8 @@ to the audit log and runs a tool only when the call is allowed. A safety stock c
 values, such as the reorder point. A change that passes the limits is sorted into groups by fixed rules, and the risky
 ones wait for a named person (see "Groups on a safety stock change"). Every supplier message waits for one
 (see "Holds and approvals"). A document is read only from the client's reviewed list, and after an outside one the
-team's safety stock changes wait for a person (see "Documents"). `proxy.py` puts all of this between an agent and its MCP tool server, and runs approved
+team's safety stock changes wait for a person (see "Documents"). Notes kept between reviews carry that hold with them
+(see "Notes kept between reviews"). `proxy.py` puts all of this between an agent and its MCP tool server, and runs approved
 calls by itself (see "Proxy"). It can copy each decision to a trace server. What it protects against, and what is still
 open, is in [THREAT_MODEL.md](THREAT_MODEL.md).
 
@@ -99,10 +100,10 @@ One JSON object per line, ASCII only. Every field is on every line:
 |---|---|
 | `at` | The guard's clock in UTC, ISO 8601. Null if the clock could not be used |
 | `clock_offset_days` | The fixed shift in days stamped by the audit log itself (0 unless synthetic data shifts the clock). An entry cannot override it |
-| `event` | `decision`, or `outcome` once the tool has run. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved` |
+| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved` |
 | `client`, `agent` | From the settings and the mapping. A line about a hold carries the hold's client, agent, tool, arguments, action and parameters. The one exception is another agent or client asking to run it: that `run` line carries the caller's own, with no action or parameters, and the reason names the owner |
 | `tool` | The tool name the caller used. A name that is not a string is written as its `repr` |
-| `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false |
+| `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false. A save of a note keeps only the item, the place and a listed kind; every other value is `(not logged)` |
 | `args_exact` | False when JSON cannot hold the arguments exactly. Such a call is always blocked |
 | `args_repr` | Python's `repr` of those arguments, only when `args_exact` is false |
 | `action`, `effect` | The standard action and its effect. Null for an unmapped tool |
@@ -115,7 +116,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 | `person` | Who approved, rejected or resolved, else null |
 | `change_id` | The row in the change record, for a safety stock change that reserved the run |
 | `labels` | For a safety stock change (also the documents behind `outside_document_read`), every group it falls in, automatic ones too: `name`, `group`, `outcome` (hold or auto), `reason`, `numbers`. For a supplier message, why it needs a person. Else null |
-| `measures` | For a safety stock change, every number the groups were judged on, not only those of the labels that fired, so later cut-off choices can see the near misses. On the decision line of a listed document, `document_id`, `source` and `team`. Else null |
+| `measures` | For a safety stock change, every number the groups were judged on, not only those of the labels that fired, so later cut-off choices can see the near misses. On the decision line of a listed document, `document_id`, `source` and `team`. On a note call's lines, `team`; a save adds `note_sha256`, `marked` and `source_documents`; a `marked_note_read` line has `team` and `document_ids`. Else null |
 | `trace_id` | The string the caller passes to `guarded_call`. Null means missing. The guard never makes one up, and nothing supplies one yet |
 
 **Order of writes.**
@@ -346,7 +347,7 @@ record and the proposed value. Group 15 also reads the agent's reason, and group
 | 9 | `a_item_cut` | Any cut on an A item | none | hold |
 | 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read of at least `min_days` days for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`), 28 days (`demand_read.min_days`) | hold |
 | 15 | `reason_not_matched` | The reason is blank, or it names a number the guard cannot match to its own data or to the proposal. A match does not prove the claim around the number is true | none | hold |
-| 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document in the last `outside_hold_hours` before asking (see "Documents"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
+| 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document, or a marked note, in the last `outside_hold_hours` before asking (see "Documents" and "Notes kept between reviews"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
 | 10 | `raise_to_floor` | A raise ending at or below the floor | none | auto |
 | 11 | `demand_moved_same_way` | The 365-day average is at least 20% of the planning average away from it, the gap is more than 2 standard errors, and the change moves the same way (average higher: raise; lower: cut) | 0.20 (`shift_share`), 2 (`shift_standard_errors`) | auto |
 | 12 | `small_value` | v of 100 or less, except a cut on an A item | 100 (`small_value`) | auto |
@@ -497,7 +498,8 @@ that leaves the level unchanged, if the agent or any agent in its team was allow
 **Limits of this rule.**
 
 - One outside read holds every safety stock change of the whole team, on every item, for the whole window.
-- The text can outlive the window: an agent that keeps its conversation still has it after the hours are over.
+- The text can outlive the window: an agent that keeps its conversation still has it after the hours are over. A saved
+  note carries the mark instead (see "Notes kept between reviews").
 - A held supplier message does not show which documents were read.
 - A changed SOP raises no alarm by itself. The read is refused and logged.
 - The error text of other reads still reaches the agent.
@@ -505,6 +507,57 @@ that leaves the level unchanged, if the agent or any agent in its team was allow
   its teammates' earlier reads.
 - The log is read back until a line more than an hour older than the window. A clock that was set far back and then
   forward again can leave such a line after a read and hide it.
+
+## Notes kept between reviews
+
+`ReadMemory` (`item_id`, `location_id`) and `SaveMemory` (`item_id`, `location_id`, `kind`, `text`) are the two note
+actions. Each parameter comes from its own required `$argument`. `SaveMemory` writes a note and changes no stock, so the guard
+lets it past `blocked_no_limits` by its exact name, under rules of its own. A call that fails a rule is blocked, never
+held. A mapping for Quillmere's tool server:
+
+    save_memory: {action: SaveMemory, params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}}
+    read_memory: {action: ReadMemory, params: {item_id: $sku, location_id: $site}}
+
+A client's settings must have the key `memory`: `none`, which blocks both, or
+
+    memory:
+      kinds: [supplier, demand, stock, decision]
+      max_text_length: 300
+
+`kinds` is a list of different, non-blank text and `max_text_length` a whole number from 1 to 2000. Memory needs
+`documents` to be a list with `outside_hold_hours`, not `none`.
+
+**Saving.** The guard checks before the tool server is called, as the tool server checks neither kinds nor text. The
+kind is on the list. The text is not blank, at most the length above, printable, with no control or invisible character,
+and with no digit from any script, also after NFKC normalisation.
+
+The guard keeps its own row in the change record's file, in the table `note_records`: a SHA-256 of client, item,
+place, kind and text, with the team, the time, a mark and the source document IDs. The text is in neither the row nor
+the log. The note is marked if the agent or its team is under the outside-read hold at that moment, and then carries the
+document IDs behind it. A repeat save never clears a mark or drops a document. The check, the row and the decision line
+are one transaction, committed before the tool server is called. So a crash can leave a row with no note, never a note
+with no row.
+
+**Reading.** The tool must return `{"sku", "site", "records": [{"id", "kind", "text", "saved_at"}]}` for the item asked.
+Every record needs a row of this client, item, place, kind and team, and must still pass the rules for saving. If one
+record fails, nothing is returned: the reply says how many failed and that a person can list and delete them
+(`quillmere-brands/memory.py`). The reply is built from the checked records, with the guard's own `saved_at`. The tool
+server's error text is never passed on for either action.
+
+Before a marked note is returned, a `marked_note_read` line is written under the change record's write lock. It counts
+as an outside read: the team's safety stock changes wait for a person for `outside_hold_hours` from the read, and the
+approver sees `NOTE-X, through a saved note`. A note saved after that read carries the same original IDs.
+
+**Limits of these rules.**
+
+- A note is not a source of numbers for the reason check, and it cannot hold digits. Number words such as "two days"
+  get through, as do numbers written in characters that are not digits, such as Chinese numerals.
+- The mark follows the hold's window. Text that an agent still has from an outside read after the window has ended, and
+  then saves, is not marked.
+- The tool server keeps one note per item, place, kind and text, whoever saved it. So a note of one team makes another
+  team's reads of that item fail.
+- An agent whose mapping has no `save_memory` is blocked, but its call is logged like any unmapped call, text included.
+- A person who deletes a note does not delete the guard's row. The same text saved again keeps its mark.
 
 ## Settings added on day 03
 
@@ -566,7 +619,7 @@ whatever `_meta` the tool server sent. An agent should act on this status, not o
 | `allowed` | The tool ran |
 | `blocked` | Nothing was done |
 | `held` | Nothing has changed. A person must decide. `supply-chain-guard/hold_id` has the number |
-| `failed` | A read failed, or a document was refused. A failed read carries up to 500 characters of the tool server's error, a document never does |
+| `failed` | A read failed, a document or saved notes were refused, or a note may not have been saved. A failed read carries up to 500 characters of the tool server's error, a document or a note never does |
 | `outcome_unknown` | A change may have gone through. A person must check |
 | `ran_not_logged` | The tool ran, but its outcome could not be logged. A person must check |
 

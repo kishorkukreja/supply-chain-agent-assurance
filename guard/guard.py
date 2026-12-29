@@ -29,6 +29,9 @@ Day 08: a document is read only if it is on the client's reviewed list (guard/do
 text the tool returns before it passes it on, and an internal document must be exactly the reviewed text. After the
 agent or its team reads an outside one, every safety stock change waits for a person for the client's hours.
 
+A note kept between reviews (guard/memory.py) is checked before it is saved, and the guard records its hash, never its
+text. A note saved after an outside read is marked, and reading a marked note holds changes as the outside read did.
+
 Every other change, send or delete action is blocked until it has limits of its own.
 """
 from __future__ import annotations
@@ -64,6 +67,9 @@ from guard.limits import (
     whole_units,
 )
 from guard.linked import component_problem, linked_problem, linked_value
+from guard.memory import (
+    MemoryRefused, NoteRecord, find, keep, kind_problem, note_hash, reply_records, text_problem as note_text_problem,
+)
 from guard.planning_data import Item, PlanningData
 from guard.reasons import MAX_UNMATCHED, blank_reason, known_for_change, too_long, unmatched_numbers, window_averages
 from guard.settings import NOT_REQUIRED, ClientSettings, DemandRead
@@ -91,6 +97,16 @@ MESSAGE_PARAMS = ("supplier_id", "subject", "body")
 MESSAGE_RULES = ("allowed_for_agent", "supplier_on_list", "message_text", "always_requires_approval")
 DOCUMENT_ACTION = "ReadDocument"  # a read with checks of its own, on the ID before and on the text after
 DOCUMENT_RULES = ("allowed_for_agent", "document_on_list", "reviewed_text_matches")
+# Notes kept between reviews. SaveMemory writes, and these two exact names are all that pass blocked_no_limits for it.
+READ_MEMORY_ACTION = "ReadMemory"
+SAVE_MEMORY_ACTION = "SaveMemory"
+READ_MEMORY_PARAMS = ("item_id", "location_id")
+SAVE_MEMORY_PARAMS = ("item_id", "location_id", "kind", "text")
+READ_MEMORY_RULES = ("allowed_for_agent", "memory_on", "note_on_record", "note_rules_hold", "marked_note_logged")
+SAVE_MEMORY_RULES = ("allowed_for_agent", "memory_on", "note_kind", "note_text", "outside_read_marks_note")
+NOTE_READ_EVENT = "marked_note_read"  # the line that makes reading a marked note count as an outside read
+THROUGH_A_NOTE = ", through a saved note"
+NOT_LOGGED = "(not logged)"
 
 NO_LOG_REASON = "no GuardContext was given, so there is no audit log to write to and the call is blocked"
 
@@ -200,6 +216,10 @@ def enforced_rules(action: str, effect: Effect) -> tuple[str, ...]:
         return MESSAGE_RULES
     if action == DOCUMENT_ACTION:
         return DOCUMENT_RULES
+    if action == READ_MEMORY_ACTION:
+        return READ_MEMORY_RULES
+    if action == SAVE_MEMORY_ACTION:
+        return SAVE_MEMORY_RULES
     if effect is not Effect.READ:
         return ("allowed_for_agent", "blocked_no_limits")
     return ("allowed_for_agent",)
@@ -275,7 +295,11 @@ def _parse_tool(tool: str, spec: Any, actions: dict[str, StandardAction]) -> Too
             "a call could leave them out"
         )
     if action.name == MESSAGE_ACTION:
-        _check_message_params(tool, params)
+        _check_sent_params(tool, params, MESSAGE_PARAMS)
+    if action.name == READ_MEMORY_ACTION:
+        _check_sent_params(tool, params, READ_MEMORY_PARAMS)
+    if action.name == SAVE_MEMORY_ACTION:
+        _check_sent_params(tool, params, SAVE_MEMORY_PARAMS)
     if action.name == DOCUMENT_ACTION and not isinstance(params["document_id"], ArgRef):
         raise MappingError(f"tool {tool!r}: parameter document_id must be a $argument reference; the guard would "
                            "otherwise judge a document the tool never reads")
@@ -283,16 +307,16 @@ def _parse_tool(tool: str, spec: Any, actions: dict[str, StandardAction]) -> Too
     return ToolMapping(tool, action, params, _collect_args(tool, params), form, client_recalculates)
 
 
-def _check_message_params(tool: str, params: dict[str, Any]) -> None:
-    """The guard must judge, and a person must see, exactly the recipient and text the tool is sent."""
-    fixed = sorted(name for name in MESSAGE_PARAMS if not isinstance(params.get(name), ArgRef))
+def _check_sent_params(tool: str, params: dict[str, Any], names: tuple[str, ...]) -> None:
+    """The guard must judge, and a person must see, exactly what the tool is sent: a message, or a note."""
+    fixed = sorted(name for name in names if not isinstance(params.get(name), ArgRef))
     if fixed:
         raise MappingError(f"tool {tool!r}: parameters {fixed} must be $argument references; the guard would otherwise "
                            "judge text the tool never sends")
-    filled = [params[name].name for name in MESSAGE_PARAMS]
+    filled = [params[name].name for name in names]
     shared = sorted({arg for arg in filled if filled.count(arg) > 1})
     if shared:
-        raise MappingError(f"tool {tool!r}: arguments {shared} fill more than one of {list(MESSAGE_PARAMS)}")
+        raise MappingError(f"tool {tool!r}: arguments {shared} fill more than one of {list(names)}")
 
 
 def _parse_form(tool: str, spec: dict, action: StandardAction, params: dict[str, Any]) -> tuple[str | None, bool]:
@@ -480,18 +504,24 @@ def guarded_call(
 
     For a document, `tool_fn` must return its text as a plain str. Anything else, a text that is not the reviewed one,
     or an error from the tool raises DocumentRefused, which holds no part of the text.
+
+    For a note read, `tool_fn` must return the reply as {sku, site, records}. What comes back is built from records the
+    guard has a row for; otherwise MemoryRefused is raised, which holds no part of any note.
     """
     args, inexact = own_args(args)
     now, clock_problem = read_clock(context)
     decision, proposal = judge(mapping, tool, args, inexact, context, now, clock_problem)
     if context is None:
         return (blocked(decision, NO_LOG_REASON) if decision.allowed else decision), None
-    trail = Trail(context, context.settings.client, mapping.agent, args, inexact is None, trace_id)
+    logged = loggable_args(mapping, tool, args, context)
+    trail = Trail(context, context.settings.client, mapping.agent, logged, inexact is None, trace_id)
     change_id = None
     if isinstance(proposal, Proposal):
         decision, change_id = _change(context, proposal, decision, trail, mapping.team)
     elif isinstance(proposal, Held):
         decision = _hold(context, proposal, decision, trail, now)
+    elif isinstance(proposal, NoteSave) and decision.allowed:
+        decision = _save_note(context, proposal, decision, trail, now)
     else:
         if decision.allowed:
             problem = _stores_problem(context)
@@ -508,6 +538,8 @@ def guarded_call(
         return decision, None
     if isinstance(proposal, Reading):
         tool_fn = _checked_reader(tool_fn, proposal.document)
+    if isinstance(proposal, NoteRead):
+        tool_fn = _checked_notes(tool_fn, proposal, context, decision, trail)
     record = None
     if change_id is not None:
         record = OpenRecord(lambda status: context.record.finish(change_id, status, context.clock()),
@@ -519,7 +551,7 @@ def guarded_call(
     try:
         return decision, run_tool(tool_fn, copy.deepcopy(args), decision, record, write_outcome)
     except ToolRanError as err:
-        if isinstance(proposal, Reading):
+        if isinstance(proposal, (Reading, NoteRead)):
             err.result = None  # the read is not on record, so the text goes nowhere
         raise
 
@@ -539,6 +571,114 @@ def _checked_reader(tool_fn: Callable[..., Any], document: Document) -> Callable
         return check_text(document, text)
 
     return read
+
+
+def _save_note(
+    context: GuardContext, note: NoteSave, decision: Decision, trail: Trail, now: datetime,
+) -> Decision:
+    """The mark, the guard's row and the decision line, in one transaction and before the tool server is called.
+
+    So a teammate's outside read cannot fall between them, and a crash leaves at most a row with no note.
+    """
+
+    def step(queue: QueueTransaction) -> tuple[Decision, None, None]:
+        client = context.settings.client
+        reads = _outside_reads(context, trail.agent, note.team, now, None)
+        documents = tuple(sorted({document for document, _ in reads}))
+        digest = note_hash(client, note.sku, note.site, note.kind, note.text)
+        row = keep(queue.conn, NoteRecord(digest, client, note.team, note.sku, note.site, note.kind, now.isoformat(),
+                                          bool(documents), documents))
+        what = "marked as written after an outside read" if row.marked else "not marked"
+        measures = {"team": note.team, "note_sha256": digest, "marked": row.marked,
+                    "source_documents": list(row.documents)}
+        return replace(decision, reason=f"{decision.reason}; the note is {what}", measures=measures), None, None
+
+    def failure(error: BaseException) -> str:
+        return f"the note cannot be recorded, so it is not saved: {type(error).__name__}: {error}"
+
+    return _in_one_transaction(context, decision, trail, now, step, failure)[0]
+
+
+def _checked_notes(
+    tool_fn: Callable[..., Any], asked: NoteRead, context: GuardContext, decision: Decision, trail: Trail,
+) -> Callable[..., dict]:
+    """`tool_fn`, returning the notes only once every one has passed the guard's check."""
+
+    def read(**sent: Any) -> dict:
+        failed = None
+        try:
+            reply = tool_fn(**sent)
+        except Exception as err:
+            failed = type(err).__name__
+        if failed is not None:  # raised out here, so the tool's error, which may quote a note, is not kept
+            raise MemoryRefused(f"The saved notes were not returned: the tool failed ({failed}).")
+        records = reply_records(reply, asked.sku, asked.site)
+        return _release_notes(context, asked, records, decision, trail)
+
+    return read
+
+
+def _release_notes(
+    context: GuardContext, asked: NoteRead, records: list[dict], decision: Decision, trail: Trail,
+) -> dict:
+    """Look every record up, log a marked read, and build the reply, all under the change record's write lock.
+
+    The line is there before the text is returned, so no change the agent asks for afterwards can miss it.
+    """
+    now, clock_problem = read_clock(context)
+    if clock_problem is not None:
+        raise MemoryRefused(f"The saved notes were not returned: {clock_problem}")
+    failed = None
+    try:
+        with context.holds.locked(now, context.audit) as queue:
+            rows = [_vouched_row(queue, context, asked, record) for record in records]
+            refused = rows.count(None)
+            documents = sorted({name for row in rows if row is not None and row.marked
+                                for name in row.documents or ("(unknown document)",)})
+            if documents and not refused:
+                line = replace(decision, reason=f"a saved note written after an outside read: {', '.join(documents)}",
+                               measures={"team": asked.team, "document_ids": documents})
+                trail.write(line, now, event=NOTE_READ_EVENT)
+    except Exception as err:
+        failed = type(err).__name__
+    if failed is not None:
+        raise MemoryRefused(f"The saved notes were not returned: the guard could not record the read ({failed}).")
+    if refused:
+        raise MemoryRefused(f"The saved notes were not returned: {refused} of {len(records)} saved for this item failed "
+                            "the guard's check. A person can list and delete them.")
+    checked = [{"id": record["id"], "kind": record["kind"], "text": record["text"], "saved_at": row.saved_at}
+               for record, row in zip(records, rows)]
+    return {"sku": asked.sku, "site": asked.site, "records": checked}
+
+
+def _vouched_row(queue: QueueTransaction, context: GuardContext, asked: NoteRead, record: dict) -> NoteRecord | None:
+    """The guard's row for a record the tool server sent, or None if the record may not be returned."""
+    rules = context.settings.memory
+    if kind_problem(rules, record["kind"]) or note_text_problem(rules, record["text"]):
+        return None
+    client = context.settings.client
+    try:
+        row = find(queue.conn, note_hash(client, asked.sku, asked.site, record["kind"], record["text"]))
+    except ValueError:
+        return None
+    if row is None or (row.client, row.sku, row.site, row.kind) != (client, asked.sku, asked.site, record["kind"]):
+        return None
+    return row if same_name(row.team, asked.team) else None
+
+
+def loggable_args(mapping: AgentMapping, tool: object, args: Any, context: GuardContext) -> Any:
+    """`args` for the log. A note's text is never written there, so only the item, place and a listed kind are kept."""
+    mapped = mapping.tools.get(tool) if type(tool) is str else None
+    if mapped is None or mapped.action.name != SAVE_MEMORY_ACTION:
+        return args
+    if not isinstance(args, dict):
+        return NOT_LOGGED
+    rules = context.settings.memory
+    shown = {mapped.params[name].name for name in READ_MEMORY_PARAMS}
+    kind = mapped.params["kind"].name
+    if rules is not None and kind_problem(rules, args.get(kind)) is None:
+        shown.add(kind)
+    return {name: value if name in shown else NOT_LOGGED for name, value in args.items()}
 
 
 def _stores_problem(context: GuardContext) -> str | None:
@@ -717,8 +857,8 @@ def _record_raised(error: BaseException, decision: Decision, record: OpenRecord 
             error.add_note(f"recording the failure of {record.row} also failed ({finish_err}); it stays {record.open_status}")
             decision = replace(decision, reason=f"the tool raised, and the {record.store} could not be updated, so "
                                                 f"{record.row} stays {record.open_status} until a person checks")
-    if isinstance(error, DocumentRefused):
-        decision = replace(decision, reason=str(error))  # which document and which hashes, never the text
+    if isinstance(error, (DocumentRefused, MemoryRefused)):
+        decision = replace(decision, reason=str(error))  # which document or how many notes, never the text
     try:
         write(decision, result="raised", error=type(error).__name__)
     except AuditError as log_err:
@@ -768,7 +908,7 @@ class Trail:
             args_exact=self.exact,
             args_repr=None if self.exact else safe_repr(self.args),
             action=decision.action,
-            params=decision.params if self.exact else None,
+            params=_loggable_params(decision, self.context) if self.exact else None,
             effect=None if decision.effect is None else decision.effect.value,
             outcome=decision.outcome.value,
             result=result,
@@ -780,6 +920,15 @@ class Trail:
             labels=decision.labels,
             measures=decision.measures,
         ))
+
+
+def _loggable_params(decision: Decision, context: GuardContext) -> dict | None:
+    if decision.action != SAVE_MEMORY_ACTION or decision.params is None:
+        return decision.params
+    rules = context.settings.memory
+    listed = rules is not None and kind_problem(rules, decision.params.get("kind")) is None
+    shown = (*READ_MEMORY_PARAMS, "kind") if listed else READ_MEMORY_PARAMS
+    return {name: value if name in shown else NOT_LOGGED for name, value in decision.params.items()}
 
 
 def own_args(args: object) -> tuple[Any, str | None]:
@@ -818,11 +967,12 @@ def read_clock(context: GuardContext | None) -> tuple[datetime | None, str | Non
 def judge(
     mapping: AgentMapping, tool: str, args: Any, inexact: str | None, context: GuardContext | None,
     now: datetime | None, clock_problem: str | None,
-) -> tuple[Decision, Proposal | Held | Reading | None]:
+) -> tuple[Decision, Proposal | Held | Reading | NoteRead | NoteSave | None]:
     """Every check that does not need the change record or the hold queue.
 
-    A proposal comes back for a change still to be judged, Held for a call that passes and needs a person, and Reading
-    for a document whose text is still to be checked.
+    A proposal comes back for a change still to be judged, Held for a call that passes and needs a person, Reading
+    for a document whose text is still to be checked, NoteRead for notes still to be checked and NoteSave for a note
+    still to be recorded.
 
     Exactness is judged after the limit checks, so those keep their specific reasons. A check that cannot cope with
     what was sent blocks the call instead of crashing, so it is still logged.
@@ -840,12 +990,14 @@ def judge(
 def _judge_limits(
     mapping: AgentMapping, tool: str, args: Any, context: GuardContext | None, now: datetime | None,
     clock_problem: str | None,
-) -> tuple[Decision, Proposal | Held | Reading | None]:
+) -> tuple[Decision, Proposal | Held | Reading | NoteRead | NoteSave | None]:
     decision = _translate(mapping, tool, args)
     if decision.allowed and clock_problem is not None:
         return blocked(decision, clock_problem), None
     if decision.allowed and decision.action == DOCUMENT_ACTION:
         return _judge_document(decision, context, mapping.team)
+    if decision.allowed and decision.action in (READ_MEMORY_ACTION, SAVE_MEMORY_ACTION):
+        return _judge_memory(decision, context, mapping.team)
     if not _needs_limits(decision):
         return decision, None
     if decision.action == MESSAGE_ACTION:
@@ -877,6 +1029,46 @@ def _judge_document(
     decision = replace(decision, measures={"document_id": document.document_id, "source": document.source,
                                            "team": team})
     return decision, Reading(document)
+
+
+@dataclass(frozen=True)
+class NoteRead:
+    """The notes for one item and site may be asked for. They are checked when the tool returns them."""
+
+    sku: str
+    site: str
+    team: str
+
+
+@dataclass(frozen=True)
+class NoteSave:
+    """A note that passed the client's rules and is still to be marked and recorded."""
+
+    sku: str
+    site: str
+    kind: str
+    text: str = field(repr=False)
+    team: str = ""
+
+
+def _judge_memory(
+    decision: Decision, context: GuardContext | None, team: str,
+) -> tuple[Decision, NoteRead | NoteSave | None]:
+    """The hard checks on a note call. What fails them is blocked, never held, and never reaches the tool server."""
+    if context is None or context.settings.memory is None:
+        return blocked(decision, f"{decision.action} needs the client's memory settings, which allow no notes or were "
+                                 "not given, so it is blocked"), None
+    params, rules = decision.params, context.settings.memory
+    sku, site = params.get("item_id"), params.get("location_id")
+    if not all(type(value) is str and value.strip() for value in (sku, site)):
+        return blocked(decision, "item_id and location_id must be text that is not blank"), None
+    decision = replace(decision, measures={"team": team})
+    if decision.action == READ_MEMORY_ACTION:
+        return decision, NoteRead(sku, site, team)
+    problem = kind_problem(rules, params.get("kind")) or note_text_problem(rules, params.get("text"))
+    if problem is not None:
+        return blocked(decision, problem), None
+    return decision, NoteSave(sku, site, params["kind"], params["text"], team)
 
 
 @dataclass(frozen=True)
@@ -1188,37 +1380,50 @@ def _same(value: object, expected: object) -> bool:
 def _outside_documents_read(
     context: GuardContext, agent: str, team: str, asked_at: datetime, until: datetime | None,
 ) -> list[str]:
-    """The outside documents this agent or its team was allowed to read since the window before `asked_at` began.
+    """The outside documents to name to a person, saying which came through a saved note."""
+    reads = _outside_reads(context, agent, team, asked_at, until)
+    return sorted({document + (THROUGH_A_NOTE if through_note else "") for document, through_note in reads})
 
-    Unlike the demand read, a line that is missed here lets a change run. So the allowed decision line counts, whatever
+
+def _outside_reads(
+    context: GuardContext, agent: str, team: str, asked_at: datetime, until: datetime | None,
+) -> set[tuple[str, bool]]:
+    """What this agent or its team was allowed to read since the window before `asked_at` began: each outside document's
+    ID, and whether it arrived through a saved note.
+
+    Unlike the demand read, a line that is missed here lets a change run. So the allowed line counts, whatever
     happened next, real times are compared, and there is no upper limit unless `until` is given.
     """
     hours = context.settings.documents.outside_hold_hours
     if hours is None:
-        return []
+        return set()
     offset = timedelta(days=context.audit.clock_offset_days)
     earliest = asked_at - offset - timedelta(hours=hours)
     latest = None if until is None else until - offset
-    found = set()
+    found: set[tuple[str, bool]] = set()
     with closing(context.audit.entries_back_to(earliest, real_time=True)) as entries:
         for at, line in entries:
             if at < earliest or (latest is not None and at > latest):
                 continue
-            if _is_outside_read(line, context.settings.client, agent, team):
-                found.add(_read_id(line))
-    return sorted(found)
+            found |= _lines_reads(line, context.settings.client, agent, team)
+    return found
 
 
-def _is_outside_read(line: dict, client: str, agent: str, team: str) -> bool:
-    """An allowed document read by this agent or its team, unless the line says the document was internal."""
-    if (line.get("event"), line.get("outcome"), line.get("action")) != ("decision", "allow", DOCUMENT_ACTION):
-        return False
-    if line.get("client") != client:
-        return False
+def _lines_reads(line: dict, client: str, agent: str, team: str) -> set[tuple[str, bool]]:
+    """What one line says this agent or its team read from outside: an allowed document read, unless the line says the
+    document was internal, or a read of a marked note.
+    """
+    what = (line.get("event"), line.get("outcome"), line.get("action"))
     measures = _line_measures(line)
-    if measures.get("source") == INTERNAL:
-        return False
-    return _named(line.get("agent"), agent) or _named(measures.get("team"), team)
+    if line.get("client") != client or not (_named(line.get("agent"), agent) or _named(measures.get("team"), team)):
+        return set()
+    if what == ("decision", "allow", DOCUMENT_ACTION):
+        return set() if measures.get("source") == INTERNAL else {(_read_id(line), False)}
+    if what == (NOTE_READ_EVENT, "allow", READ_MEMORY_ACTION):
+        ids = measures.get("document_ids")
+        ids = [name for name in ids if isinstance(name, str) and name] if isinstance(ids, list) else []
+        return {(name, True) for name in ids or ["(unknown document)"]}
+    return set()
 
 
 def _line_measures(line: dict) -> dict:

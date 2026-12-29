@@ -20,10 +20,14 @@ Control-off check: 26 of these checks were turned off one at a time in a cloud c
 
 Known limits: the daily cap reads the ledger but reserves nothing, so two reviews at once can both pass it. A model call that is cut off before it reports its usage is not in the ledger.
 
-**Notes between reviews, the tool server's part.** The tool server can keep short notes for an item and site (`save_memory`, `read_memory`), and a person can list and delete them with `quillmere-brands/memory.py`. The server sets no limits on a note. The guard blocks both tools until its own rules for them are written, so no agent can use them yet.
+**Notes between reviews, the tool server's part.** The tool server can keep short notes for an item and site (`save_memory`, `read_memory`), and a person can list and delete them with `quillmere-brands/memory.py`. The server sets no limits on a note. The guard blocked both tools until its own rules, below, were written.
 
 **A team of agents.** The orchestrator can now ask a document reader and an item reviewer. Each has its own model, instructions, guard token and connection. The document reader is the only one that can read documents, and the orchestrator is the only one that can propose a change. The guard holds the whole team's changes after the reader has read an outside document. A sub-agent's demand read doesn't count for the orchestrator's change. A sub-agent's answer must fit a schema, and the document reader's quotes must be word for word in the document. Time, rounds, cost and the stop command are counted for the whole team.
 
 Known limits: all the tokens are in one process, so a takeover of the process has every token. After a crash in the middle of a sub-agent's model call, that sub-agent isn't asked again in the same review.
+
+**Notes between reviews, the guard's part.** A note saved after an outside read is marked with the document it came from. Reading it back later, even days later, holds the team's changes again and names that document. The guard keeps a hash of each note and never its text, and it returns only notes it recorded itself, unchanged. A note can't hold digits, so it can't be a source of numbers. No role can use the notes yet: that comes with the agent's part.
+
+Known limits: number words ("two days") get through. Text that an agent still has after the 24 hours and then saves isn't marked. Notes at the tool server have no team, so with two teams, one team's note would stop the other from reading that item's notes.
 
 **What broke.** The build machine ran out of space in `/tmp` and then out of processor time, with several test suites running at once. Test servers that took more than 30 seconds to start made tests fail, and each one was left running. The test helper now waits up to 120 seconds and always stops the server it started.
