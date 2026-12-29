@@ -12,8 +12,6 @@ import type {
   AssistantMessageEventStream,
   Model,
   Provider,
-  SimpleStreamOptions,
-  StreamOptions,
   Tool,
   TranscriptContext,
 } from "@earendil-works/pi-ai";
@@ -117,6 +115,7 @@ function wrapWithExplicitUsage(
 export function loadScriptedProvider(
   scriptPath: string,
   costInrPerMillion: { input: number; output: number },
+  contextWindow: number,
 ): {
   provider: Provider;
   model: Model<string>;
@@ -140,7 +139,7 @@ export function loadScriptedProvider(
         cacheRead: costInrPerMillion.input,
         cacheWrite: costInrPerMillion.input,
       },
-      contextWindow: 128000,
+      contextWindow,
       maxTokens: 4000,
     }],
     tokensPerSecond: 0,

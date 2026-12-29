@@ -1,9 +1,11 @@
-import { dirname, join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { SpendLedger } from "./ledger.ts";
 import { runReview } from "./review.ts";
 import { createSarvamProvider, redactSecrets } from "./sarvam.ts";
 import { loadSettings } from "./settings.ts";
 import { loadSkill } from "./skill.ts";
+import { codeCommit } from "./versions.ts";
 import { loadScriptedProvider } from "./scripted_model.ts";
 import { flushActiveTracing, readTracingSettings } from "./tracing.ts";
 
@@ -96,6 +98,8 @@ async function main(): Promise<void> {
   const settingsPath = args.settingsPath ?? join(scriptDir, "settings.json");
   const settings = loadSettings(settingsPath);
   const skill = loadSkill(scriptDir, settings.skill);
+  const ledger = new SpendLedger(resolve(scriptDir, settings.spendLedger));
+  ledger.ensureWritable();
 
   const guardToken = process.env.GUARD_AGENT_TOKEN;
   if (!guardToken || guardToken.length === 0) {
@@ -108,7 +112,11 @@ async function main(): Promise<void> {
   let thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" = "off";
 
   if (args.scriptPath) {
-    const scripted = loadScriptedProvider(args.scriptPath, settings.model.costInrPerMillion);
+    const scripted = loadScriptedProvider(
+      args.scriptPath,
+      settings.model.costInrPerMillion,
+      settings.model.contextWindow,
+    );
     provider = scripted.provider;
     model = scripted.model;
     thinkingLevel = "off";
@@ -132,9 +140,11 @@ async function main(): Promise<void> {
     requestText: args.requestText,
     statePath: args.statePath,
     reviewId: args.reviewId,
-    maxTurns: settings.maxTurns,
-    maxCostInr: settings.maxCostInr,
-    toolTimeoutMs: settings.toolTimeoutMs,
+    limits: settings,
+    compaction: settings.compaction,
+    ledger,
+    codeCommit: codeCommit(scriptDir),
+    settingsSha256: settings.sha256,
     skill,
     checks: settings.checks,
     thinkingLevel,

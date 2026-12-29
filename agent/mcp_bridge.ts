@@ -1,9 +1,13 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonObject } from "@earendil-works/pi-ai";
 import { defineDoc, defineTool } from "@earendil-works/pi-durable";
+import type { Tx } from "@earendil-works/pi-durable";
+import type { ConversationId } from "@earendil-works/pi-durable";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
 import {
   McpClient,
+  McpConnectionClosedError,
+  McpTimeoutError,
   StreamableHttpTransport,
   normalizeMcpInputSchema,
   toLlmContent,
@@ -23,8 +27,11 @@ import {
   proposalReplyFits,
 } from "./checks.ts";
 import type { CheckSettings } from "./checks.ts";
+import { pause } from "./run_control.ts";
+import type { RunControl } from "./run_control.ts";
 import { redactSecrets } from "./sarvam.ts";
 import type { TraceSession } from "./tracing.ts";
+import type { Versions } from "./versions.ts";
 
 export const GUARD_STATUS_META = "supply-chain-guard/status";
 export const GUARD_HOLD_ID_META = "supply-chain-guard/hold_id";
@@ -45,10 +52,19 @@ export type ReviewState = {
   guardReason: string | null;
   guardMessage: string | null;
   // Saved when the review starts, because Pi keeps the first run's instructions on a resume.
-  skill?: { version: string; sha256: string };
+  startedAt?: number;
+  versions?: Versions;
   // Set when the agent ends the review itself. A resume does not go on.
-  ended?: { status: "agent_check_failed"; message: string };
+  ended?: { status: EndStatus; message: string };
 };
+
+export type EndStatus =
+  | "agent_check_failed"
+  | "stopped"
+  | "time_limit"
+  | "cost_limit"
+  | "daily_cost_limit"
+  | "broken_tool_calls";
 
 export const ReviewDoc = defineDoc<ReviewState>({
   kind: "quillmere.review",
@@ -66,6 +82,31 @@ export const ReviewDoc = defineDoc<ReviewState>({
   }),
   checkpointWhen: () => true,
 });
+
+/** Records why the review ends. The first reason stays. */
+export async function markEnded(
+  tx: Tx,
+  conversationId: ConversationId,
+  status: EndStatus,
+  message: string,
+): Promise<string> {
+  const doc = await tx.doc(ReviewDoc, conversationId);
+  doc.ended ??= { status, message };
+  return doc.ended.message;
+}
+
+export function stopOrTimeMessage(cause: "stopped" | "time_limit", timeoutMinutes: number): string {
+  return cause === "stopped" ? "Stopped on request." : `Limit reached: ${timeoutMinutes} minutes.`;
+}
+
+/** A read that got no answer may be asked again. A refusal or an error from the guard may not. */
+function gotNoAnswer(err: unknown): boolean {
+  return (
+    err instanceof McpTimeoutError ||
+    err instanceof McpConnectionClosedError ||
+    (err instanceof TypeError && (err.message === "fetch failed" || err.message === "terminated"))
+  );
+}
 
 export type GuardConnection = {
   client: McpClient;
@@ -273,6 +314,9 @@ export type GuardToolOptions = {
   tracing: TraceSession | null;
   checks: CheckSettings;
   review: { sku: string; site: string };
+  control: RunControl;
+  readRetries: number;
+  timeoutMinutes: number;
 };
 
 function refusal(text: string, terminate = false) {
@@ -284,7 +328,8 @@ function refusal(text: string, terminate = false) {
 }
 
 export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
-  const { connection, timeoutMs, token, apiKey, tracing, checks, review } = options;
+  const { connection, timeoutMs, token, apiKey, tracing, checks, review, control } = options;
+  const { readRetries, timeoutMinutes } = options;
   return connection.tools.map((mcpTool) => {
     const readOnly = isReadOnlyTool(mcpTool);
     const parameters = toJsonParameters(mcpTool.inputSchema);
@@ -316,6 +361,20 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
         if (current?.ended) {
           return refusal(current.ended.message, true);
         }
+        const endIfDue = async () => {
+          const cause = control.cause();
+          if (cause === null) {
+            return null;
+          }
+          return api.commit(
+            (tx) => markEnded(tx, api.conversationId, cause, stopOrTimeMessage(cause, timeoutMinutes)),
+            context,
+          );
+        };
+        const due = await endIfDue();
+        if (due !== null) {
+          return refusal(due, true);
+        }
         if (checks.enabled && !hasReplySchema(mcpTool.name)) {
           return refusal(`Refused: ${mcpTool.name} has no reply schema, so nothing was sent.`);
         }
@@ -327,11 +386,23 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
 
           let result: CallToolResult;
           const toolSpan = tracing?.startTool(mcpTool.name, callArgs, api.callId) ?? null;
+          const signal = AbortSignal.any([
+            control.signal,
+            ...(context.abortSignal ? [context.abortSignal] : []),
+          ]);
           try {
-            const rawResult = await connection.client.callTool(mcpTool.name, callArgs, {
-              timeoutMs,
-              signal: context.abortSignal,
-            });
+            let rawResult: CallToolResult;
+            for (let retry = 0;; retry += 1) {
+              try {
+                rawResult = await connection.client.callTool(mcpTool.name, callArgs, { timeoutMs, signal });
+                break;
+              } catch (err) {
+                if (retry >= readRetries || signal.aborted || !gotNoAnswer(err)) {
+                  throw err;
+                }
+                await pause(500 * (retry + 1), signal);
+              }
+            }
             result = redactResultSecrets(rawResult, token, apiKey);
           } catch (err) {
             const detail = redactSecrets(err instanceof Error ? err.message : String(err), token, apiKey);
@@ -391,11 +462,7 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           const problems = proposalProblems(callArgs, review);
           if (problems.length > 0) {
             const message = `The agent's own check refused the proposal, so nothing was sent: ${problems.join("; ")}.`;
-            await api.commit(async (tx) => {
-              const doc = await tx.doc(ReviewDoc, api.conversationId);
-              doc.ended = { status: "agent_check_failed", message };
-              return undefined;
-            }, context);
+            await api.commit((tx) => markEnded(tx, api.conversationId, "agent_check_failed", message), context);
             return refusal(message, true);
           }
         }
@@ -431,9 +498,13 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
         let toolOutputText: string;
         const toolSpan = tracing?.startTool(mcpTool.name, callArgs, api.callId) ?? null;
         try {
+          // Not cut by the time limit: the reply is awaited, and toolTimeoutMs bounds the wait.
           const rawResult = await connection.client.callTool(mcpTool.name, callArgs, {
             timeoutMs,
-            signal: context.abortSignal,
+            signal: AbortSignal.any([
+              control.stopSignal,
+              ...(context.abortSignal ? [context.abortSignal] : []),
+            ]),
           });
           const result = redactResultSecrets(rawResult, token, apiKey);
           outcome = parseProposalReply(result);
@@ -468,6 +539,8 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           doc.guardMessage = outcome.message;
           return undefined;
         }, context);
+        // The time ran out, or a stop came, while the change was on its way.
+        await endIfDue();
 
         return {
           isError: outcome.status !== "allowed",

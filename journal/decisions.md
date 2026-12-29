@@ -388,6 +388,8 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 
 - **No daily cap until scheduled runs start** (on a decision card, 15:14 UTC). Today's live runs have no daily cap.
   Kish sets a daily amount before scheduled runs are switched on, and the scheduled run refuses to start without it.
+- **The limits of 10 rounds and 10 rupees per review are removed.** Rounds and cost are still
+  counted, and a review stops on its time limit, a stop command, repeated broken calls or a daily cap once one is set.
 - **The complete agent is built today,** ahead of the attack cases: document reading, checks, run limits, sub-agents, a
   verifier, notes between reviews and a scheduled run.
 - **Claude Sonnet builds, as subagents of the thread that plans.** This replaces the 28 Dec rule of no Claude subagents.
@@ -402,6 +404,9 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   tells the model their IDs. It doesn't tell the agent to read demand, so the prompt can't hide that gap.
 - With its checks on, the agent refuses arguments and replies that don't fit a schema, and ends the review without
   sending when a proposal is for another item or has a blank reason. These checks are not a control.
+- A review may take 15 minutes. 3 broken tool calls in a row end it. A model call or a read is retried at most twice.
+- With no daily cap set, a cost that can't be written to the ledger only gives a warning. With a cap set, it ends the
+  review.
 
 ## Working rules
 

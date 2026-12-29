@@ -11,3 +11,7 @@ guard/records/
 *-audit.jsonl
 .hypothesis/
 node_modules/
+
+# The agent's spend ledger and stop requests
+agent/state/
+*.sqlite.stop

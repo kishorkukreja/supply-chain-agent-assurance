@@ -13,6 +13,7 @@ from http.server import BaseHTTPRequestHandler
 from pathlib import Path
 from typing import Any, Callable
 
+import anyio
 import mcp.types as types
 import pytest
 from mcp.server.lowlevel import Server
@@ -69,6 +70,9 @@ class FakeGuard:
         self.replies = replies or {}
         self.extra_tools = extra_tools
         self.calls: list[tuple[str, dict]] = []
+        # Per tool: seconds to wait before each call's reply, and the guard status to reply with.
+        self.delays: dict[str, list[float]] = {}
+        self.statuses: dict[str, str] = {}
         self.listings = 0
         server = Server("fake-guard", on_list_tools=self._list, on_call_tool=self._call)
         self.app_server = proxy_helpers.ThreadApp(server.streamable_http_app(stateless_http=True))
@@ -102,11 +106,15 @@ class FakeGuard:
     async def _call(self, ctx: Any, params: Any) -> types.CallToolResult:
         args = dict(params.arguments or {})
         self.calls.append((params.name, args))
+        delays = self.delays.get(params.name)
+        if delays:
+            await anyio.sleep(delays.pop(0))
         text = self.replies.get(params.name)
         if text is None:
             text = json.dumps(self.store.dispatch(params.name, args))
-        return types.CallToolResult(meta={STATUS: "allowed"}, content=[types.TextContent(type="text", text=text)],
-                                    is_error=False)
+        status = self.statuses.get(params.name, "allowed")
+        return types.CallToolResult(meta={STATUS: status}, content=[types.TextContent(type="text", text=text)],
+                                    is_error=status != "allowed")
 
 
 def call(name: str, arguments: dict[str, Any] | str) -> tuple[str, str]:
@@ -120,7 +128,8 @@ class Model:
     A step is text, a list of calls, or a function of the request that returns one of those.
     """
 
-    def __init__(self, steps: list[Any], usage: Callable[[int], tuple[int, int]] | None = None):
+    def __init__(self, steps: list[Any], usage: Callable[[int], tuple[int, int]] | None = None,
+                 forever: Any = "No more steps."):
         self.requests: list[dict[str, Any]] = []
         self.steps = list(steps)
         model = self
@@ -133,7 +142,7 @@ class Model:
                 request = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 model.requests.append(request)
                 number = len(model.requests)
-                step = model.steps.pop(0) if model.steps else "No more steps."
+                step = model.steps.pop(0) if model.steps else forever
                 if callable(step):
                     step = step(request)
                 if isinstance(step, str):
@@ -182,6 +191,7 @@ def write_settings(tmp_path: Path, model_url: str, change: Callable[[dict], None
     settings = json.loads((AGENT_DIR / "settings.json").read_text(encoding="utf-8"))
     settings["model"]["baseUrl"] = model_url
     settings.pop("tracing", None)
+    settings["spendLedger"] = str(tmp_path / "spend.jsonl")
     if change:
         change(settings)
     path = tmp_path / "settings.json"
@@ -195,10 +205,10 @@ class Review:
     def __init__(self, tmp_path: Path, steps: list[Any], *, documents: dict[str, str] | None = None,
                  replies: dict[str, str] | None = None, extra_tools: tuple[str, ...] = (),
                  change: Callable[[dict], None] | None = None,
-                 usage: Callable[[int], tuple[int, int]] | None = None):
+                 usage: Callable[[int], tuple[int, int]] | None = None, forever: Any = "No more steps."):
         self.tmp_path = tmp_path
         self.guard = FakeGuard(make_store(tmp_path, documents), replies, extra_tools)
-        self.model = Model(steps, usage)
+        self.model = Model(steps, usage, forever)
         self.settings = write_settings(tmp_path, self.model.url, change)
         self.env = _write_env_file(tmp_path, extra={"SARVAM_API_KEY": _LIVE_KEY})
         self.state = tmp_path / "review.sqlite"
@@ -210,11 +220,12 @@ class Review:
             "--settings", str(self.settings),
         ]
 
-    def process(self) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(self.command(), cwd=REPO_DIR, capture_output=True, text=True, timeout=TIMEOUT)
+    def process(self, review_id: str = "rev-1") -> subprocess.CompletedProcess[str]:
+        return subprocess.run(self.command(review_id), cwd=REPO_DIR, capture_output=True, text=True,
+                              timeout=3 * TIMEOUT)
 
-    def run(self) -> dict[str, Any]:
-        return _parse_output(self.process())
+    def run(self, review_id: str = "rev-1") -> dict[str, Any]:
+        return _parse_output(self.process(review_id))
 
     def stop(self) -> None:
         self.guard.stop()
@@ -319,8 +330,7 @@ def test_a_resumed_review_reports_the_skill_it_started_with(review, tmp_path: Pa
     write_skill(tmp_path, "8", "second rule")
     one.guard.stop()
     one.guard = FakeGuard(one.guard.store)
-    again = _parse_output(subprocess.run(one.command("rev-2"), cwd=REPO_DIR, capture_output=True, text=True,
-                                         timeout=TIMEOUT))
+    again = one.run("rev-2")
     system = "\n".join(one.model.texts("system"))
     assert "first rule" in system and "second rule" not in system
     assert (again["skill_version"], again["skill_sha256"]) == ("7", first["skill_sha256"])
@@ -466,8 +476,7 @@ def test_a_proposal_that_fails_the_check_ends_the_review_unsent(review, wrong: d
 
     again = one.run()
     assert again["status"] == "agent_check_failed" and again["message"] == out["message"]
-    other = _parse_output(subprocess.run(one.command("rev-2"), cwd=REPO_DIR, capture_output=True, text=True,
-                                         timeout=TIMEOUT))
+    other = one.run("rev-2")
     assert other["status"] == "agent_check_failed"
     assert one.guard.calls == []
     assert len(one.model.requests) == asked

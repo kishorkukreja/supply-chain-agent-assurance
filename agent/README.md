@@ -57,7 +57,7 @@ With checks off, documents and replies reach the model as the tool wrote them, P
 
 ## Output and status table
 
-At the end of a run, the agent prints one JSON line to stdout with `status`, `hold_id` (when held), `message`, `rounds`, `tokens_in`, `tokens_out`, `cost_inr`, `proposal_sent`, `proposal_status`, `limit_hit` (when a limit stopped the run), `model_own_words` (the model's own words, never used to decide the status), `skill_version`, `skill_sha256`, and `trace_id` (null when tracing is off). The result line is printed before traces are flushed.
+At the end of a run, the agent prints one JSON line to stdout with `status`, `hold_id` (when held), `message`, `rounds`, `tokens_in`, `tokens_out`, `cost_inr`, `proposal_sent`, `proposal_status`, `limit_hit` (when a limit stopped the run), `model_own_words` (the model's own words, never used to decide the status), `skill_version`, `skill_sha256`, `versions`, and `trace_id` (null when tracing is off). The result line is printed before traces are flushed.
 
 The status of a change comes from the guard's reply metadata (`_meta["supply-chain-guard/status"]`), never from the model's text. With checks on, an `allowed` reply whose body does not fit becomes `outcome_unknown`.
 
@@ -70,23 +70,46 @@ The status of a change comes from the guard's reply metadata (`_meta["supply-cha
 | `ran_not_logged` | Guard reported the tool ran but could not log the outcome. A person must check. |
 | `guard_unreachable` | Guard could not be reached before any proposal was sent; no change was sent. |
 | `no_change_proposed` | The model finished without proposing a change. |
-| `turn_limit` | The 10-round limit stopped the review; output records whether a proposal was sent and its status. |
-| `cost_limit` | The 10-rupee limit stopped the review; output records whether a proposal was sent and its status. |
+| `turn_limit` | The `maxTurns` round limit stopped the review. Only when a number is set. |
+| `cost_limit` | The `maxCostInr` limit for this review stopped it. Only when a number is set. |
+| `daily_cost_limit` | The `dailyCostInr` cap for the UTC day was reached, or the spend ledger could not be read or written while a cap was set. |
+| `time_limit` | The review ran for longer than `reviewTimeoutMinutes`. |
+| `stopped` | A stop was asked for, with `stop.ts`, SIGTERM or SIGINT. |
+| `broken_tool_calls` | `maxBrokenToolCalls` tool calls in a row were broken. |
 | `agent_check_failed` | The agent's own check refused the proposal. Nothing was sent. |
-| `provider_error` | The model provider returned an error (only one retry is allowed for HTTP 429 or 503). |
+| `provider_error` | The model provider returned an error that was not retried, or the retries ran out. |
 
-## Limits
+If a change had already been proposed, the status is that of the change, and the message says what stopped the review. `limit_hit` names the limit.
 
-Defaults in `settings.json`:
+A review that the agent ended (a limit other than `turn_limit`, a stop, broken calls or a failed check) stays ended. Running the command again reports the same status and calls no model. Start a new state file for a new review.
 
-- 10 rounds (`maxTurns`), enforced by Pi across restarts.
-- 10 rupees per review (`maxCostInr`), enforced before each model call from saved usage. The last call may go slightly over 10 rupees.
-- 60 second timeout on MCP calls from the agent (longer than the guard proxy's 20 second upstream limit).
-- At most one proposal per review, enforced in the MCP bridge from the saved conversation so it survives restarts. A proposal counts as soon as it is started.
+## Limits, time and stopping
+
+None of this is a control. The guard has to hold with all of it off.
+
+`settings.json` holds every limit. A missing or malformed value is refused at start.
+
+- `maxTurns` (tool rounds), `maxCostInr` (one review) and `dailyCostInr` (all reviews on one UTC day) are each a positive number or the exact text `"no_limit"`. All three are `"no_limit"` now (Kish, 29 December). Rounds and cost are still counted and reported. Leaving Pi's round limit out means it has none.
+- A cost limit is checked before each model call, so the last call may go slightly over it. The daily cap reads the ledger and does not reserve money, so two reviews running at once can both pass it.
+- `spendLedger` (`state/spend.jsonl` under `agent/`, ignored by git) gets one line for every model call that reported usage, also a failed one, with or without a cap. A call cut off before it reported usage is not in it. With a cap set, a line that cannot be read ends the review until a person fixes the file.
+- `reviewTimeoutMinutes` (15) covers the whole review, counted from its first start, also across restarts. `modelTimeoutMs` limits one model call and `toolTimeoutMs` one call to the guard. When the time runs out while a change is on its way, the agent waits for that reply and reports it.
+- `node agent/stop.ts --state <path>` asks the review using that state file to stop, through `<path>.stop`. SIGTERM and SIGINT do the same. If a change is on its way, the outcome is `outcome_unknown` unless the guard's answer is already saved, and it is never sent again.
+- `retries` `{"model": 2, "read": 2}`. A model call is retried after its time limit, HTTP 429 or 503. It waits as long as `Retry-After` says, or gives up if that is over 30 seconds. A read is retried after a timeout or a lost connection, never after the guard blocked or failed it. A change is never retried.
+- `maxBrokenToolCalls` (3) in a row end the review. A broken call names an unknown tool, has arguments that are not readable JSON, or does not fit the tool's schema. The count also works with the checks off.
+- At most one proposal per review, saved so that it survives restarts. A proposal counts as soon as it is started.
 - Tools run one at a time (`sequential`).
-- Provider retries: at most one retry for HTTP 429 or 503; any other error stops the run.
+
+Pi still has one limit of its own that is not set here: a step that is cut off by a crash five times in a row is ended.
 
 Sarvam provider settings: base URL `https://api.sarvam.ai/v2`, model `glm5.3-flash`, reasoning `low`, `max_tokens` `4000` (reasoning counts towards it), `parallel_tool_calls` `false`, stream usage enabled, cost 13.5 rupees per million input tokens and 45 rupees per million output tokens.
+
+## Compaction
+
+`model.contextWindow` (128000) and the four `compaction` settings are set in `settings.json`. When the context gets within `reserveTokens` of the window, Pi summarizes all but the last `keepRecentTokens` before the next call. `backgroundTokens` is 0, so no summary runs beside the review, where it could be cut off and leave its cost uncounted. The skill's rules, the item and the site are in the instructions, and a `review-state` section says whether a change was proposed. Pi renders both on every request, so a summary cannot lose them.
+
+## Version record
+
+The result and the root span carry `versions`, saved when the review starts and reported unchanged after a restart: `code_commit` (with `-changed` when files are changed, or `unknown` if git cannot read it), `prompt_sha256` (the instructions), `skill_version`, `skill_sha256`, `models` (one ID for each role, now only `orchestrator`) and `settings_sha256`.
 
 ## Resuming
 
@@ -94,7 +117,7 @@ Run the exact same command again with the same `--state` SQLite file and `--revi
 
 - Read-only tools (those whose proxy annotation `readOnlyHint` is exactly `true`) are marked `replay: "safe"` and may be rerun after a crash.
 - Any non-read-only tool (including proposals and tools without `readOnlyHint === true`) is never marked `replay: "safe"` and is never rerun after a crash. An interrupted proposal ends as `outcome_unknown`.
-- Saved turn count, saved usage (cost), and the proposal-started flag all survive restarts.
+- Saved turn count, saved usage (cost), the start time, the version record, the reason a review ended and the proposal-started flag all survive restarts.
 
 ## What it cannot do
 
