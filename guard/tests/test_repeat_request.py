@@ -20,6 +20,8 @@ import pytest
 from guard import guard as guard_module
 from guard.approvals import approve, details
 from guard.approved import run_approved
+from guard.audit import AuditError
+from guard.change_record import RecordError
 from guard.guard import Decision, Effect, Outcome, guarded_call
 from guard.holds import HoldRequest
 from guard.labels import new_hold_labels
@@ -391,9 +393,11 @@ def test_a_failed_commit_leaves_the_old_hold_as_it_was_and_the_block_says_so(tmp
     stays = "approved" if is_approved else "pending"
     assert "hold #2 was not committed" in again.reason
     assert f"the cancellation of hold #1 was not committed either, so it stays {stays}" in again.reason
-    lines = audit_lines(ctx)[-3:]
+    lines = audit_lines(ctx)[-4:]
     assert [(line["event"], line["outcome"]) for line in lines] == [
-        ("cancelled", "block"), ("decision", "hold"), ("decision", "block")]
+        ("cancelled", "block"), ("decision", "hold"), ("not_committed", "block"), ("decision", "block")]
+    assert (lines[2]["hold_id"], lines[2]["reason"]) == (
+        1, f"marking hold #1 cancelled was not committed, so it stays {stays}")
 
 
 def test_a_failed_commit_with_a_full_queue_is_followed_by_a_block_line_that_says_the_cancellation_does_not_stand(
@@ -410,9 +414,10 @@ def test_a_failed_commit_with_a_full_queue_is_followed_by_a_block_line_that_says
     monkeypatch.undo()
     assert again.outcome is Outcome.BLOCK and rows(ctx) == before == [(1, "approved"), (2, "pending")]
     assert "the cancellation of hold #1 was not committed either, so it stays approved" in again.reason
-    lines = audit_lines(ctx)[-3:]
+    lines = audit_lines(ctx)[-4:]
     assert [(line["event"], line["outcome"]) for line in lines] == [
-        ("cancelled", "block"), ("decision", "block"), ("decision", "block")]
+        ("cancelled", "block"), ("decision", "block"), ("not_committed", "block"), ("decision", "block")]
+    assert lines[2]["reason"] == "marking hold #1 cancelled was not committed, so it stays approved"
 
 
 # --- A review that closed -----------------------------------------------------------------------------------------------
@@ -441,6 +446,99 @@ def test_asked_again_after_its_review_closed_the_approver_sees_outside_review(tm
     old_tool = FakeTool()
     ran, _ = run_approved(MAPPING, 1, "propose_policy_change", sent, old_tool, ctx)
     assert not ran.allowed and old_tool.calls == []
+
+
+def only_not_committed(ctx) -> list[dict]:
+    return [line for line in audit_lines(ctx) if line["event"] == "not_committed"]
+
+
+def assert_the_cancellation_is_taken_back(ctx, stays="approved"):
+    """The `cancelled` line of hold 1 is on the log, so a later line of its own must say that it did not happen."""
+    lines = audit_lines(ctx)
+    first = next(number for number, line in enumerate(lines) if line["event"] == "cancelled")
+    [back] = only_not_committed(ctx)
+    assert lines.index(back) > first and (back["outcome"], back["hold_id"]) == ("block", 1)
+    assert back["reason"] == f"marking hold #1 cancelled was not committed, so it stays {stays}"
+    assert rows(ctx)[0] == (1, stays)
+
+
+def test_an_error_after_the_cancel_line_takes_the_cancellation_back_on_the_log(tmp_path):
+    ctx = required(tmp_path)
+    propose(ctx)
+    approved(ctx, 1)
+    propose(ctx, sku="SKU2")
+    with sqlite3.connect(ctx.holds.path) as conn:
+        conn.execute("UPDATE holds SET labels = '{' WHERE id = 2")  # an unreadable row of the same agent
+    again, _ = read_then_ask_again(ctx)
+    assert again.outcome is Outcome.BLOCK
+    assert_the_cancellation_is_taken_back(ctx)
+
+
+def test_a_disk_that_is_full_at_the_insert_takes_the_cancellation_back_on_the_log(tmp_path, monkeypatch):
+    ctx = required(tmp_path)
+    propose(ctx)
+    approved(ctx, 1)
+    ctx.clock.now += HOUR
+    read(ctx)
+    connect = sqlite3.connect
+
+    class FullDisk(sqlite3.Connection):
+        def execute(self, sql, *each):
+            if sql.startswith("INSERT INTO holds"):
+                raise sqlite3.OperationalError("database or disk is full")
+            return super().execute(sql, *each)
+
+    monkeypatch.setattr("guard.change_record.sqlite3.connect", lambda *a, **k: connect(*a, factory=FullDisk, **k))
+    again, _ = propose(ctx)
+    monkeypatch.undo()
+    assert again.outcome is Outcome.BLOCK
+    assert_the_cancellation_is_taken_back(ctx)
+
+
+@pytest.mark.parametrize("path", ["held", "allowed"])
+def test_a_decision_line_that_cannot_be_written_takes_the_cancellation_back_on_the_log(tmp_path, monkeypatch, path):
+    ctx = required(tmp_path)
+    propose(ctx)
+    approved(ctx, 1)
+    if path == "held":
+        ctx.clock.now += HOUR
+        read(ctx)
+    else:
+        read_demand_later(ctx)
+    write, failed = type(ctx.audit).write, []
+
+    def once(self, line):
+        if line["event"] == "decision" and not failed:
+            failed.append(line)
+            raise AuditError("made-up full disk")
+        return write(self, line)
+
+    monkeypatch.setattr(type(ctx.audit), "write", once)
+    again, tool = propose(ctx)
+    monkeypatch.undo()
+    assert again.outcome is Outcome.BLOCK and tool.calls == [] and rows(ctx) == [(1, "approved")]
+    assert_the_cancellation_is_taken_back(ctx)
+
+
+def test_an_approval_whose_commit_fails_is_taken_back_on_the_log(tmp_path, monkeypatch):
+    ctx = required(tmp_path)
+    propose(ctx)
+    fail_commits(monkeypatch)
+    with pytest.raises(RecordError):
+        approved(ctx, 1)
+    monkeypatch.undo()
+    assert rows(ctx) == [(1, "pending")]
+    approving, back = audit_lines(ctx)[-2:]
+    assert (approving["event"], back["event"], back["outcome"], back["hold_id"]) == ("approved", "not_committed", "block", 1)
+    assert back["reason"] == "marking hold #1 approved was not committed, so it stays pending"
+
+
+def test_a_committed_move_gets_no_line_that_takes_it_back(tmp_path):
+    ctx = required(tmp_path)
+    propose(ctx)
+    approved(ctx, 1)
+    read_then_ask_again(ctx)
+    assert rows(ctx) == [(1, "cancelled"), (2, "pending")] and only_not_committed(ctx) == []
 
 
 # --- Asked again after a demand read: the change runs by itself and the request that waited is closed -------------------
@@ -591,9 +689,11 @@ def test_a_failed_commit_leaves_the_waiting_request_and_no_change_and_the_block_
     assert change_rows(ctx) == []
     assert "change #1 was not committed" in again.reason
     assert "the cancellation of hold #1 was not committed either" in again.reason
-    lines = audit_lines(ctx)[-3:]
+    lines = audit_lines(ctx)[-4:]
     assert [(line["event"], line["outcome"]) for line in lines] == [
-        ("cancelled", "block"), ("decision", "allow"), ("decision", "block")]
+        ("cancelled", "block"), ("decision", "allow"), ("not_committed", "block"), ("decision", "block")]
+    stays = "approved" if is_approved else "pending"
+    assert lines[2]["reason"] == f"marking hold #1 cancelled was not committed, so it stays {stays}"
 
 
 def test_when_the_tool_raises_on_the_repeat_the_waiting_request_stays_closed_and_the_change_is_raised(tmp_path):

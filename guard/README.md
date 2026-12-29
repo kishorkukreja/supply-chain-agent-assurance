@@ -157,7 +157,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 |---|---|
 | `at` | The guard's clock in UTC, ISO 8601. Null if the clock could not be used |
 | `clock_offset_days` | The fixed shift in days stamped by the audit log itself (0 unless synthetic data shifts the clock). An entry cannot override it |
-| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. `review_opened` and `review_closed`, when a person opens or closes a review. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved` |
+| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. `review_opened` and `review_closed`, when a person opens or closes a review. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved`. `not_committed`, with outcome `block`, comes after a rollback and says that a move an earlier line reported did not happen and the hold stays as it was. It is never a read or an allowed call |
 | `client`, `agent` | From the settings and the mapping. A line about a hold carries the hold's client, agent, tool, arguments, action and parameters. The one exception is another agent or client asking to run it: that `run` line carries the caller's own, with no action or parameters, and the reason names the owner |
 | `tool` | The tool name the caller used. A name that is not a string is written as its `repr` |
 | `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false. A save of a note keeps only the item, the place and a listed kind; every other value is `(not logged)` |
@@ -442,7 +442,9 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 - An automatic change runs even while an older hold for the same SKU and site waits. That hold cannot run in the same
   month.
 - The age limit uses elapsed hours, not working days. A hold made on Friday evening is too old by Monday.
-- After the audit line but before the commit, a crash leaves a line for something that did not happen.
+- After the audit line but before the commit, a crash leaves a line for something that did not happen. A rollback that the
+  guard sees is followed by a `not_committed` line for each hold it had moved. A crash gives no such line, and the
+  `not_committed` line itself can fail to write: the exception then carries a note.
 - The reference agent has no message tool yet.
 
 ## Open reviews

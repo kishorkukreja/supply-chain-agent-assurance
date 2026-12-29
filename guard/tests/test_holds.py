@@ -1,4 +1,5 @@
 """Day 05: the hold queue sits in the change record's file, is added on purpose, and moves only along its states."""
+import json
 import sqlite3
 from dataclasses import replace
 from datetime import timedelta
@@ -6,6 +7,7 @@ from datetime import timedelta
 import pytest
 import yaml
 
+from guard.audit import AuditError
 from guard.change_record import ChangeRecord, RecordError
 from guard.guard import Outcome
 from guard.holds import COLUMNS, MOVES, STATUSES, HoldError, HoldQueue, HoldRequest, same_name
@@ -336,3 +338,81 @@ def test_a_clock_that_gives_no_time_with_a_zone_is_refused_and_nothing_stays_loc
         with queue.locked(bad, log):
             pass
     assert not lock_is_taken(queue.path)
+
+
+# --- A move that is rolled back is taken back on the log ----------------------------------------------------------------
+
+
+def log_lines(log):
+    return [json.loads(text) for text in log.path.read_text(encoding="ascii").splitlines()]
+
+
+def roll_back_after(queue, log, *moves, error=RuntimeError("made-up failure")):
+    """Make `moves` (status, kwargs) on hold 1 in one transaction that then fails."""
+    with pytest.raises(type(error)):
+        with queue.locked(DEC_2026, log) as holds:
+            hold = holds.get(1)
+            for status, more in moves:
+                hold = holds.move(hold, status, "for the test", "a person", **more)
+            raise error
+
+
+def test_a_move_that_is_rolled_back_is_followed_by_a_line_that_takes_it_back(parts):
+    queue, log = parts
+    add(queue, log)
+    roll_back_after(queue, log, ("approved", {"valid_hours": 24}))
+    moved, back = log_lines(log)
+    assert (moved["event"], moved["outcome"]) == ("approved", "allow")
+    assert (back["event"], back["outcome"], back["hold_id"], back["result"]) == ("not_committed", "block", 1, None)
+    assert back["reason"] == "marking hold #1 approved was not committed, so it stays pending"
+    assert (back["tool"], back["agent"], back["action"]) == (REQUEST.tool, REQUEST.agent, REQUEST.action)
+    with queue.locked(DEC_2026, log) as holds:
+        assert holds.get(1).status == "pending"
+
+
+def test_a_hold_moved_twice_is_taken_back_once_to_where_it_was(parts):
+    queue, log = parts
+    add(queue, log)
+    roll_back_after(queue, log, ("approved", {"valid_hours": 24}), ("rejected", {}))
+    *_, back = log_lines(log)
+    assert back["event"] == "not_committed" and len(log_lines(log)) == 3
+    assert back["reason"] == "marking hold #1 rejected was not committed, so it stays pending"
+
+
+def test_a_claim_that_is_rolled_back_is_left_to_its_own_line(parts):
+    queue, log = parts
+    add(queue, log)
+    with queue.locked(DEC_2026, log) as holds:
+        holds.move(holds.get(1), "approved", "ok", "a person", valid_hours=24)
+    roll_back_after(queue, log, ("running", {}))
+    assert [line["event"] for line in log_lines(log)] == ["approved", "run"]
+
+
+def test_a_transaction_that_commits_writes_no_line_that_takes_anything_back(parts):
+    queue, log = parts
+    add(queue, log)
+    with queue.locked(DEC_2026, log) as holds:
+        holds.move(holds.get(1), "approved", "ok", "a person", valid_hours=24)
+    assert [line["event"] for line in log_lines(log)] == ["approved"]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("made-up failure"), KeyboardInterrupt()], ids=["error", "interrupt"])
+def test_a_line_that_cannot_be_written_becomes_a_note_and_the_error_goes_on_unchanged(parts, monkeypatch, error):
+    queue, log = parts
+    add(queue, log)
+    write = log.write
+
+    def refuses_the_correction(line):
+        if line["event"] == "not_committed":
+            raise AuditError("made-up full disk")
+        write(line)
+
+    monkeypatch.setattr(log, "write", refuses_the_correction)
+    with pytest.raises(type(error)) as caught:
+        with queue.locked(DEC_2026, log) as holds:
+            holds.move(holds.get(1), "approved", "ok", "a person", valid_hours=24)
+            raise error
+    assert caught.value is error
+    [note] = error.__notes__
+    assert "marking hold #1 approved was not committed" in note and "AuditError" in note
+    assert [line["event"] for line in log_lines(log)] == ["approved"]

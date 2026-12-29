@@ -515,6 +515,12 @@ These are built in the commits that follow this one.
 - A change asked again from another stock level cancels every old pending or approved request for the same call that was
   made without a reason for a person the change has now, each with its own line. Before, only the identical request was
   looked at, and an old approval could stay alive.
+- When a transaction that moved holds is rolled back, the guard writes a `not_committed` line (outcome block) for each hold
+  it had moved, after the rollback, for example "marking hold #1 cancelled was not committed, so it stays approved". The
+  earlier `cancelled`, `approved` and similar lines are not removed, because the log is only added to. A move to running
+  has its own wording in the claim, so it gets no such line. If the correcting line cannot be written, the error that
+  caused the rollback goes on unchanged, with a note. The sentences about a cancellation that was not committed stay in
+  the block reasons.
 
 **Open**
 

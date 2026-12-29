@@ -21,8 +21,9 @@ the change record (change_id), and the two are closed together, in one transacti
 
 The contents of a hold are never changed after it is written; only its state, who decided, its deadline and its change
 row change. Every operation
-is one transaction, and the line for a state change is in the audit log before that transaction commits. The exception
-is done and raised: they are committed first and the outcome line follows, as for a safety stock change.
+is one transaction, and the line for a state change is in the audit log before that transaction commits. If the
+transaction is rolled back, a `not_committed` line then says, for each hold it moved, that the move did not happen. The
+exception is done and raised: they are committed first and the outcome line follows, as for a safety stock change.
 The fingerprint finds an identical call. It is not tamper protection: whoever can write to the file can change both.
 Asking again finds the same hold, unless a safety stock change now has a reason for a person that the hold was made
 without: the guard then cancels every such old hold for the call, pending or approved, whatever stock level it was judged
@@ -85,6 +86,7 @@ SCHEMA = (
 )
 ADD_QUEUE = "python -m guard.approvals --client <settings.yaml> add-queue"
 TOO_OLD = "too old to run; the agent must ask again"
+NOT_COMMITTED = "not_committed"  # the line that takes back an earlier line about a move that was rolled back
 
 
 class HoldError(RecordError):
@@ -221,14 +223,20 @@ class HoldQueue:
         pending holds stay listed. An exception inside rolls everything back, expiries too. `queue.conn` is the
         transaction's connection, so a change can be reserved and a hold claimed together.
         """
-        with transaction(self.path) as conn:
-            at = read_time(now)
-            if not isinstance(at, datetime) or at.utcoffset() is None:
-                raise ValueError("the hold queue needs a time zone aware datetime")
-            _check_version(conn, self.path)
-            queue = QueueTransaction(conn, at.astimezone(timezone.utc), audit)
-            queue.expire()
-            yield queue
+        queue = None
+        try:
+            with transaction(self.path) as conn:
+                at = read_time(now)
+                if not isinstance(at, datetime) or at.utcoffset() is None:
+                    raise ValueError("the hold queue needs a time zone aware datetime")
+                _check_version(conn, self.path)
+                queue = QueueTransaction(conn, at.astimezone(timezone.utc), audit)
+                queue.expire()
+                yield queue
+        except BaseException as err:
+            if queue is not None:
+                queue.say_not_committed(err)  # the rollback is done: the lines about moves must now be corrected
+            raise
 
     def finish(self, hold_id: int, status: Literal["done", "raised"], now: datetime) -> None:
         """Record what the tool did with a running hold, and with its change row if it has one. Both or neither.
@@ -253,6 +261,7 @@ class QueueTransaction:
 
     def __init__(self, conn: sqlite3.Connection, now: datetime, audit: AuditLog):
         self.conn, self.now, self.audit = conn, now, audit
+        self.moved: list[tuple[Hold, str]] = []  # each hold `move` changed and logged, as it now is, and its old status
 
     def get(self, hold_id: object) -> Hold | None:
         if type(hold_id) is not int or not 0 < hold_id < 2**63:  # SQLite would read "1" and True as 1
@@ -363,7 +372,28 @@ class QueueTransaction:
         event, outcome = LINES[status]
         self.line(moved, event, outcome, reason, person=person, result=status if event == "resolved" else None,
                   measures=measures)
+        self.moved.append((moved, hold.status))
         return moved
+
+    def say_not_committed(self, error: BaseException) -> None:
+        """After a rollback: one line for each logged move, saying that it did not happen. Nothing here may raise.
+
+        A move to running is left out: the claim says itself that it was not committed (guard/approved.py).
+        """
+        was_first: dict[int, str] = {}  # a hold moved twice goes back to where it was before the first move
+        last: dict[int, Hold] = {}
+        for hold, was in self.moved:
+            was_first.setdefault(hold.id, was)
+            last[hold.id] = hold
+        for hold in last.values():
+            was = was_first[hold.id]
+            if hold.status == "running":
+                continue
+            reason = f"marking hold #{hold.id} {hold.status} was not committed, so it stays {was}"
+            try:
+                self.line(hold, NOT_COMMITTED, "block", reason)
+            except Exception as err:
+                error.add_note(f"{reason}; but the line that says so could not be written ({type(err).__name__}: {err})")
 
     def _close_change(self, hold: Hold, reason: str) -> None:
         """Close the change row of a hold that a person resolved, or whose tool was never started.
