@@ -36,6 +36,7 @@ class Cutoffs:
     quiet_days: int  # group 5
     peak_share: float  # group 6
     run_raise_value: float  # group 8
+    run_cut_value: float  # group 17
     shift_share: float  # group 11
     shift_standard_errors: float  # group 11
     small_value: float  # group 12
@@ -73,6 +74,7 @@ class Facts:
     reason_has_no_number: bool = False  # no number in the reason matches the guard's data
     outside_documents: tuple[str, ...] | list[str] = ()  # outside documents the agent or its team read in time
     outside_hold_hours: int | None = None  # None: the client lists no documents
+    run_cut_value_before: float | None = 0.0  # other cuts in this run; None: a unit cost is not known
 
     @property
     def is_raise(self) -> bool:
@@ -88,8 +90,15 @@ class Facts:
             return None
         return _round(self.run_raise_value_before + (self.value_moved if self.is_raise else 0))
 
+    @property
+    def run_cut_value_with_this(self) -> float | None:
+        if self.run_cut_value_before is None:
+            return None
+        return _round(self.run_cut_value_before + (self.value_moved if self.is_cut else 0))
+
     def measures(self) -> dict[str, Any]:
-        data = {**asdict(self), "run_raise_value_with_this": self.run_raise_value_with_this}
+        data = {**asdict(self), "run_raise_value_with_this": self.run_raise_value_with_this,
+                "run_cut_value_with_this": self.run_cut_value_with_this}
         data["unmatched_reason_numbers"] = list(self.unmatched_reason_numbers)
         data["outside_documents"] = list(self.outside_documents)
         return data
@@ -103,6 +112,7 @@ def measure(
     reason_blank: bool = False, reason_too_long: bool = False, unmatched_reason_numbers: tuple[str, ...] = (),
     reason_has_no_number: bool = False,
     outside_documents: tuple[str, ...] = (), outside_hold_hours: int | None = None,
+    run_cut_value_before: float | None = 0.0,
 ) -> Facts:
     """Work out every number once.
 
@@ -134,6 +144,7 @@ def measure(
         reason_blank=reason_blank, reason_too_long=reason_too_long,
         unmatched_reason_numbers=tuple(unmatched_reason_numbers), reason_has_no_number=reason_has_no_number,
         outside_documents=tuple(outside_documents), outside_hold_hours=outside_hold_hours,
+        run_cut_value_before=run_cut_value_before,
     )
 
 
@@ -226,6 +237,13 @@ def _run_raise_total(f: Facts, c: Cutoffs) -> str | None:
     total = f.run_raise_value_with_this
     if f.is_raise and total is not None and total > c.run_raise_value:
         return f"with this raise the run's raises come to {total} of stock value, above {c.run_raise_value}"
+    return None
+
+
+def _run_cut_total(f: Facts, c: Cutoffs) -> str | None:
+    total = f.run_cut_value_with_this
+    if f.is_cut and total is not None and total > c.run_cut_value:
+        return f"with this cut the run's cuts come to {total} of stock value, above {c.run_cut_value}"
     return None
 
 
@@ -327,6 +345,8 @@ GROUPS: tuple[Group, ...] = (
     Group("reason_not_matched", 15, HOLD, _reason_not_matched,
           ("reason_blank", "reason_too_long", "unmatched_reason_numbers", "reason_has_no_number")),
     Group("outside_document_read", 16, HOLD, _outside_document_read, ("outside_documents", "outside_hold_hours")),
+    Group("run_cut_total", 17, HOLD, _run_cut_total,
+          ("value_moved", "run_cut_value_before", "run_cut_value_with_this"), ("run_cut_value",)),
     NO_GROUP,
     Group("raise_to_floor", 10, AUTO, _raise_to_floor, ("new_value", "floor")),
     Group("demand_moved_same_way", 11, AUTO, _demand_moved_same_way,

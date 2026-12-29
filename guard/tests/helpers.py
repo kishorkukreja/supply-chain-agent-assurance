@@ -39,7 +39,7 @@ AVG, LEAD = 10.0, 2.0  # the planning average and lead time of a default item
 # every move is small in value (group 12). Tests of the groups set their own class, cost and demand.
 ABC, UNIT_COST = "B", 0.01
 CUTOFFS = Cutoffs(a_raise_value=100, move_value=1000, fall_share=0.15, fall_standard_errors=2, quiet_days=28,
-                  peak_share=0.25, run_raise_value=20000, shift_share=0.20, shift_standard_errors=2, small_value=100)
+                  peak_share=0.25, run_raise_value=20000, run_cut_value=20000, shift_share=0.20, shift_standard_errors=2, small_value=100)
 LABEL_SETTINGS = {"approval_valid_hours": 24, "label_cutoffs": asdict(CUTOFFS),
                   "demand_read": "not_required", "tracing": "not_sent", "documents": "none",
                   "memory": "none", "read_filters": {"sku": "sku", "site": "site_id"}}  # for a settings file

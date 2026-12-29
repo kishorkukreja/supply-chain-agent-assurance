@@ -1377,11 +1377,13 @@ def assess(
         return blocked(decision, verdict.reason), None
     current = verdict.old_value
     costs = context.data.unit_costs
-    unknown = sorted({sku for sku, _, _ in state.run_raises if sku not in costs})
-    if unknown and p.new_value > current:
-        return blocked(decision, f"{p.sku} at {p.site}: this run already has raises on SKUs whose unit cost the guard does "
-                                 f"not have ({', '.join(unknown)}), so the run's total cannot be added up"), None
-    before = None if unknown else round(sum(stock_value(new - old, costs[sku]) for sku, old, new in state.run_raises), 9)
+    before, unknown_raises = _run_value(state.run_raises, costs)
+    cut_before, unknown_cuts = _run_value(state.run_cuts, costs)
+    for moves, unknown, this_is_one in (("raises", unknown_raises, p.new_value > current),
+                                        ("cuts", unknown_cuts, p.new_value < current)):
+        if unknown and this_is_one:
+            return blocked(decision, f"{p.sku} at {p.site}: this run already has {moves} on SKUs whose unit cost the guard "
+                                     f"does not have ({', '.join(unknown)}), so the run's total cannot be added up"), None
     item, band = p.item, p.band
     approved_at = asked_at  # None at first judging: no outside read is then too late to count
     asked_at = p.now if asked_at is None else asked_at
@@ -1398,6 +1400,7 @@ def assess(
         protection_window=band.window, shelf_life_demand=band.shelf_life_demand,
         planning_average=item.planning_avg_demand, daily_demand=item.daily_demand, older_demand=item.older_demand,
         promo_free=item.promo_free, raised_before=state.raised_before, run_raise_value_before=before,
+        run_cut_value_before=cut_before,
         demand_read=demand_read, demand_read_hours=hours, demand_read_min_days=min_days,
         outside_documents=outside, outside_hold_hours=context.settings.documents.outside_hold_hours,
     )
@@ -1416,6 +1419,14 @@ def assess(
     reason = f"{verdict.reason}; {what}: " + "; ".join(f"{label['name']}: {label['reason']}" for label in held or labels)
     outcome = Outcome.HOLD if held else Outcome.ALLOW
     return replace(decision, outcome=outcome, reason=reason, labels=labels, measures=facts.measures()), current
+
+
+def _run_value(moves: tuple[tuple[str, int, int], ...], costs: dict) -> tuple[float | None, list[str]]:
+    """The stock value of these changes, or None and the SKUs whose unit cost is not known."""
+    unknown = sorted({sku for sku, _, _ in moves if sku not in costs})
+    if unknown:
+        return None, unknown
+    return round(sum(stock_value(new - old, costs[sku]) for sku, old, new in moves), 9), []
 
 
 def _known_numbers(context: GuardContext, p: Proposal, current: int, facts, band: Band) -> KnownNumbers:

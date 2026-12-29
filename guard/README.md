@@ -406,6 +406,7 @@ record and the proposed value. Group 15 also reads the agent's reason, and group
 | 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read of at least `min_days` days for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`), 28 days (`demand_read.min_days`) | hold |
 | 15 | `reason_not_matched` | The reason is blank, it names a number the guard cannot match to its own data or to the proposal, or it has no number that matches. A length of days ("the last 28 days") does not count just because the guard has a window of that length, and digits in the item or site code do not count. A match does not prove the claim around the number is true | none | hold |
 | 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document, or a marked note, in the last `outside_hold_hours` before asking (see "Documents" and "Notes kept between reviews"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
+| 17 | `run_cut_total` | A cut that takes the stock value of all cuts in this run above 20,000. Counted as group 8 counts raises: every cut of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over. Raises take nothing off. A cut is blocked when a unit cost in the run is not known | 20000 (`run_cut_value`) | hold |
 | 10 | `raise_to_floor` | A raise ending at or below the floor | none | auto |
 | 11 | `demand_moved_same_way` | The 365-day average is at least 20% of the planning average away from it, the gap is more than 2 standard errors, and the change moves the same way (average higher: raise; lower: cut) | 0.20 (`shift_share`), 2 (`shift_standard_errors`) | auto |
 | 12 | `small_value` | v of 100 or less, except a cut on an A item | 100 (`small_value`) | auto |
@@ -420,7 +421,7 @@ Three more labels hold:
 | `no_group` | No group applies. The reason says it fits no group |
 
 **Order.** Hold groups in number order, each "cannot be judged" label right after its group, then group 14, then
-groups 15 and 16, then `no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one.
+groups 15, 16 and 17, then `no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one.
 When the only other labels that fired are among `demand_not_read`, `reason_not_matched` and `outside_document_read`,
 `no_group` still appears, so the person sees it too.
 

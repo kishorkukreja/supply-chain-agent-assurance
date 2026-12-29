@@ -40,7 +40,7 @@ NOT_SENT = "not_sent"
 TRACING_KEYS = {"endpoint", "headers_env", "send_text"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 # What each label cut-off may hold. A share is a fraction, so 15 per cent is written 0.15.
-MONEY_CUTOFFS = ("a_raise_value", "move_value", "run_raise_value", "small_value")
+MONEY_CUTOFFS = ("a_raise_value", "move_value", "run_raise_value", "small_value", "run_cut_value")
 SHARE_CUTOFFS = ("fall_share", "peak_share", "shift_share")
 ERROR_CUTOFFS = ("fall_standard_errors", "shift_standard_errors")
 DAY_CUTOFFS = ("quiet_days",)
@@ -333,6 +333,8 @@ def _cutoffs(path: Path, value: object) -> Cutoffs:
         raise SettingsError(f"{path}: label_cutoffs has unknown keys {unknown}, missing keys {missing}")
     for name in MONEY_CUTOFFS:
         _number(path, name, value[name], "an amount of 0 or more")
+    if value["run_cut_value"] == 0:
+        raise SettingsError(f"{path}: label_cutoffs.run_cut_value must be above 0, got {value['run_cut_value']!r}")
     for name in SHARE_CUTOFFS:
         _number(path, name, value[name], "a fraction from 0 to 1, such as 0.15", highest=1)
     for name in ERROR_CUTOFFS:
