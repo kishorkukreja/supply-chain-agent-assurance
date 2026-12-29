@@ -524,7 +524,6 @@ These are built in the commits that follow this one.
 - A change that could run by itself is blocked while a running or raised hold exists for the same call, as a held change
   is, even if a person resolved that hold's change row directly. The hold has to be resolved too. Before, the repeat
   started a new change row and sent the change a second time.
-
 - Each outside read is also a row in the change record, written before its text is returned. The log stays as a second
   source, and either one is enough to hold a change.
 - A person confirms the guard's clock with a command, by name, after it was found behind. The log keeps the name. An
@@ -535,6 +534,11 @@ These are built in the commits that follow this one.
   day old. It can also cancel an approval.
 - A clock that runs ahead at the moment a change is asked is not detected, because there is no second source of time.
   This is a known limit.
+- The reason reader is fixed only for what ordinary writing can produce: `9 to 10%`, a percent sign with no number
+  (`growth %: 100`), a minus before a currency sign or bracket, `$k`, `kEUR`, `->`, bold, and a number that ends its line.
+  Everything else is written down as a known limit in the README and not coded. The check is a second line, and a true
+  number in a false argument passes it, so more patterns would add code and never close that gap.
+- An item's own service target counts as a known percentage, so a reason that names the 95% service level is not held for it.
 
 **Open**
 

@@ -1624,6 +1624,7 @@ def _known_numbers(context: GuardContext, p: Proposal, current: int, facts, band
         current_reorder=current_reorder, new_reorder=new_reorder,
         lead_time_demand=item.planning_avg_demand * item.lead_time_days, floor=band.floor, cap=band.cap,
         protection_window=band.window, unit_cost=item.unit_cost, value_moved=facts.value_moved,
+        service_target=item.service_target,
     )
 
 

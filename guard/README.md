@@ -685,7 +685,9 @@ A reason longer than 2000 characters is held and is not parsed. At most 20 unmat
   decimals they look like), and more than one digit starting with 0 (`0101`).
 - **On the left** the number stands at the start, or after whitespace, an opening bracket or quote, one of `, ; : = ~ ≈ < > ≤ ≥ → —`,
   a currency sign, or a `+` that itself stands at the start or after whitespace or an opening bracket. The known numbers
-  carry no sign, so a minus (`-1%`), `.1`, `%100`, `x10`, `Q4` and `#3` are unreadable. So is a number after the word
+  carry no sign, so a minus (`-1%`), `.1`, `%100`, `x10`, `Q4` and `#3` are unreadable. A minus or hyphen that touches
+  the currency sign or opening bracket in front of the number counts too (`-$101`, `-(101)`), and so does U+2212, even
+  across a space (`− 101`). A dash with spaces (`stock - 101`) is read. So is a number after the word
   `times`, or after `^`, `/`, `÷` or `%`.
 - **On the right**, glued letters are read only for `day`, `days`, `unit`, `units` and the percent words (`10x`, `10e9`,
   `101k` and `101kunits` are unreadable). A hyphen and a word follows the same table (`28-day`, `100-percent`; `20-fold`
@@ -697,7 +699,20 @@ A reason longer than 2000 characters is held and is not parsed. At most 20 unmat
   mil, mln, thou, grand, times, any word ending in fold, bps, percentage, basis, with an optional s) makes it
   unreadable; and so does any word of one or two letters that is not a common English word from a short list
   (`k`, `m`, `bn`, `cr`, `pp`, `kg` and the like). A next word with a letter outside plain English, or with a
-  combining mark, is unreadable too, because a size word can hide behind letters that look the same.
+  combining mark, is unreadable too, because a size word can hide behind letters that look the same. So is a word that
+  starts with a small letter and has a capital later (`kEUR`; `SKUs` is read). Currency signs are skipped like spaces
+  in that gap, so the size letter in `101 $k` is seen, and `101 $` is read. After the number and that gap, the next
+  character must be a letter, a digit, one of `, ; : . ! ? = < > → — …`, a closing bracket or quote, or one of `& + ≈ ≤ ≥`;
+  anything else (`~`, `_`, `·`, `✕`, `⁄`, a control character, an emoji, `|`) is unreadable. When the gap holds a line
+  break and no letter or percent sign follows, the number ended with its line and is read.
+- **Lines, arrows and bold.** A line break (`\n`, `\r`, U+2028, U+2029) between digits ends a number: `101\n\n10 a day`
+  is 101 and 10. Other whitespace joins as before. `->` is read as `→`. The markers of `**text**` are dropped, as they are when it is shown, only when it is
+  real bold: the opening `**` is not after a letter, digit or `*`, the closing one is not before one, and no `*` or line break is inside.
+  So `2**3` and `10**9` stay unreadable.
+- **Percentages next to numbers.** A plain number joined by exactly `to`, `and`, `or` or `&` (not a comma) to a percentage
+  is a percentage too: `rose 9 to 10%`, `9 or 10 percent`. A percent sign or word to the left of a number that belongs to
+  no number makes it unreadable (`growth %: 100`, `growth (%): 100`, `growth pct = 100`), looking left past whitespace and
+  `: = ) ]`. One right after a number is that number's own: `10%: 101`, `(10%) 101`.
 - **Windows in a list.** A plain number, or one with a hanging hyphen, before `and`, `or`, `&` or `,` and then a window is a window
   too: `7 and 28 days`, `7- and 28-day`, `7, 14 and 28 days`. A hanging hyphen anywhere else is unreadable. `to` is not a list word.
 - **Products.** `<number> x <number>` (also `X`, `*` and `×`, with whitespace on both sides) is read: each number is checked
@@ -708,7 +723,7 @@ A reason longer than 2000 characters is held and is not parsed. At most 20 unmat
 
 A readable number matches a known plain value when it equals that value rounded to the written decimals (half up or half
 even) and is within 5% of it. Zero matches only zero. A percentage matches only a known percentage: the change in safety
-stock, in reorder point, or in demand against a year earlier. A size word never matches. Window lengths
+stock, in reorder point, in demand against a year earlier, or the item's own service target (95% for 0.95). A size word never matches. Window lengths
 7, 14, 28, 30, 90, 182 and 365 match only as day lengths. Whole cover days are added only when
 at most 3 values fit; the exact cover stays.
 
@@ -717,6 +732,19 @@ in words, such as "101, that is thousand". `1, 100` is read as the two numbers 1
 only of digits hides the same digits wherever they stand as a whole word. A match does not prove the claim around the
 number. A reason with no numbers waits. This also makes some honest forms wait: minus signs, ranges such as `10-14`, dates, times of
 day, a unit of one or two letters such as `kg`, and a number followed by a word with an accent.
+
+Not read, and written down as limits, with no code:
+- A percent word further away (`100 or so percent`).
+- Size words not on the list (`mio`, `bln`, `mill`, `ths`, `kunits`, `quadrillion`, `per mille`, `pcnt`), and a size word
+  after a bracket with other words in it.
+- Text shown in another order, and digits of mixed scripts.
+- Lookalike thousands separators.
+- Emoji digits and very new digits.
+- An item code shaped like a quantity (`10X`).
+- Honest forms that wait: formulas with units or without spaces, weeks, `28 calendar days`, `7/14/28-day`, `10 / day`.
+
+The check is a second line. A true number in a false argument passes it, so a determined writer does not need odd
+characters. The reader fixes what ordinary writing can produce and stops there.
 
 **Demand read first.** When `demand_read` is not `not_required`, a raise or a cut is held unless the guard's own audit
 log shows that this same agent completed a `ReadData` of the setting's dataset, with filters for this sku and site

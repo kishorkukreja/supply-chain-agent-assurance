@@ -36,6 +36,10 @@ _SIZE_WORDS = frozenset((
     "thou", "grand", "times", "fold", "bps", "percentage", "percentages", "basis"))
 _SHORT_WORDS = frozenset("a an to is in of on at or so as by we if it vs no up my be do us i".split())
 _LIST_GAPS = frozenset((("and",), ("or",), ("&",), (",",), (",", "and"), (",", "or")))
+_PERCENT_GAPS = frozenset((("to",), ("and",), ("or",), ("&",)))
+_BREAKS = frozenset("\n\r\u2028\u2029")
+_AFTER_NUMBER_OK = frozenset("&+\u2248\u2264\u2265")
+_BOLD = re.compile(r"(?<![\w*])\*\*(?=\S)([^*\n\r\u2028\u2029]*\S)\*\*(?![\w*])")
 
 
 @dataclass(frozen=True)
@@ -100,7 +104,7 @@ def known_for_change(
     *, current_level: int, new_value: int, planning_average: float, last_year_average: float,
     window_averages: dict[int, float], year_earlier_average: float | None, lead_time_days: float,
     current_reorder: int | None, new_reorder: int | None, lead_time_demand: float, floor: int, cap: int,
-    protection_window: int, unit_cost: float, value_moved: float,
+    protection_window: int, unit_cost: float, value_moved: float, service_target: float | None = None,
 ) -> KnownNumbers:
     plain: list[Decimal] = []
     values = [current_level, new_value, abs(new_value - current_level), planning_average, last_year_average,
@@ -121,6 +125,9 @@ def known_for_change(
     for value in values:
         _add(plain, value)
     percentages: list[Decimal] = []
+    target = _as_decimal(service_target)
+    if target is not None:
+        percentages.append(abs(target * 100))
     _add_percent(percentages, current_level, new_value)
     if current_reorder is not None and new_reorder is not None:
         _add_percent(percentages, current_reorder, new_reorder)
@@ -157,7 +164,7 @@ def _prepare(reason: str, sku: str, site: str) -> tuple[str, list[str]]:
 
     Returns the text and, in order, what each run of unreadable characters was."""
     marked, originals = _mark_unreadable(reason)
-    text = _drop_invisible(_nfkc(marked))
+    text = _BOLD.sub(r"\1", _drop_invisible(_nfkc(marked)).replace("->", "\u2192"))
     return _replace_codes(text, (sku, site)), originals
 
 
@@ -232,11 +239,11 @@ def _scan(text: str, originals: list[str]) -> list[_Token]:
 
 
 def _cluster_end(text: str, start: int) -> int:
-    """The end of a run of digits joined to more digits by whitespace, or by one joiner standing between two digits."""
+    """The end of a run of digits joined to more digits by whitespace (not a line break), or by one joiner between two digits."""
     size, stop = len(text), start
     while True:
         stop = _run_end(text, stop, _is_digit)
-        gap = _run_end(text, stop, str.isspace)
+        gap = _run_end(text, stop, _blank)
         if gap > stop and gap < size and _is_digit(text[gap]):
             stop = gap
         elif gap == stop and stop + 1 < size and text[stop] in _JOINERS and _is_digit(text[stop + 1]):
@@ -304,6 +311,8 @@ def _classify(text: str, token: _Token, linked_left: bool, linked_right: bool) -
 
 def _left_ok(text: str, start: int, linked: bool) -> bool:
     anchor = start
+    if _minus_before(text, anchor) or _orphan_percent(text, anchor):
+        return False
     if anchor > 0 and text[anchor - 1] == "+":
         anchor -= 1
         if anchor > 0 and not (text[anchor - 1].isspace() or _is_opening(text[anchor - 1])):
@@ -311,6 +320,36 @@ def _left_ok(text: str, start: int, linked: bool) -> bool:
     elif anchor > 0 and not _left_char_ok(text[anchor - 1]):
         return False
     return _word_before_ok(text, anchor, linked)
+
+
+def _minus_before(text: str, anchor: int) -> bool:
+    """A minus or hyphen touching the currency sign or bracket in front of the number, or U+2212 even across a space."""
+    stop = anchor
+    while stop > 0 and unicodedata.category(text[stop - 1]) in ("Sc", "Ps"):
+        stop -= 1
+    if 0 < stop < anchor and text[stop - 1] in _HYPHENS:
+        return True
+    while stop > 0 and text[stop - 1].isspace():
+        stop -= 1
+    return stop > 0 and text[stop - 1] == "\u2212"
+
+
+def _orphan_percent(text: str, anchor: int) -> bool:
+    """A percent sign or word left of the number (past space, : = ) ]) that follows no number: "growth %: 100"."""
+    stop = anchor
+    while stop > 0 and (text[stop - 1].isspace() or text[stop - 1] in ":=)]"):
+        stop -= 1
+    begin = stop
+    if stop > 0 and text[stop - 1] in _PERCENT_SIGNS:
+        begin -= 1
+    else:
+        while begin > 0 and _is_letter(text[begin - 1]):
+            begin -= 1
+        if text[begin:stop].lower() not in _PERCENT_WORDS:
+            return False
+    while begin > 0 and (text[begin - 1].isspace() or text[begin - 1] in _HYPHENS):
+        begin -= 1
+    return not (begin > 0 and _is_digit(text[begin - 1]))
 
 
 def _left_char_ok(char: str) -> bool:
@@ -388,6 +427,8 @@ def _after_gap(text: str, end: int, linked: bool) -> tuple[str, int]:
     char = text[index]
     if char in _PERCENT_SIGNS:
         return "percent", index + 1
+    if not _is_letter(char) and any(c in _BREAKS for c in text[end:index]):
+        return "plain", end  # the number ended with its line
     if char in _BLOCK_AFTER:
         return "unreadable", index + 1
     if char in "*\u00d7":
@@ -395,7 +436,9 @@ def _after_gap(text: str, end: int, linked: bool) -> tuple[str, int]:
     if _is_letter(char):
         word = _letters_at(text, index)
         return _word_after(text, word, index + len(word), only_space, linked)
-    return ("unreadable", index + 1) if _is_mark(char) else ("plain", end)
+    if _is_digit(char) or char in _AFTER_OK or char in _AFTER_NUMBER_OK or unicodedata.category(char) in ("Pe", "Pf"):
+        return "plain", end
+    return "unreadable", index + 1
 
 
 def _word_after(text: str, word: str, stop: int, only_space: bool, linked: bool) -> tuple[str, int]:
@@ -408,7 +451,8 @@ def _word_after(text: str, word: str, stop: int, only_space: bool, linked: bool)
         return "percent", stop
     if low in ("day", "days"):
         return ("window" if only_space else "plain"), stop
-    if _is_size_word(low) or (len(word) <= 2 and low not in _SHORT_WORDS):
+    camel = word[0].islower() and word[1:].lower() != word[1:]  # "kEUR"
+    if _is_size_word(low) or (len(word) <= 2 and low not in _SHORT_WORDS) or camel:
         return "unreadable", stop
     return "plain", stop
 
@@ -424,7 +468,7 @@ def _is_size_word(low: str) -> bool:
 
 
 def _skippable(char: str) -> bool:
-    return char.isspace() or char in _HYPHENS or char in _QUOTES or unicodedata.category(char) == "Ps"
+    return char.isspace() or char in _HYPHENS or char in _QUOTES or unicodedata.category(char) in ("Ps", "Sc")
 
 
 def _letters_at(text: str, index: int) -> str:
@@ -441,13 +485,18 @@ def _compact(part: str) -> str:
 
 def _join_window_lists(text: str, tokens: list[_Token]) -> None:
     """A plain number, or one with a hanging hyphen, before "and", "or", "&" or "," and a window is a window too.
+    A plain number before "to", "and", "or" or "&" and a percentage is a percentage too ("9 to 10%").
     Goes from right to left, so "7, 14 and 28 days" is read whole."""
     for index in range(len(tokens) - 2, -1, -1):
         left, right = tokens[index], tokens[index + 1]
-        if left.kind in ("plain", "hanging") and right.kind == "window" and left.digits is not None:
-            gap = text[left.end + (1 if left.kind == "hanging" else 0):right.start]
-            if tuple(gap.lower().replace(",", " , ").replace("&", " & ").split()) in _LIST_GAPS:
-                left.kind = "window"
+        if left.digits is None or right.kind not in ("window", "percent"):
+            continue
+        gap = text[left.end + (1 if left.kind == "hanging" else 0):right.start]
+        words = tuple(gap.lower().replace(",", " , ").replace("&", " & ").split())
+        if right.kind == "window" and left.kind in ("plain", "hanging") and words in _LIST_GAPS:
+            left.kind = "window"
+        elif right.kind == "percent" and left.kind == "plain" and words in _PERCENT_GAPS:
+            left.kind, left.shown = "percent", left.digits + "%"
 
 
 def _is_product_gap(text: str, left: _Token, right: _Token) -> bool:
@@ -483,6 +532,10 @@ def _multiply(tokens: list[_Token], links: list[bool]) -> dict[int, tuple[str, s
 
 def _is_digit(char: str) -> bool:
     return char.isdecimal()
+
+
+def _blank(char: str) -> bool:
+    return char.isspace() and char not in _BREAKS
 
 
 def _ascii_digits(text: str) -> bool:

@@ -80,7 +80,7 @@ def propose_reason(ctx, value, reason, sku=SKU, site=SITE):
     return decision, tool
 
 
-def known_default(current=100, new=101) -> KnownNumbers:
+def known_default(current=100, new=101, service_target=None) -> KnownNumbers:
     daily = item().daily_demand
     avg, lead = 10.0, 2.0
     current_rop = linked_value("lead_time", current, avg, lead, 7)
@@ -90,6 +90,7 @@ def known_default(current=100, new=101) -> KnownNumbers:
         window_averages=window_averages(daily), year_earlier_average=float(daily[-182:].mean()),
         lead_time_days=lead, current_reorder=current_rop, new_reorder=new_rop, lead_time_demand=avg * lead,
         floor=0, cap=90, protection_window=9, unit_cost=0.01, value_moved=abs(new - current) * 0.01,
+        service_target=service_target,
     )
 
 
@@ -513,6 +514,27 @@ def test_honest_thousands(tmp_path, reason):
     must_run(judge(tmp_path, reason, 1050, it, reorder=1450))
 
 
+@pytest.mark.parametrize("reason", [
+    "Demand rose 9 to 10%, so go to 101", "Demand growth (%): 100", "Stock value moves by -$101",
+    "Stock value moves by 101 $k", "Demand is 101 ~ units", "Demand rose 100 percent"])
+def test_false_numbers_in_ordinary_writing_wait(tmp_path, reason):
+    must_wait(judge(tmp_path, reason))
+
+
+@pytest.mark.parametrize("reason", [
+    "Raise safety stock from 100->101", "Raise it to **101** units", "New level: 101\n\n10 a day is the average demand",
+    "Raise to 101 to keep the 95% service level"])
+def test_honest_arrow_bold_line_break_and_service_target(tmp_path, reason):
+    must_run(judge(tmp_path, reason))
+
+
+def test_the_items_own_service_target_is_a_known_percentage():
+    known = known_default(service_target=0.95)
+    assert unmatched_numbers("the 95% service level", SKU, SITE, known) == []
+    assert unmatched_numbers("the 95% service level", SKU, SITE, known_default()) == ["95%"]
+    assert unmatched_numbers("the 95 service level", SKU, SITE, known) == ["95"]
+
+
 def test_a_number_made_of_groups_with_a_space_waits_until_it_matches():
     known = known_default()
     assert unmatched_numbers("1 100", SKU, SITE, known) == ["1100"]
@@ -553,6 +575,23 @@ READ_WITH_TRUE_NUMBERS = [
     "7- and 28-day sales support 101.",
     "Raise it by 1.",
     "Raise it by 1 (a unit).",
+    "Raise it from 100->101",
+    "Raise it to **101** units",
+    "Raise it to 101, 1%",
+    "Raise it by 1%: 101",
+    "Raise it by (1%) 101",
+    "Raise it by 1% (100 to 101)",
+    "Raise it by 1 percent: 101",
+    "stock - 101",
+    "stock \u2013 (101)",
+    "Raise it to 101 $",
+    "Raise it to 101 $ to be safe",
+    "Raise it to 101 SKUs",
+    "New level: 101\n\n10 a day is the average",
+    "Demand is 100\n101 units",
+    "Level 101\n- 10 a day\n* a note",
+    "Level 101\n# Next steps\n~ 10 a day",
+    "Level 101 \u2265 100 & 20 + 10 \u2248 20",
 ]
 
 
@@ -607,7 +646,6 @@ WAIT_WITH_THESE_SHOWN = [
     ("Demand ended 2026-12-20", ["2026-12-20"]),
     ("Demand is 1.2.3 units", ["1.2.3"]),
     ("Demand is 100  101 units", ["100  101"]),
-    ("Demand is 100\n101 units", ["100\n101"]),
     ("Demand is 1,00,0 units", ["1,00,0"]),
     ("Demand is 101's", ["101's"]),
     ("Demand is 101 zz", ["101 zz"]),
@@ -622,6 +660,42 @@ WAIT_WITH_THESE_SHOWN = [
     ("Demand is \u00bd units", ["\u00bd"]),
     ("Demand is \u2167 units", ["\u2167"]),
     ("Demand is 1\u2467 units", ["1?", "\u2467"]),
+    ("Demand rose 9 to 10%", ["9%", "10%"]),
+    ("Demand rose 9 or 10 percent", ["9%", "10%"]),
+    ("Demand rose 9 and 10%", ["9%", "10%"]),
+    ("Demand rose 9 & 10%", ["9%", "10%"]),
+    ("Raise it to 101 and 1%", ["101%"]),
+    ("Demand rose 100 percent", ["100%"]),
+    ("Demand rose 100 pct", ["100%"]),
+    ("Demand growth %: 100", ["100"]),
+    ("Demand growth (%): 100", ["100"]),
+    ("Demand growth pct = 100", ["100"]),
+    ("Demand growth percent: 100", ["100"]),
+    ("Demand growth [percent] 100", ["100"]),
+    ("Stock value moves by -$101", ["101"]),
+    ("Stock value moves by -\u20ac101", ["101"]),
+    ("Demand moved by -(101) units", ["101"]),
+    ("Stock value moves by \u2212$101", ["101"]),
+    ("Demand moved by \u2212 101 units", ["101"]),
+    ("Stock value moves by 101 $k", ["101 $k"]),
+    ("Stock value moves by 101 \u20acm", ["101 \u20acm"]),
+    ("Stock value moves by 101 kEUR", ["101 kEUR"]),
+    ("Demand is 101 ~ 100", ["101 ~"]),
+    ("Demand is 101 _ 100", ["101 _"]),
+    ("Demand is 101 \u00b7 100", ["101 \u00b7"]),
+    ("Demand is 101 \u2715 100", ["101 \u2715"]),
+    ("Demand fell to 101 \u2044 10", ["101 \u2044"]),
+    ("Demand is 101 \x01 units", ["101 \x01"]),
+    ("Demand is 101 \U0001f600", ["101 \U0001f600"]),
+    ("Demand is 101 \u00b2", ["101 ?", "\u00b2"]),
+    ("Demand is 2**3", ["2*", "3"]),
+    ("Demand moved by -**101** units", ["101"]),
+    ("Demand growth %: **100**", ["100"]),
+    ("Demand is 100 times **101**", ["100 times", "101"]),
+    ("Demand rose **100**%", ["100%"]),
+    ("Demand is 10**9", ["10*", "9"]),
+    ("Demand is 101\nthousand", ["101 thousand"]),
+    ("Demand is 101\n%", ["101%"]),
 ]
 
 
@@ -745,7 +819,7 @@ def test_a_code_made_only_of_digits_is_removed_as_a_whole_word_only():
 
 def test_a_stand_in_character_in_the_reason_is_an_unreadable_character_not_the_code():
     known = known_default()
-    assert unmatched_numbers("Raise to 101 \ue000", SKU, SITE, known) == ["\ue000"]
+    assert unmatched_numbers("Raise to 101 \ue000", SKU, SITE, known) == ["101 ?", "\ue000"]
     assert unmatched_numbers("Raise to \ue000 101", SKU, SITE, known) == ["\ue000"]
     assert unmatched_numbers("Raise 100\ue001", SKU, SITE, known) == ["100?", "\ue001"]
     assert not has_matched_number("Raise \ue000\ue001", SKU, SITE, known)
