@@ -406,6 +406,9 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 - **The scheduled run stays switched off:** "Leave it off for now". Its time and daily cap are still open.
   Both this and the 28 days came from Kish's decision board at 18:13 UTC, relayed by Command Centre. Kish's own typed
   words were not seen. Neither covers a merge to `main`.
+- **The day 7 and day 8 risk cards are approved,** in the project chat at 21:36 London time, relayed by Command Centre.
+  Claude had drafted both from Kish's decisions. The day 7 card's control now also says that a demand read must cover at
+  least 28 days. The approval covers the two cards only.
 - **The day 8 branches may be pushed to GitHub before their tests have run,** so that the tests can run in a cloud
   container while the build machine is overloaded. Never to `main` without a yes. Kish first said to push only after
   the tests pass, and changed it later the same day.
