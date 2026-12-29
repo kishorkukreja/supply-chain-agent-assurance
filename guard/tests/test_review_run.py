@@ -6,12 +6,15 @@ kills it, so a broken test ends instead of hanging."""
 import itertools
 import json
 import os
+import pty
+import select
 import shlex
 import signal
 import sqlite3
 import subprocess
 import sys
 import threading
+import time
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -20,7 +23,7 @@ import yaml
 
 from guard.audit import AuditLog
 from guard.change_record import ChangeRecord
-from guard.review_run import Relay, run_in_review
+from guard.review_run import SIGNALS, Relay, run_in_review
 from guard.reviews import add_table, close_review, main, open_at, open_review, read_reviews, read_roster
 from guard.settings import REPO_DIR
 from guard.tests.helpers import LABEL_SETTINGS
@@ -37,11 +40,12 @@ NEVER = "__never_started__"
 PRELUDE = "import signal, sys; signal.alarm(60)\n"  # a script that is left behind ends by itself
 READY_THEN = PRELUDE + 'print("ready", flush=True); sys.stdin.readline(); sys.exit(int(sys.argv[1]))'
 NOTES_SIGNALS = PRELUDE + """
+import os
 log, code = sys.argv[1], int(sys.argv[2])
 def note(number, frame):
     with open(log, "a") as out:
         out.write(f"{number}\\n")
-    print("got", number, flush=True)
+    os.write(1, f"got {number}\\n".encode())  # print() here could meet the print of "ready" half way
 for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
     signal.signal(number, note)
 print("ready", flush=True)
@@ -109,7 +113,7 @@ class Launched:
         with self.stderr_path.open("w") as err:
             self.proc = subprocess.Popen(
                 [sys.executable, "-m", "guard.reviews", *argv], cwd=REPO_DIR, env=env, stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE, stderr=err, text=True)
+                stdout=subprocess.PIPE, stderr=err, text=True, start_new_session=True)  # no terminal, as in a job
         self.watchdog = threading.Timer(WAIT, self.proc.kill)
         self.watchdog.start()
 
@@ -273,21 +277,183 @@ def test_a_review_that_cannot_be_closed_is_reported_and_the_code_is_kept(world, 
     code, out, err = finish(world, python(drops_the_table))
     assert (code, out) == (expected, "")
     assert "review #1 could not be closed" in err and "stays open until " in err and "+00:00" in err
-    how = f"python -m guard.reviews --client {shlex.quote(str(world.client_file))} close 1 --as {PERSON}"
+    how = f"python -m guard.reviews --client {shlex.quote(str(world.client_file))} close 1 --as={PERSON}"
     assert f"close it with: {how}" in err
     assert audit_events(world) == ["review_opened"]
+
+
+@pytest.mark.parametrize("number", [signal.SIGQUIT, signal.SIGUSR1, signal.SIGUSR2], ids=lambda n: n.name)
+def test_a_signal_the_command_does_not_handle_ends_the_command_and_not_the_launcher(world, number):
+    run = launch(world, python(PRELUDE + "print('ready', flush=True); sys.stdin.readline()"))
+    assert run.line() == "ready"
+    run.proc.send_signal(number)
+    code, _, err = run.end()
+    assert code == 128 + number  # the command died of it and the launcher reported that, so it was not killed itself
+    assert reviews(world)[0].closed_by == PERSON and "closed" in err
+
+
+def process_state(pid: int) -> str:
+    with open(f"/proc/{pid}/stat") as stat:
+        return stat.read().rsplit(")", 1)[1].split()[0]
+
+
+def test_a_stopped_command_is_continued_so_that_it_acts_on_the_signal(world):
+    run = launch(world, python(PRELUDE + "import os; print(os.getpid(), flush=True); sys.stdin.readline()"))
+    pid = int(run.line())
+    try:
+        os.kill(pid, signal.SIGSTOP)
+        end = time.monotonic() + WAIT
+        while process_state(pid) != "T":
+            assert time.monotonic() < end
+            time.sleep(0.05)
+        run.proc.send_signal(signal.SIGTERM)
+        code, _, _ = run.end()
+        assert code == 128 + signal.SIGTERM
+    finally:
+        try:
+            os.kill(pid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def test_a_signal_that_was_ignored_at_the_start_stays_ignored_and_the_command_inherits_it(world):
+    command = ["nohup", sys.executable, "-m", "guard.reviews", *run_args(world), "--",
+               *python(PRELUDE + "print('ready', flush=True); sys.stdin.readline()")]
+    proc = subprocess.Popen(command, cwd=REPO_DIR, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                            stderr=subprocess.DEVNULL, text=True, start_new_session=True)
+    watchdog = threading.Timer(WAIT, proc.kill)
+    watchdog.start()
+    try:
+        assert proc.stdout.readline() == "ready\n"
+        proc.send_signal(signal.SIGHUP)
+        with pytest.raises(subprocess.TimeoutExpired):
+            proc.wait(timeout=1)  # a launcher that took the signal would pass it on and end the command at once
+        proc.stdin.write("go\n")
+        proc.stdin.close()
+        assert proc.wait(timeout=WAIT) == 0
+    finally:
+        watchdog.cancel()
+        proc.kill()
+    assert reviews(world)[0].closed_by == PERSON
+
+
+class OnATerminal:
+    """The launcher as the foreground process of a pseudo terminal. It is killed, with all it started, at the end."""
+
+    def __init__(self, world, command):
+        self.pid, self.fd = pty.fork()
+        if self.pid == 0:  # the child: its own session, with the terminal as its controlling terminal
+            os.chdir(REPO_DIR)
+            os.execv(sys.executable, [sys.executable, "-m", "guard.reviews", *run_args(world), "--", *command])
+        self.seen = b""
+
+    def wait_for(self, word: bytes) -> None:
+        end = time.monotonic() + WAIT
+        while word not in self.seen:
+            assert time.monotonic() < end, self.seen
+            if select.select([self.fd], [], [], 0.2)[0]:
+                try:
+                    self.seen += os.read(self.fd, 4096)
+                except OSError:
+                    assert word in self.seen, self.seen
+                    return
+
+    def write(self, data: bytes) -> None:
+        os.write(self.fd, data)
+
+    def exit_code(self) -> int:
+        end = time.monotonic() + WAIT
+        while time.monotonic() < end:
+            done, status = os.waitpid(self.pid, os.WNOHANG)
+            if done:
+                return os.waitstatus_to_exitcode(status)
+            time.sleep(0.05)
+        pytest.fail(f"the launcher did not end: {self.seen!r}")
+
+    def kill(self) -> None:
+        subprocess.run(["pkill", "-9", "-s", str(self.pid)], check=False)  # everything in its session
+        try:
+            os.waitpid(self.pid, 0)
+        except ChildProcessError:
+            pass
+        os.close(self.fd)
+
+
+def test_a_command_in_a_terminal_can_read_it(world):
+    terminal = OnATerminal(world, python(PRELUDE + "print('ready', flush=True); print('got', sys.stdin.readline().strip())"))
+    try:
+        terminal.wait_for(b"ready")
+        terminal.write(b"hello\n")
+        terminal.wait_for(b"got hello")  # a command in the background of the terminal is stopped when it reads
+        assert terminal.exit_code() == 0
+    finally:
+        terminal.kill()
+    assert reviews(world)[0].closed_by == PERSON
+
+
+def test_ctrl_c_in_a_terminal_ends_a_command_that_is_not_reading(world):
+    terminal = OnATerminal(world, python(PRELUDE + "import time; print('ready', flush=True); time.sleep(50)"))
+    try:
+        terminal.wait_for(b"ready")
+        terminal.write(b"\x03")
+        assert terminal.exit_code() == 128 + signal.SIGINT
+    finally:
+        terminal.kill()
+    assert reviews(world)[0].closed_by == PERSON
+
+
+def test_ctrl_c_in_a_terminal_reaches_the_command_once(world, tmp_path):
+    log = tmp_path / "signals.txt"
+    terminal = OnATerminal(world, python(NOTES_SIGNALS, str(log), "0"))
+    try:
+        terminal.wait_for(b"ready")
+        terminal.write(b"\x03")
+        terminal.wait_for(b"got 2")
+        time.sleep(0.5)  # a second copy, if the launcher passed it on too, comes within this time
+        terminal.write(b"\n")
+        assert terminal.exit_code() == 0
+    finally:
+        terminal.kill()
+    assert log.read_text().split() == [str(int(signal.SIGINT))]
+
+
+@pytest.mark.parametrize("folder, person", [
+    ("plain", PERSON), ("José", "-bob"), ("a\\b", "o'brien"), ("it's", "a\u200bb\\c")],
+    ids=["plain", "a dash first and a non-ASCII folder", "a quote and a backslash", "an invisible character"])
+def test_the_printed_close_command_works_when_pasted_into_bash_and_shows_no_raw_control_character(
+        world, tmp_path, folder, person):
+    inside = tmp_path / folder
+    inside.mkdir()
+    client_file = inside / "client.yaml"
+    client_file.write_bytes(world.client_file.read_bytes())
+    world.client_file = client_file
+    argv = run_args(world)
+    argv[-2:] = [f"--as={person}"]
+    away = world.audit.with_suffix(".away")
+    # The audit log is gone when the review is to be closed, so the close fails and the line is printed.
+    code, _, err = Launched(world, [*argv, "--", "mv", str(world.audit), str(away)]).end()
+    assert code == 1
+    away.rename(world.audit)
+    line = next(line for line in err.splitlines() if "close it with: " in line).split("close it with: ", 1)[1]
+    assert all(character.isprintable() for character in line)
+    assert "\u200b" not in line
+    pasted = subprocess.run(["bash", "-c", line.replace("python", sys.executable, 1)], cwd=REPO_DIR,
+                            capture_output=True, text=True, timeout=WAIT)
+    assert pasted.returncode == 0, (line, pasted.stderr)
+    assert reviews(world)[0].closed_by == person
 
 
 # --- A signal before the command starts, and the handlers ---------------------------------------------------------
 
 
-def test_a_signal_before_the_command_starts_means_it_never_starts_and_the_review_is_closed(world, tmp_path):
+@pytest.mark.parametrize("number", [signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR2], ids=lambda n: n.name)
+def test_a_signal_before_the_command_starts_means_it_never_starts_and_the_review_is_closed(world, tmp_path, number):
     marker, seen = tmp_path / "started", []
-    before = {number: signal.getsignal(number) for number in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+    before = {number: signal.getsignal(number) for number in SIGNALS}
 
     def open_it():
         review = another_review(world, pairs=(ITEM,))
-        signal.raise_signal(signal.SIGHUP)  # it comes after the review is open and before the command starts
+        signal.raise_signal(number)  # it comes after the review is open and before the command starts
         return review
 
     def close_it(review):
@@ -296,7 +462,7 @@ def test_a_signal_before_the_command_starts_means_it_never_starts_and_the_review
                             now=datetime.now(timezone.utc))
 
     code = run_in_review(python(WRITES_A_FILE, str(marker)), open_it, close_it, lambda review: "close it")
-    assert code == 128 + signal.SIGHUP and not marker.exists()
+    assert code == 128 + number and not marker.exists()
     assert seen == [1] and reviews(world)[0].closed_by == PERSON
     assert {number: signal.getsignal(number) for number in before} == before  # the earlier handlers are back
 

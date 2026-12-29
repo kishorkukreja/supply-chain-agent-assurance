@@ -475,14 +475,23 @@ A person or a launcher opens and closes a review with a command. No mapped tool 
   first `--` ends the options: everything after it is the command, and a missing command, or a `--` with any other
   command, is an error. The order is: read everything, open the review, start the command, wait, close that review (and
   no other), with the clock read again. If the review cannot be opened, the command never starts and the code is 1.
-  - The command is a child in its own process group, with the launcher's input, output and environment, and nothing
-    about the review. Every line the launcher prints goes to stderr, so the command's output can be parsed.
-  - SIGTERM, SIGINT and SIGHUP are passed on to the command once, and the launcher keeps waiting. It never kills the
-    command. A signal that comes before the command starts means the command is not started: the review is closed and
-    the code is 128 plus the signal.
+  - The command is a child with the launcher's input, output and environment, and nothing about the review. Every line
+    the launcher prints goes to stderr, so the command's output can be parsed. Where the launcher is in the foreground
+    of a controlling terminal (decided once, before the command starts), the command stays in the launcher's process
+    group, so it can read the terminal and Ctrl-C, Ctrl-backslash, Ctrl-Z and `fg` work as for any command. Anywhere else (a
+    job, a pipe, a timer) the command gets its own process group.
+  - SIGTERM, SIGINT, SIGHUP, SIGQUIT, SIGUSR1 and SIGUSR2 are passed on to the command once, each followed by SIGCONT
+    so that a stopped command can act on it, and the launcher keeps waiting. It never kills the command. In a
+    terminal's foreground the terminal already sends Ctrl-C and Ctrl-backslash to the command, so those two are not passed on
+    again. A limit: a SIGINT sent to the launcher alone, from another terminal, while it runs in the foreground of a
+    terminal, is not passed on. Use SIGTERM. A signal that was ignored when the launcher started (`nohup`, a shell's
+    background job) stays ignored, and the command inherits that. A signal that comes before the command starts means
+    the command is not started: the review is closed and the code is 128 plus the signal.
   - The code is the command's own, or 128 plus the signal that ended it. A command that is not found gives 127, one that
     cannot be started gives 126. If the review cannot be closed, the launcher says which review stays open until when
-    and how to close it, and keeps the command's code unless that is 0, then it gives 1. A review that someone else
+    and how to close it, and keeps the command's code unless that is 0, then it gives 1. The line to close it can be
+    pasted into bash: each part is quoted, a name or path with a character that could hide something is written as
+    `$'...'` with that character as an escape, and the name is given as `--as=NAME`. A review that someone else
     closed meanwhile is fine: the code is kept.
   - When a review stays open: if the launcher itself is killed with SIGKILL, or the machine stops, nothing closes the
     review. It stays open until it expires, at most 24 hours, or until `close`. Starting the run again needs a new

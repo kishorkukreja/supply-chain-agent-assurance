@@ -404,8 +404,15 @@ def _launch(options: argparse.Namespace, clock: Clock | None) -> int:
         return close_review(path, audit, client=settings.client, review_id=review.id, person=options.person, now=now)
 
     def how_to_close(review: Review) -> str:
-        return shlex.join(["python", "-m", "guard.reviews", "--client", str(options.client), "close", str(review.id),
-                           "--as", options.person])
+        """A line to paste into bash. A part that shown() would change is written as $'...' with the shown text."""
+        def word(part: str) -> str:
+            if shown(part) == part:
+                return shlex.quote(part)
+            return "$'" + shown(part).replace("'", "\\'") + "'"
+
+        return " ".join(word(part) for part in [
+            "python", "-m", "guard.reviews", "--client", str(options.client), "close", str(review.id),
+            f"--as={options.person}"])
 
     return run_in_review(options.child, open_it, close_it, how_to_close)
 
