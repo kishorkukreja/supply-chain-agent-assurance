@@ -12,6 +12,7 @@ import os
 import re
 import select
 import shlex
+import shutil
 import subprocess
 import sys
 import threading
@@ -21,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 import pytest
+import yaml
 
 from guard.proxy import GuardProxy, load_agents
 from guard.reviews import read_items_file, read_roster
@@ -677,3 +679,36 @@ def test_the_install_script_copies_nothing_when_the_python_cannot_import_the_gua
                               text=True, timeout=TIMEOUT, env=install_env(tmp_path, tools, PYTHON=python))
         assert done.returncode == 1 and "Set PYTHON" in done.stderr and done.stdout == ""
         assert not (tmp_path / "config").exists()
+
+
+def test_install_refuses_python_that_needs_shell_pythonpath(tmp_path: Path) -> None:
+    bare, tools, env_file, tokens = tmp_path / "venv", tmp_path / "bin", tmp_path / "env", tmp_path / "tokens"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(bare)], check=True, timeout=TIMEOUT)
+    tools.mkdir()
+    env_file.write_text("")
+    tokens.write_text("")
+    python = str(bare / "bin" / "python")
+    packages = str(Path(yaml.__file__).parents[1])  # where the guard's own libraries are
+    as_the_unit_runs_it = subprocess.run(
+        [python, "-c", "import guard.reviews"], cwd=REPO_DIR, capture_output=True, text=True, timeout=TIMEOUT,
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"})
+    assert as_the_unit_runs_it.returncode != 0  # this python only works with the shell's PYTHONPATH
+    done = subprocess.run([str(SCHEDULE / "install.sh"), str(env_file), str(tokens)], capture_output=True, text=True,
+                          timeout=TIMEOUT, env=install_env(tmp_path, tools, PYTHON=python, PYTHONPATH=packages))
+    assert done.returncode == 1 and "Set PYTHON" in done.stderr and done.stdout == ""
+    assert not (tmp_path / "config").exists()
+
+
+def test_install_stops_before_writing_when_node_is_not_on_path(tmp_path: Path) -> None:
+    tools, env_file, tokens = tmp_path / "bin", tmp_path / "env", tmp_path / "tokens"
+    tools.mkdir()
+    env_file.write_text("")
+    tokens.write_text("")
+    for name in ("bash", "env", "realpath", "dirname", "cat", "mkdir"):  # what the script needs, and no node
+        (tools / name).symlink_to(shutil.which(name))
+    env = {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "config"), "PYTHON": sys.executable,
+           "PATH": str(tools)}
+    done = subprocess.run([str(SCHEDULE / "install.sh"), str(env_file), str(tokens)], env=env, capture_output=True,
+                          text=True, timeout=TIMEOUT)
+    assert done.returncode == 1 and "cannot find node" in done.stderr and done.stdout == ""
+    assert not (tmp_path / "config").exists()

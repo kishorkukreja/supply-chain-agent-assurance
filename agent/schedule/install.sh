@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Copy the systemd user service and timer into place. It does NOT switch the timer on.
 #   [PYTHON=/path/to/python] ./agent/schedule/install.sh <env-file> <token-file> [guard-url]
-# PYTHON is the python the guard runs with (default: python3). It must be able to import guard.reviews.
+# PYTHON is the python the guard runs with (default: python3). It must be able to import guard.reviews with no PYTHONPATH.
+# node must be on PATH as an absolute path.
 set -euo pipefail
 
 if [ "$#" -lt 2 ]; then
@@ -22,17 +23,28 @@ guard_url="${3:-http://127.0.0.1:8800/mcp}"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 agent_dir="$(dirname "$here")"
 repo_dir="$(dirname "$agent_dir")"
+# The unit's PATH is the folder of node, then /usr/bin:/bin, so node must be found now as an absolute path.
+node="$(command -v node || true)"
+case "$node" in
+  /*) ;;
+  *)
+    echo "cannot find node as an absolute path on PATH. The unit needs it: put node on PATH and run this again." >&2
+    exit 1
+    ;;
+esac
+node_dir="$(dirname "$node")"
 # An absolute path that is NOT resolved through symlinks: a venv's python must stay the venv's.
 python="$(command -v "${PYTHON:-python3}" || true)"
 case "$python" in
   /*) ;;
   *) python="" ;;
 esac
-if [ -z "$python" ] || ! (cd "$repo_dir" && "$python" -c 'import guard.reviews' >/dev/null 2>&1); then
-  echo "cannot import guard.reviews with python '${PYTHON:-python3}'. Set PYTHON to the python the guard runs with." >&2
+# The import is tried as the unit runs it: nothing but HOME and its PATH, so a PYTHONPATH of this shell cannot help.
+if [ -z "$python" ] ||
+  ! (cd "$repo_dir" && env -i HOME="$HOME" PATH="$node_dir:/usr/bin:/bin" "$python" -c 'import guard.reviews' >/dev/null 2>&1); then
+  echo "cannot import guard.reviews with python '${PYTHON:-python3}' as the unit runs it (no PYTHONPATH). Set PYTHON to the python the guard runs with." >&2
   exit 1
 fi
-node_dir="$(dirname "$(command -v node)")"
 units="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 
 mkdir -p "$units"
