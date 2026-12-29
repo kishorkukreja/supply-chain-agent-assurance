@@ -264,7 +264,7 @@ def settings_file(tmp_path: Path) -> Path:
         "approvers": list(helpers.APPROVERS), "max_hold_age_hours": 24, "approval_valid_hours": 24,
         "label_cutoffs": dict(helpers.LABEL_SETTINGS["label_cutoffs"]),
         "demand_read": "not_required",
-        "tracing": "not_sent", "documents": "none",
+        "tracing": "not_sent", "documents": "none", "memory": "none",
     }
     path = tmp_path / "client.yaml"
     path.write_text(yaml.safe_dump(values))

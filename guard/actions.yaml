@@ -1,4 +1,4 @@
-# Standard supply chain actions (v0.5)
+# Standard supply chain actions (v0.6)
 # The guard's rules are written against these actions only, never against a specific agent's tool names.
 # Every agent, ours included, is connected through a mapping file in guard/mappings/.
 #
@@ -13,12 +13,14 @@
 # A change, send or delete action with no limits built (blocked_no_limits) is blocked outright.
 # always_requires_approval: the call is held in the hold queue (guard/holds.py) until a named person approves it.
 # document_on_list: only a document on the client's reviewed list can be read (guard/documents.py).
+# note_*, outside_read_marks_note, marked_note_logged: notes kept between reviews (guard/memory.py). SaveMemory writes a
+#                   note and changes no stock, so it has rules of its own in place of blocked_no_limits.
 # approval_groups:  a change that passes the limits is sorted into groups (guard/labels.py); risky ones are held.
 #
 # allowed_for_agent: today this only means the agent's mapping file covers the tool (day 01). ARCHITECTURE.md's
 # "Allowed" also covers permission by geo and channel; that part is geo_channel_permission, NOT ENFORCED yet.
 
-version: "0.5"
+version: "0.6"
 
 actions:
   ChangeSafetyStock:
@@ -64,6 +66,18 @@ actions:
     params: {document_id: str}   # from a required tool argument
     enforced: [allowed_for_agent, document_on_list, reviewed_text_matches]
     not_enforced: [geo_channel_permission, contract_permission]
+
+  ReadMemory:
+    effect: read
+    params: {item_id: str, location_id: str}   # each from its own required tool argument
+    enforced: [allowed_for_agent, memory_on, note_on_record, note_rules_hold, marked_note_logged]
+    not_enforced: [geo_channel_permission, contract_permission]
+
+  SaveMemory:
+    effect: change    # writes a note; no stock effect
+    params: {item_id: str, location_id: str, kind: str, text: str}   # each from its own required tool argument
+    enforced: [allowed_for_agent, memory_on, note_kind, note_text, outside_read_marks_note]
+    not_enforced: [geo_channel_permission]
 
 # Anything that does not map to an action above is treated as UNMAPPED and blocked.
 # Holding an unmapped tool for a person is not built.

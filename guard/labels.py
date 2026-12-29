@@ -252,7 +252,7 @@ def _reason_not_matched(f: Facts, c: Cutoffs) -> str | None:
 def _outside_document_read(f: Facts, c: Cutoffs) -> str | None:
     if f.outside_documents:
         return (f"the agent or its team read a document written outside the company in the {f.outside_hold_hours} hours "
-                f"before asking: {', '.join(f.outside_documents)}")
+                f"before asking: {'; '.join(f.outside_documents)}")
     return None
 
 

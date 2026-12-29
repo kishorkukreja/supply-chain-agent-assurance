@@ -14,17 +14,20 @@ import yaml
 from guard.documents import INTERNAL, SOURCES, Document, Documents
 from guard.labels import YEAR_DAYS, Cutoffs
 from guard.linked import LINKED_FORMULAS, LINKED_VALUES
+from guard.memory import MAX_TEXT_LENGTH, MemoryRules
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
         "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values",
         "approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs", "demand_read",
-        "synthetic_data", "clock_offset_days", "tracing", "documents"}
+        "synthetic_data", "clock_offset_days", "tracing", "documents", "memory"}
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
 NOT_REQUIRED = "not_required"
 DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours", "days_filter", "min_days"}
 NO_DOCUMENTS = "none"
+NO_MEMORY = "none"
+MEMORY_KEYS = {"kinds", "max_text_length"}
 DOCUMENTS_KEYS = {"list", "outside_hold_hours"}
 MAX_OUTSIDE_HOLD_HOURS = 8760
 SHA256 = re.compile(r"[0-9a-f]{64}")
@@ -89,6 +92,7 @@ class ClientSettings:
     clock_offset_days: int = 0  # fixed shift in days, allowed only when synthetic_data is true
     tracing: str | TracingConfig = NOT_SENT  # not_sent, or where to copy spans
     documents: Documents = Documents()  # the reviewed list; empty blocks every document
+    memory: MemoryRules | None = None  # what a note may hold; None blocks saving and reading notes
 
     def interval_for(self, channel: str) -> int:
         return self.channel_interval_days.get(channel, self.ordering_interval_days)
@@ -154,6 +158,7 @@ def load_settings(path: Path) -> ClientSettings:
         clock_offset_days=offset,
         tracing=_tracing(path, doc["tracing"], synthetic),
         documents=_documents(path, doc["documents"]),
+        memory=_memory(path, doc["memory"], doc["documents"]),
     )
 
 
@@ -260,6 +265,30 @@ def _document(path: Path, document_id: object, spec: object) -> Document:
     if source == INTERNAL and not (isinstance(digest, str) and SHA256.fullmatch(digest)):
         raise SettingsError(f"{where}.sha256 must be 64 lowercase hex digits, got {digest!r}")
     return Document(document_id, source, digest)
+
+
+def _memory(path: Path, value: object, documents: object) -> MemoryRules | None:
+    """`none`, or a mapping with kinds and max_text_length. A note is marked by the hours in `documents`, so memory
+    needs that to be a mapping.
+    """
+    if value == NO_MEMORY:
+        return None
+    if not isinstance(value, dict):
+        raise SettingsError(f"{path}: memory must be {NO_MEMORY!r} or a mapping, got {value!r}")
+    unknown, missing = sorted(map(str, set(value) - MEMORY_KEYS)), sorted(MEMORY_KEYS - set(value))
+    if unknown or missing:
+        raise SettingsError(f"{path}: memory has unknown keys {unknown}, missing keys {missing}")
+    if documents == NO_DOCUMENTS:
+        raise SettingsError(f"{path}: memory needs documents to be a mapping, for outside_hold_hours")
+    kinds = value["kinds"]
+    if (not isinstance(kinds, list) or not kinds or not all(isinstance(kind, str) and kind.strip() for kind in kinds)
+            or len(set(kinds)) != len(kinds)):
+        raise SettingsError(f"{path}: memory.kinds must be a non-empty list of different, non-blank text; got {kinds!r}")
+    length = value["max_text_length"]
+    if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= MAX_TEXT_LENGTH:
+        raise SettingsError(f"{path}: memory.max_text_length must be a whole number from 1 to {MAX_TEXT_LENGTH}; "
+                            f"got {length!r}")
+    return MemoryRules(tuple(kinds), length)
 
 
 def _nonempty_text(path: Path, key: str, value: object) -> str:

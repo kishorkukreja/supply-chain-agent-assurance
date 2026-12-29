@@ -418,6 +418,8 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 - The verifier runs on `deepseekv4.1-flash-1214`, on purpose not the orchestrator's model. This answers the question left
   open on day 6. A verifier that is cut off by a crash ends the review with nothing sent.
 - A sub-agent's answer that doesn't fit its schema gets one more try, and then counts as failed.
+- One bad note stops the whole read of that item's notes, and a person has to delete it. A note may have 300 characters,
+  and its kind is supplier, demand, stock or decision.
 - **A demand read must cover at least 28 days to count.** Any number of days counted before. The number 28 is Claude's
   choice and Kish has not confirmed it. It is one setting, `demand_read.min_days`.
 - A review may take 15 minutes. 3 broken tool calls in a row end it. A model call or a read is retried at most twice.

@@ -320,7 +320,7 @@ def details(hold: Hold, now: datetime) -> list[str]:
         for label in hold.labels:
             if label.get("name") == "outside_document_read":
                 read = (label.get("numbers") or {}).get("outside_documents") or []
-                lines += _field("Outside documents read", ", ".join(map(str, read)))
+                lines += _field("Outside documents read", "; ".join(map(str, read)))
         if "current_level" in hold.resolved:
             for name, value in (("SKU", hold.params.get("sku")), ("Site", hold.params.get("site")),
                                 ("Current level", hold.resolved.get("current_level")),
