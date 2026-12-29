@@ -366,6 +366,9 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 - The cost of a model call is kept in rupees as `cost_inr`. Langfuse reads its own cost field as US dollars.
 - A made-up reason means a number the guard can't match to its own data or to the proposal. Words are not checked.
 - A reason longer than 2,000 characters is held without being read.
+- Claude did the control-off check itself, not Kimi or DeepSeek as Kish had decided. Both had reached their monthly limit
+  and Gemini's quota had run out. Claude wrote none of the code. Grok wrote the missing tests, and Claude checked them.
+- Seven of the controls no test caught were left without one, because a second check does the same job.
 
 **Replaced or rejected**
 

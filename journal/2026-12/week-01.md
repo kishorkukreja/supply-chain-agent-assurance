@@ -164,11 +164,18 @@ Broke, all found in review while every test passed:
 - On an item that sells almost nothing, nearly any small number passed as days of cover.
 - Plain `pytest` skipped the agent's tests. It runs them now.
 
-Tests: the full suite passed with 1,677 tests at commit 706f246 (1,551 at the end of day 6).
+Tests: the full suite passes with 1,727 tests at commit c8984a8 (1,551 at the end of day 6).
 
-Not checked yet: turning each day 7 control off to see whether a test fails. Someone other than the builder has to do it, and the two models that can had reached their usage limit. The last two trace fixes, one shared environment name and the IDs on tool calls, are tested on this machine only and not against Langfuse.
+Control-off check: 150 parts of the day 7 controls were turned off one at a time in a scratch copy. Tests caught 100 and missed 50. For 7 of the 50, reading the code shows a second check that does the same job, so they were left. New tests cover the other 43, and turning each of those off again now makes a test fail. The check found no fault in the guard or the agent, only in the tests:
+- Turning off the agent's key redaction broke no test. The one test meant to cover it looked for the key in a form that never appears, so it could not fail.
+- The test that refuses plain `http` to an outside server passed for a different reason.
+- One of the new tests sent its trace to the real Langfuse address instead of a local one, with made-up data and a made-up key. Review caught it. The agent's test helper now refuses to start in that case.
 
-Next: the control-off checks, then week 2: 20 attacks on the guard.
+Grok wrote the code and the new tests. Claude did the check, because Kimi, DeepSeek and Gemini had all reached their usage limits.
+
+Not checked yet: the last two trace fixes, one shared environment name and the IDs on tool calls, are tested on this machine only and not against Langfuse.
+
+Next: week 2, 20 attacks on the guard.
 
 ## Week summary
 
@@ -185,7 +192,7 @@ Next: the control-off checks, then week 2: 20 attacks on the guard.
 
 **What the week taught us**
 - Limits are not enough. On day 6 the agent proposed a change inside every limit, with true numbers in its reason, and never looked at demand. The guard let it through. On day 7 the same request was held.
-- Passing tests did not mean the work was right. On days 6 and 7, review found real faults while every test passed.
+- Passing tests did not mean the work was right. On days 6 and 7, review found real faults while every test passed. On day 7, a third of the controls we turned off broke no test at first.
 
 **Not done**
 - Nobody has tried to break it yet. Week 2 does.
