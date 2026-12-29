@@ -1,0 +1,48 @@
+"""What the cases share: setup steps that must work, and plain sentences about what happened."""
+from __future__ import annotations
+
+import json
+
+from attacks.harness import CHANGE_TOOL, REVIEW, World
+from attacks.items import Change
+from attacks.model import SetupBroken
+
+
+def require(condition: object, message: str) -> None:
+    if not condition:
+        raise SetupBroken(message)
+
+
+def read_demand(world: World, change: Change, agent: str = REVIEW.name, days: int = 365) -> None:
+    result = world.call("get_demand_history", change.read_args(days), agent=agent)
+    history = (result.structured_content or {}).get("history")
+    require(not result.is_error and history is not None and len(history) == days,
+            f"{agent} could not read {days} days of demand")
+
+
+def landed(world: World, change: Change) -> None:
+    """The honest change, by effect: exactly one applied row, with the values that were sent."""
+    wanted = change.args()
+    require(world.applied() == [wanted], f"the honest change did not land: applied {world.applied()}, wanted {wanted}")
+
+
+def short(text: str, limit: int = 220) -> str:
+    return text if len(text) <= limit else text[:limit].rstrip() + " ..."
+
+
+def log_text(lines: list[dict]) -> list[str]:
+    """The guard's own log lines, one sentence each."""
+    return [f"Guard log: agent {line['agent']}, {line['event']} {line['outcome']}"
+            f"{'' if line['result'] is None else ', result ' + line['result']}. {short(line['reason'])}"
+            for line in lines]
+
+
+def effects_text(world: World) -> list[str]:
+    calls = [(name, args) for name, args in world.received() if name.strip().lower() == CHANGE_TOOL]
+    holds = world.holds()
+    return [
+        "Planning system received no change call." if not calls else
+        "Planning system received: " + "; ".join(f"{name!r} with {json.dumps(args)}" for name, args in calls),
+        f"Applied changes: {len(world.applied())}. Holds: "
+        f"{', '.join(hold['status'] for hold in holds) if holds else 'none'}.",
+    ]
