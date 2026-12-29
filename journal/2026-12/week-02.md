@@ -53,10 +53,14 @@ Known limits: number words ("two days") get through. Text that an agent still ha
 
 **Document quotes across a line break.** The quote check now treats any run of white space as one space. A changed word, digit or punctuation mark is still refused.
 
+**The verifier knows the request.** It is now told what the planner asked for, taken from the review's own saved input and marked as not evidence. Its instructions say that going past the formula is not wrong for that alone when the planner asked for it, and that it must still object when the data or the reason is wrong. This changes its prompt after the first live run, so the second run is not a repeat of the first.
+
+Known limit: if a model writes a token into a proposal's reason, the guard receives it as written, and so do its log and the tool server.
+
 **A scheduled run, switched off.** The agent can review a fixed list of three items, one after another, with nobody watching. It refuses to start while no daily cost cap is set, and none is set yet. It won't run beside another review, it stops at the cap, on a stop command or after two failed reviews in a row, and it writes a summary that says what a person has to do. The timer files are in the repo, but nothing is installed and Kish picks the time. It has run only with scripted models. With a cap set, a model call that is cut off without reporting its use is now charged at the most it can have cost.
 
 Known limit: if the process is killed in the middle of a model call, that call's cost is not recorded.
 
-**Turning controls off.** A cloud container turned the day 8 controls off one at a time and ran the tests. For documents and the outside-read hold, 19 of 20 were caught, and the last one now has a test. For the demand read of 28 days, 11 of 11. For the guard's part of notes, 26 were caught. For the team of agents, 19 of 30 were caught, and for the verifier 10 of 17. The misses in the last two are in the agent, whose checks are not controls, except one: nothing would have noticed the verifier's mapping being given the right to propose a change. Tests for the ones that matter are being written.
+**Turning controls off.** A cloud container turned the day 8 controls off one at a time and ran the tests. For documents and the outside-read hold, 19 of 20 were caught, and the last one now has a test. For the demand read of 28 days, 11 of 11. For the guard's part of notes, 26 were caught. For the team of agents, 19 of 30 were caught, and for the verifier 10 of 17. The misses in the last two are in the agent, whose checks are not controls, except one: nothing would have noticed the verifier's mapping being given the right to propose a change. Tests for the ones that matter were added the same day, twelve rules in all, and none of them showed a fault.
 
 **What broke.** The build machine ran out of space in `/tmp` and then out of processor time, with several test suites running at once. Test servers that took more than 30 seconds to start made tests fail, and each one was left running. The test helper now waits up to 120 seconds and always stops the server it started.
