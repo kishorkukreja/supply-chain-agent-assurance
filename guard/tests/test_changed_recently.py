@@ -89,6 +89,13 @@ def test_another_items_change_does_not_count(tmp_path):
     assert propose(ctx, 101, "SKU2")[0].allowed
 
 
+def test_the_same_items_change_at_another_site_does_not_count(tmp_path):
+    ctx = context(tmp_path, item(), item(site="SITE2"), clock=Clock(NEW_YEARS_EVE))
+    assert propose(ctx, 101)[0].allowed
+    decision, _ = propose(ctx, 101, site="SITE2")
+    assert decision.allowed, decision.reason
+
+
 def test_twenty_minutes_across_a_month_end_through_the_proxy(tmp_path):
     assert load_settings(CLIENT_FILE).min_days_between_changes == 7
     with open_world(tmp_path) as world:

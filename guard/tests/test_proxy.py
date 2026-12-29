@@ -27,6 +27,7 @@ from guard.proxy import (
     AGENT_SCOPE, STATUS, GuardProxy, ProxyConfigError, create_stores, load_agents, main as proxy_main, open_context,
 )
 from guard.settings import REPO_DIR, load_settings
+from guard.tests import helpers
 from guard.upstream import Upstream
 from guard.tests.proxy_helpers import (
     AGENT_ENV, KEY, OTHER_ENV, OTHER_TOKEN, QUILLMERE_TOKENS, TOKEN, CountingTools, ProxyProcess, ThreadApp,

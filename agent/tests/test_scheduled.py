@@ -6,9 +6,11 @@ installs or starts a systemd unit. None of this is a control: the guard has to h
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import re
+import select
 import subprocess
 import threading
 from dataclasses import replace
@@ -243,6 +245,15 @@ def test_without_a_daily_cap_it_refuses_before_it_connects(scheduled) -> None:
     assert not run.state.exists()
 
 
+@pytest.mark.parametrize("bad", [("../x", "SITE-T1"), ("SKU-T1", "SITE T1")], ids=["sku", "site"])
+def test_a_name_that_could_not_go_into_a_file_name_is_refused(scheduled, bad: tuple[str, str]) -> None:
+    run = scheduled(Model([]), items=[MADE_UP[0], bad])
+    proc = run.process()
+    assert proc.returncode == 1 and 'a list of different "items"' in proc.stderr, proc.stdout + proc.stderr
+    assert run.guard.listings == 0 and run.model.requests == []
+    assert not run.state.exists()
+
+
 def test_a_second_start_ends_at_once_with_its_own_code(scheduled, made: list) -> None:
     gate = Gate(made)
     run = scheduled(Model([gate], forever="No change."))
@@ -361,6 +372,50 @@ def test_two_failures_in_a_row_end_the_run(scheduled) -> None:
     assert run.summary()["stopped_because"] == "2 reviews in a row failed"
 
 
+def _read_and_break_the_ledger(pipe: int, run: Scheduled) -> None:
+    """Waits until the run is inside the write to `pipe`, breaks the ledger, then lets the write finish."""
+    assert select.select([pipe], [], [], TIMEOUT)[0], "the run never wrote its summary"
+    run.ledger_path.unlink()
+    run.ledger_path.mkdir()
+    os.set_blocking(pipe, True)
+    while os.read(pipe, 4096):
+        pass
+
+
+def test_a_ledger_that_cannot_be_read_ends_the_run_before_the_next_item(scheduled, made: list) -> None:
+    """The ledger has to break between two items: a review reads it too, and ends the run in another way.
+
+    The first item's last save goes into a one-page pipe that the summary does not fit in. The run waits there, with
+    that item's cost already counted and the next item not yet looked at.
+    """
+    gate = Gate(made)
+    items = [("SKU-T1", f"SITE-T{number}") for number in range(40)]
+    run = scheduled(Model([gate], forever="No change."), items=items)
+    proc = run.spawn()
+    pipe = None
+    try:
+        wait_until(lambda: run.model.requests != [])
+        [summary] = run.state.glob("*.json")
+        assert summary.stat().st_size > 4096
+        second_file = summary.with_name(f"{summary.name}.new")
+        os.mkfifo(second_file)
+        pipe = os.open(second_file, os.O_RDONLY | os.O_NONBLOCK)
+        fcntl.fcntl(pipe, fcntl.F_SETPIPE_SZ, 4096)
+        gate.event.set()
+        _read_and_break_the_ledger(pipe, run)
+        out, err = proc.communicate(timeout=3 * TIMEOUT)
+    finally:
+        proc.kill()
+        if pipe is not None:
+            os.close(pipe)
+
+    assert proc.returncode == 6, out + err
+    why = "the daily cost cap cannot be checked: the spend ledger cannot be read"
+    assert run.summary()["stopped_because"] == why
+    assert run.statuses() == ["no_change_proposed"] + ["not_started"] * 39
+    assert len(run.model.requests) == 1
+
+
 # --- The daily cap counts a call that reported nothing -----------------------------------------------------------------
 
 PRICE_IN, PRICE_OUT = 126 / 1e6, 390 / 1e6  # the orchestrator's model in settings.json
@@ -430,6 +485,49 @@ def test_a_call_that_was_never_sent_is_not_charged(one_review) -> None:
     one = one_review(["unused"], change=nowhere)
     assert one.run()["status"] == "provider_error"
     assert ledger_lines(one) == []
+
+
+# One model call through model_calls.ts on its own: no review can be made to reach it with a signal already fired.
+ONE_CALL = """
+const [agentDir, when] = process.argv.slice(2);
+const { wrapProvider } = await import(`${agentDir}/model_calls.ts`);
+
+const stop = new AbortController();
+const charged = [];
+const usage = { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, totalTokens: 0, cost: { total: 0 } };
+const inner = {
+  stream: () => (async function* () {
+    if (when === "after") stop.abort();
+    yield { type: "error", error: { role: "assistant", content: [], stopReason: "aborted", usage } };
+  })(),
+};
+const provider = wrapProvider(inner, {
+  before: async () => null,
+  spent: async () => {},
+  unreported: async (model) => charged.push(model),
+  signal: stop.signal,
+  timeoutMs: 60000,
+  retries: 0,
+  secrets: [],
+  tracing: null,
+  role: "orchestrator",
+});
+if (when === "before") stop.abort();
+const model = { id: "made-up", api: "made-up", provider: "made-up", maxTokens: 10,
+  cost: { input: 1, output: 1, cacheRead: 0, cacheWrite: 0 } };
+await provider.stream(model, { messages: [] }).result();
+console.log(JSON.stringify(charged));
+"""
+
+
+@pytest.mark.parametrize("when, charged", [("before", []), ("after", ["made-up"])], ids=["never sent", "cut off"])
+def test_only_a_call_that_was_sent_is_charged_when_it_is_cut_off(tmp_path: Path, when: str, charged: list) -> None:
+    script = tmp_path / "one_call.mjs"
+    script.write_text(ONE_CALL, encoding="utf-8")
+    proc = subprocess.run(["node", str(script), str(AGENT_DIR), when], cwd=REPO_DIR, capture_output=True, text=True,
+                          timeout=TIMEOUT)
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == charged
 
 
 # --- The systemd files leave the timer off -----------------------------------------------------------------------------
