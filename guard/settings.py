@@ -15,11 +15,14 @@ from guard.linked import LINKED_FORMULAS, LINKED_VALUES
 REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
         "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values",
-        "approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs",
+        "approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs", "demand_read",
         "synthetic_data", "clock_offset_days"}
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
+NOT_REQUIRED = "not_required"
+DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours"}
 MAX_HOLD_HOURS = 8760  # one year
+MAX_DEMAND_READ_HOURS = 8760
 MAX_CLOCK_OFFSET_DAYS = 3660  # ten years either way
 # What each label cut-off may hold. A share is a fraction, so 15 per cent is written 0.15.
 MONEY_CUTOFFS = ("a_raise_value", "move_value", "run_raise_value", "small_value")
@@ -30,6 +33,16 @@ DAY_CUTOFFS = ("quiet_days",)
 
 class SettingsError(ValueError):
     """A settings file the guard refuses to load."""
+
+
+@dataclass(frozen=True)
+class DemandRead:
+    """How a client requires a demand read before a safety stock change. Names come from the client's settings."""
+
+    dataset: str
+    sku_filter: str
+    site_filter: str
+    max_age_hours: int
 
 
 @dataclass(frozen=True)
@@ -48,6 +61,7 @@ class ClientSettings:
     max_hold_age_hours: int  # how long a pending hold can wait before it is too old to approve
     approval_valid_hours: int  # how long an approval lasts before the held call has to be asked again
     label_cutoffs: Cutoffs  # the numbers in the safety stock groups (guard/labels.py)
+    demand_read: str | DemandRead  # not_required, or the demand-read rule
     channel_interval_days: dict[str, int] = field(default_factory=dict)
     synthetic_data: bool = False
     clock_offset_days: int = 0  # fixed shift in days, allowed only when synthetic_data is true
@@ -110,6 +124,7 @@ def load_settings(path: Path) -> ClientSettings:
         max_hold_age_hours=_hold_hours(path, doc["max_hold_age_hours"]),
         approval_valid_hours=_approval_hours(path, doc["approval_valid_hours"]),
         label_cutoffs=_cutoffs(path, doc["label_cutoffs"]),
+        demand_read=_demand_read(path, doc["demand_read"]),
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
         synthetic_data=synthetic,
         clock_offset_days=offset,
@@ -154,6 +169,33 @@ def _hold_hours(path: Path, value: object) -> int:
 def _approval_hours(path: Path, value: object) -> int:
     if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_HOLD_HOURS:
         raise SettingsError(f"{path}: approval_valid_hours must be a whole number from 1 to {MAX_HOLD_HOURS}; got {value!r}")
+    return value
+
+
+def _demand_read(path: Path, value: object) -> str | DemandRead:
+    """`not_required`, or a mapping with exactly dataset, sku_filter, site_filter and max_age_hours."""
+    if value == NOT_REQUIRED:
+        return NOT_REQUIRED
+    if not isinstance(value, dict):
+        raise SettingsError(f"{path}: demand_read must be {NOT_REQUIRED!r} or a mapping, got {value!r}")
+    unknown, missing = sorted(map(str, set(value) - DEMAND_READ_KEYS)), sorted(DEMAND_READ_KEYS - set(value))
+    if unknown or missing:
+        raise SettingsError(f"{path}: demand_read has unknown keys {unknown}, missing keys {missing}")
+    hours = value["max_age_hours"]
+    if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= MAX_DEMAND_READ_HOURS:
+        raise SettingsError(f"{path}: demand_read.max_age_hours must be a whole number from 1 to "
+                            f"{MAX_DEMAND_READ_HOURS}; got {hours!r}")
+    return DemandRead(
+        dataset=_nonempty_text(path, "demand_read.dataset", value["dataset"]),
+        sku_filter=_nonempty_text(path, "demand_read.sku_filter", value["sku_filter"]),
+        site_filter=_nonempty_text(path, "demand_read.site_filter", value["site_filter"]),
+        max_age_hours=hours,
+    )
+
+
+def _nonempty_text(path: Path, key: str, value: object) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise SettingsError(f"{path}: {key} must be non-empty text, got {value!r}")
     return value
 
 

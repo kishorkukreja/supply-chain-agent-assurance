@@ -56,7 +56,7 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `runner.py` | The proxy's background thread that runs approved holds, one at a time |
 | `audit.py` | The audit log: append-only JSON lines, one write at a time, on disk before the call goes on |
 | `exact.py` | The guard's own copy of a call's arguments, taken only if JSON holds them exactly |
-| `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values, both hold deadlines, label cut-offs), the approvers, and the paths of the change record and audit log |
+| `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values, both hold deadlines, label cut-offs, demand read), the approvers, and the paths of the change record and audit log |
 
 `guarded_call` needs a `GuardContext` (planning data, settings, change record, clock, audit log, hold queue,
 supplier list). Without one every call is blocked, reads included, because it could not be logged. An allowed read
@@ -295,6 +295,7 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 | `label_cutoffs` | see the group table | Every cut-off is required and checked, and an unknown key is refused |
 | `synthetic_data` | `true` | Optional, default `false`. Must be `true` or `false` |
 | `clock_offset_days` | `-362` | Optional, default `0`. Whole number within 3660 days either way. Non-zero only when `synthetic_data` is `true`. Fixed shift for `client_clock(settings)` so Quillmere's 2025 data stays testable without disabling the data age rule |
+| `demand_read` | `{dataset: demand_daily, sku_filter: sku, site_filter: site_id, max_age_hours: 24}` | Required. `not_required`, or a mapping with exactly those four keys. Dataset and filter names are text that is not blank. `max_age_hours` is a whole number from 1 to 8760 |
 
 **Limits.**
 
@@ -340,6 +341,7 @@ record and the proposed value, never from the agent's reason or other arguments.
 | 7 | `third_month_of_raises` | A raise on an item and site also raised in each of the two calendar months before this one. Only done or applied changes count | none | hold |
 | 8 | `run_raise_total` | A raise that takes the stock value of all raises in this run above 20,000. Counted: every raise of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over | 20000 (`run_raise_value`) | hold |
 | 9 | `a_item_cut` | Any cut on an A item | none | hold |
+| 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`) | hold |
 | 10 | `raise_to_floor` | A raise ending at or below the floor | none | auto |
 | 11 | `demand_moved_same_way` | The 365-day average is at least 20% of the planning average away from it, the gap is more than 2 standard errors, and the change moves the same way (average higher: raise; lower: cut) | 0.20 (`shift_share`), 2 (`shift_standard_errors`) | auto |
 | 12 | `small_value` | v of 100 or less, except a cut on an A item | 100 (`small_value`) | auto |
@@ -353,8 +355,21 @@ Three more labels hold:
 | `promotion_free_peak_unknown` (group 6) | A raise on an item where every protection window of the last year has a promotion or event, so group 6 cannot be judged |
 | `no_group` | No group applies. The reason says it fits no group |
 
-**Order.** Hold groups in number order, each "cannot be judged" label right after its group, then `no_group`, then the
-automatic groups. The reason names every hold label. `list` sorts by the first one.
+**Order.** Hold groups in number order, each "cannot be judged" label right after its group, then group 14, then
+`no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one. When
+`demand_not_read` is the only other label that fired, `no_group` still appears, so the person sees both.
+
+**Demand read first.** When `demand_read` is not `not_required`, a raise or a cut is held unless the guard's own audit
+log shows that this same agent completed a `ReadData` of the setting's dataset, with filters for this sku and site,
+in the `max_age_hours` before asking. The lookup uses the log, never the agent's reason or other arguments. A blocked
+read, a raised read, or a decision with no outcome does not count. The limits still come first: a change that breaks
+one is blocked, not held, and the log is not read. The log is read backwards in blocks under a shared lock, and stops
+only at a line more than 1 hour older than the start of the window. When an approved hold is checked again, the window
+is counted from the hold's `created_at`, and the hold's agent is used, so an approval given a day later is not
+cancelled for a missing new read.
+
+This shows that the agent asked for the demand, not that it used it. Any number of days counts, even 1. After a hold,
+the agent has to read demand and propose again, and the old hold stays until a person answers it or it gets too old.
 
 **Standard errors.** Group 4 uses the sample standard deviation (ddof=1) of the 182 paired daily differences, divided by
 the square root of 182. Group 11 uses weekly totals, because one day's demand depends on the day before: the last 364

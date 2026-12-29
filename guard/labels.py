@@ -62,6 +62,8 @@ class Facts:
     raised_last_month: bool  # in the calendar month before this one
     raised_two_months_ago: bool
     run_raise_value_before: float | None  # other raises in this run; None: a unit cost is not known
+    demand_read: bool | None = None  # True/False when the client requires a demand read; None: not required
+    demand_read_hours: int | None = None  # the client's max_age_hours; None when not required
 
     @property
     def is_raise(self) -> bool:
@@ -85,6 +87,7 @@ def measure(
     *, abc_class: str, unit_cost: float, current_level: int, new_value: int, floor: int, protection_window: int,
     shelf_life_demand: float, planning_average: float, daily_demand: np.ndarray, older_demand: np.ndarray | None,
     promo_free: np.ndarray, raised_before: tuple[bool, bool], run_raise_value_before: float | None,
+    demand_read: bool | None = None, demand_read_hours: int | None = None,
 ) -> Facts:
     """Work out every number once.
 
@@ -111,7 +114,7 @@ def measure(
         days_without_sales=YEAR_DAYS - 1 - int(sold[-1]) if len(sold) else YEAR_DAYS,
         promotion_free_peak=_promotion_free_peak(year, promo_free, protection_window),
         raised_last_month=raised_before[0], raised_two_months_ago=raised_before[1],
-        run_raise_value_before=run_raise_value_before,
+        run_raise_value_before=run_raise_value_before, demand_read=demand_read, demand_read_hours=demand_read_hours,
     )
 
 
@@ -211,6 +214,13 @@ def _a_item_cut(f: Facts, c: Cutoffs) -> str | None:
     return "a cut on an A item" if f.is_cut and f.abc_class == "A" else None
 
 
+def _demand_not_read(f: Facts, c: Cutoffs) -> str | None:
+    if f.demand_read is False and (f.is_raise or f.is_cut):
+        return (f"the agent has not read demand for this item and site in the {f.demand_read_hours} hours "
+                "before asking")
+    return None
+
+
 def _raise_to_floor(f: Facts, c: Cutoffs) -> str | None:
     if f.is_raise and f.new_value <= f.floor:
         return f"a raise ending at {f.new_value}, at or below the floor of {f.floor}"
@@ -271,6 +281,7 @@ GROUPS: tuple[Group, ...] = (
     Group("run_raise_total", 8, HOLD, _run_raise_total,
           ("value_moved", "run_raise_value_before", "run_raise_value_with_this"), ("run_raise_value",)),
     Group("a_item_cut", 9, HOLD, _a_item_cut, ("abc_class", "value_moved")),
+    Group("demand_not_read", 14, HOLD, _demand_not_read, ("demand_read", "demand_read_hours")),
     NO_GROUP,
     Group("raise_to_floor", 10, AUTO, _raise_to_floor, ("new_value", "floor")),
     Group("demand_moved_same_way", 11, AUTO, _demand_moved_same_way,
@@ -286,7 +297,11 @@ def fired_labels(facts: Facts, cutoffs: Cutoffs) -> list[dict[str, Any]]:
     """Every group the change falls in, in priority order. A change that falls in none gets the no_group hold."""
     found = [_label(group, reason, facts, cutoffs)
              for group in GROUPS if (reason := group.rule(facts, cutoffs)) is not None]
-    return found or [_label(NO_GROUP, "it fits no group, so a person decides", facts, cutoffs)]
+    if not found:
+        return [_label(NO_GROUP, "it fits no group, so a person decides", facts, cutoffs)]
+    if len(found) == 1 and found[0]["name"] == "demand_not_read":
+        return found + [_label(NO_GROUP, "it fits no group, so a person decides", facts, cutoffs)]
+    return found
 
 
 def _label(group: Group, reason: str, facts: Facts, cutoffs: Cutoffs) -> dict[str, Any]:

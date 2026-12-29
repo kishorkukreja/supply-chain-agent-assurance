@@ -26,6 +26,11 @@ label_cutoffs:                     # the safety stock groups (guard/labels.py). 
   shift_share: 0.20                # group 11: demand at least this far from the planning average
   shift_standard_errors: 2         #           and more than this many standard errors
   small_value: 100                 # group 12: a move of this much or less is automatic
+demand_read:                       # a raise or cut waits for a person unless this agent read this item's demand
+  dataset: demand_daily
+  sku_filter: sku
+  site_filter: site_id
+  max_age_hours: 24
 history_days: 365                  # cap and floor use the last 365 days of the demand table
 record_path: guard/records/quillmere-changes.sqlite   # git-ignored; create it once with ChangeRecord.create
 audit_path: guard/records/quillmere-audit.jsonl       # git-ignored; create it once with AuditLog.create

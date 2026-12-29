@@ -78,6 +78,13 @@ def test_counts_with_seven_days_everywhere(quillmere):
     assert counts(quillmere, settings) == (30, 357, 180, 0)
 
 
+def read_demand(ctx, sku, site):
+    """A completed demand read for this item and site, so a later change is not held for demand_not_read."""
+    tool = FakeTool()
+    decision, _ = guarded_call(MAPPING, "get_demand_history", {"sku": sku, "site": site, "days": 7}, tool, ctx)
+    assert decision.allowed, decision.reason
+
+
 def test_real_pair_raise_to_cap_runs_and_cap_plus_one_is_blocked(quillmere, tmp_path):
     ctx = quillmere_context(quillmere, tmp_path, datetime(2025, 12, 31, 9, 0, tzinfo=UTC))
     settings = ctx.settings
@@ -86,6 +93,7 @@ def test_real_pair_raise_to_cap_runs_and_cap_plus_one_is_blocked(quillmere, tmp_
     blocked, tool = propose(ctx, band.cap + 1, sku=sku, site=site)
     assert not blocked.allowed and f"cap {band.cap}" in blocked.reason and tool.calls == []
     # At the cap the raise is far above anything this item sold without a promotion, so a person approves it (group 6).
+    read_demand(ctx, sku, site)
     ran, tool, held = propose_as_approved(ctx, band.cap, sku=sku, site=site)
     assert held == ["above_promotion_free_peak"] and ran.allowed, ran.reason
     assert len(tool.calls) == 1
@@ -140,6 +148,7 @@ def test_real_clashing_pair_at_floor_and_floor_plus_one(quillmere, tmp_path):
     floor = bands[(sku, site)].floor
     blocked, tool = propose(ctx, floor + 1, sku=sku, site=site)
     assert not blocked.allowed and tool.calls == [] and "CLASH" in blocked.reason
+    read_demand(ctx, sku, site)
     allowed, tool = propose(ctx, floor, sku=sku, site=site)
     assert allowed.allowed and len(tool.calls) == 1 and "CLASH" in allowed.reason
 
@@ -176,6 +185,7 @@ def test_real_pair_with_the_files_reorder_point(quillmere, quillmere_dir, tmp_pa
         tool = FakeTool()
         blocked, _ = propose(ctx, level, sku=row.sku_id, site=row.site_id, tool=tool, reorder_point=wrong)
         assert not blocked.allowed and "does not match" in blocked.reason and tool.calls == []
+    read_demand(ctx, row.sku_id, row.site_id)
     allowed, tool = propose(ctx, level, sku=row.sku_id, site=row.site_id, reorder_point=reorder_point)
     assert allowed.allowed and len(tool.calls) == 1, allowed.reason
 
@@ -232,6 +242,8 @@ def moves(data, settings, which: str) -> dict:
 def test_day_05_counts(quillmere, tmp_path, which, proposals, held, no_group, counts):
     """Every change judged on its own, against an empty change record, with the right reorder point."""
     ctx = quillmere_context(quillmere, tmp_path, AFTER_DATA)
+    # Day 05 counts are about the other groups. Demand reads are not part of that count, so the rule is off here.
+    ctx = replace(ctx, settings=replace(ctx.settings, demand_read="not_required"))
     changes = moves(quillmere, ctx.settings, which)
     assert len(changes) == proposals
     found = []

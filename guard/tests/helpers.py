@@ -38,7 +38,8 @@ AVG, LEAD = 10.0, 2.0  # the planning average and lead time of a default item
 ABC, UNIT_COST = "B", 0.01
 CUTOFFS = Cutoffs(a_raise_value=100, move_value=1000, fall_share=0.15, fall_standard_errors=2, quiet_days=28,
                   peak_share=0.25, run_raise_value=20000, shift_share=0.20, shift_standard_errors=2, small_value=100)
-LABEL_SETTINGS = {"approval_valid_hours": 24, "label_cutoffs": asdict(CUTOFFS)}  # for a settings file
+LABEL_SETTINGS = {"approval_valid_hours": 24, "label_cutoffs": asdict(CUTOFFS),
+                  "demand_read": "not_required"}  # for a settings file
 SAME_AS_RECENT = object()  # item(older=...): a year earlier sold exactly what the last 182 days sold
 MAPPING = load_mapping(GUARD_DIR / "mappings" / "reference_agent.yaml", load_actions(ACTIONS_FILE))
 
@@ -56,6 +57,7 @@ def settings(record_path: Path, interval: int = 7, channels: dict | None = None,
                           linked_values=dict(linked or {"reorder_point": "lead_time"}),
                           approvers=approvers, max_hold_age_hours=hold_hours,
                           approval_valid_hours=approval_hours, label_cutoffs=cutoffs,
+                          demand_read="not_required",
                           channel_interval_days=dict(channels or {}))
 
 

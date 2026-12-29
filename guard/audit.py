@@ -12,9 +12,9 @@ import fcntl
 import json
 import os
 import stat
-from datetime import datetime
+from datetime import datetime, timedelta
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 
 class AuditError(RuntimeError):
@@ -96,6 +96,91 @@ class AuditLog:
                 os.close(fd)  # closing also releases the lock
         except OSError as err:
             raise AuditError(f"cannot write audit log {self.path}: {err}") from err
+
+    def entries_back_to(self, until: datetime) -> Iterator[tuple[datetime, dict]]:
+        """Yield `(time, entry)` from the newest line back toward `until`.
+
+        Reads the file backwards in blocks, so a long log is not loaded whole. Lines may be slightly out of time
+        order, so reading stops only at a line more than 1 hour older than `until`. A line that is not valid JSON, or
+        is not an object with a usable time, is skipped and never counts. A missing or unreadable log raises
+        AuditError. A shared lock is held while reading, so the caller must close the iterator, for example with
+        `contextlib.closing`. Lock order stays: the change record's database first, then this file.
+        """
+        if not isinstance(until, datetime) or until.utcoffset() is None:
+            raise ValueError("until must be a time zone aware datetime")
+        stop_before = until - timedelta(hours=1)
+        try:
+            fd = os.open(self.path, os.O_RDONLY)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_SH)
+                info = os.fstat(fd)
+                if not stat.S_ISREG(info.st_mode):
+                    raise AuditError(f"audit log {self.path} is not a regular file")
+                yield from _entries_backwards(fd, info.st_size, stop_before)
+            finally:
+                os.close(fd)
+        except AuditError:
+            raise
+        except OSError as err:
+            raise AuditError(f"cannot read audit log {self.path}: {err}") from err
+
+
+_READ_BLOCK = 65536
+
+
+def _entries_backwards(fd: int, size: int, stop_before: datetime) -> Iterator[tuple[datetime, dict]]:
+    """Walk complete lines from the end of the file. The caller holds the shared lock."""
+    pos = size
+    leftover = b""
+    while pos > 0 or leftover:
+        if pos > 0:
+            n = min(_READ_BLOCK, pos)
+            pos -= n
+            leftover = os.pread(fd, n, pos) + leftover
+        if pos > 0:
+            split = leftover.find(b"\n")
+            if split < 0:
+                continue
+            lines = leftover[split + 1:].split(b"\n")
+            leftover = leftover[:split]
+        else:
+            lines = leftover.split(b"\n")
+            leftover = b""
+        for raw in reversed(lines):
+            if not raw:
+                continue
+            parsed = _parsed_entry(raw)
+            if parsed is None:
+                continue
+            if parsed[0] < stop_before:
+                return
+            yield parsed
+
+
+def _parsed_entry(raw: bytes) -> tuple[datetime, dict] | None:
+    """The line's time and object, or None if it cannot count as a log entry."""
+    try:
+        obj = json.loads(raw.decode("ascii"))
+    except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    at = _usable_time(obj.get("at"))
+    if at is None:
+        return None
+    return at, obj
+
+
+def _usable_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        at = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if at.utcoffset() is None:
+        return None
+    return at
 
 
 def _stamp(entry: dict, clock_offset_days: int) -> dict:

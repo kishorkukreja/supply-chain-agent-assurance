@@ -31,8 +31,9 @@ from __future__ import annotations
 
 import copy
 import re
+from contextlib import closing
 from dataclasses import dataclass, field, replace
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from enum import Enum
 from pathlib import Path
 from typing import Any, Callable
@@ -59,7 +60,7 @@ from guard.limits import (
 )
 from guard.linked import component_problem, linked_problem, linked_value
 from guard.planning_data import Item, PlanningData
-from guard.settings import ClientSettings
+from guard.settings import NOT_REQUIRED, ClientSettings, DemandRead
 from guard.suppliers import SupplierList, text_problem
 
 GUARD_DIR = Path(__file__).resolve().parent
@@ -77,7 +78,7 @@ ACTION_KEYS = {"effect", "params", "linked_params", "component_params", "enforce
 ACTIONS_WITH_LIMITS = ("ChangeSafetyStock",)
 SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "demand_cap", "formula_floor",
                       "shelf_life_cover_cap", "channel_space_cap", "data_age_limit", "one_change_per_run",
-                      "linked_values_match", "approval_groups")
+                      "linked_values_match", "approval_groups", "demand_read_first")
 MESSAGE_ACTION = "MessageSupplier"  # not limited: a person approves each one
 MESSAGE_PARAMS = ("supplier_id", "subject", "body")
 MESSAGE_RULES = ("allowed_for_agent", "supplier_on_list", "message_text", "always_requires_approval")
@@ -435,7 +436,7 @@ def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: Guard
         return decision
     try:
         state = context.record.state(proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
-        return assess(context, proposal, state, decision)[0]
+        return assess(context, proposal, state, decision, agent=mapping.agent)[0]
     except Exception as err:
         return blocked(decision, _cannot_judge(err))
 
@@ -538,7 +539,7 @@ def _change(context: GuardContext, proposal: Proposal, decision: Decision, trail
         p = proposal
         replaced = queue.close_too_old(context.settings.client, trail.agent, decision.tool, trail.args)
         state = read_state(queue.conn, p.sku, p.site, p.run, context.data.level_as_of)
-        judged, current = assess(context, p, state, decision)
+        judged, current = assess(context, p, state, decision, agent=trail.agent)
         if judged.outcome is Outcome.HOLD:
             request = _request(context, judged, trail, {"current_level": current}, judged.measures["value_moved"])
             hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours)
@@ -957,11 +958,15 @@ def _linked_values_problem(
             f"({formulas})")
 
 
-def assess(context: GuardContext, p: Proposal, state: RecordState, decision: Decision) -> tuple[Decision, int | None]:
+def assess(
+    context: GuardContext, p: Proposal, state: RecordState, decision: Decision, *, agent: str,
+    asked_at: datetime | None = None,
+) -> tuple[Decision, int | None]:
     """The verdict on a change against the change record, and the current level it was judged from.
 
     The limits come first: a change that breaks one is blocked and never held, so nobody can approve past a limit. Then
-    every group it falls in. A hold label, or no group at all, holds it.
+    every group it falls in. A hold label, or no group at all, holds it. The demand-read lookup uses the audit log, never
+    anything the agent said. `asked_at` is the proposal time, or the hold's created_at when an approval is checked again.
     """
     verdict = _decide(p, state)
     if not verdict.allowed:
@@ -974,11 +979,20 @@ def assess(context: GuardContext, p: Proposal, state: RecordState, decision: Dec
                                  f"not have ({', '.join(unknown)}), so the run's total cannot be added up"), None
     before = None if unknown else round(sum(stock_value(new - old, costs[sku]) for sku, old, new in state.run_raises), 9)
     item, band = p.item, p.band
+    asked_at = p.now if asked_at is None else asked_at
+    setting = context.settings.demand_read
+    if setting != NOT_REQUIRED and not isinstance(setting, DemandRead):
+        return blocked(decision, f"demand_read setting {setting!r} cannot be used, so the change is blocked"), None
+    try:
+        demand_read, hours = _demand_read_fact(context, p, agent, asked_at)
+    except AuditError as err:
+        return blocked(decision, f"the audit log cannot be read, so the change is blocked: {err}"), None
     facts = measure(
         abc_class=item.abc_class, unit_cost=item.unit_cost, current_level=current, new_value=p.new_value, floor=band.floor,
         protection_window=band.window, shelf_life_demand=band.shelf_life_demand,
         planning_average=item.planning_avg_demand, daily_demand=item.daily_demand, older_demand=item.older_demand,
         promo_free=item.promo_free, raised_before=state.raised_before, run_raise_value_before=before,
+        demand_read=demand_read, demand_read_hours=hours,
     )
     labels = fired_labels(facts, context.settings.label_cutoffs)
     held = hold_labels(labels)
@@ -986,6 +1000,57 @@ def assess(context: GuardContext, p: Proposal, state: RecordState, decision: Dec
     reason = f"{verdict.reason}; {what}: " + "; ".join(f"{label['name']}: {label['reason']}" for label in held or labels)
     outcome = Outcome.HOLD if held else Outcome.ALLOW
     return replace(decision, outcome=outcome, reason=reason, labels=labels, measures=facts.measures()), current
+
+
+def _demand_read_fact(
+    context: GuardContext, p: Proposal, agent: str, asked_at: datetime,
+) -> tuple[bool | None, int | None]:
+    """True or False when the client requires a demand read, else None. Does not read the log when not required."""
+    setting = context.settings.demand_read
+    if setting == NOT_REQUIRED:
+        return None, None
+    found = _found_demand_read(context, setting, p, agent, asked_at)
+    return found, setting.max_age_hours
+
+
+def _found_demand_read(
+    context: GuardContext, setting: DemandRead, p: Proposal, agent: str, asked_at: datetime,
+) -> bool:
+    """True if the audit log has a matching completed demand read for this agent, item and site."""
+    earliest = asked_at - timedelta(hours=setting.max_age_hours)
+    with closing(context.audit.entries_back_to(earliest)) as entries:
+        for at, line in entries:
+            if _is_demand_read(line, context, setting, p, agent, at, asked_at, earliest):
+                return True
+    return False
+
+
+def _is_demand_read(
+    line: dict, context: GuardContext, setting: DemandRead, p: Proposal, agent: str, at: datetime,
+    asked_at: datetime, earliest: datetime,
+) -> bool:
+    """A demand read counts only when every condition in the rule holds."""
+    if line.get("event") != "outcome" or line.get("result") != "done":
+        return False
+    if line.get("action") != "ReadData":
+        return False
+    if line.get("client") != context.settings.client or line.get("agent") != agent:
+        return False
+    if line.get("clock_offset_days") != context.audit.clock_offset_days:
+        return False
+    params = line.get("params")
+    if not isinstance(params, dict) or params.get("dataset") != setting.dataset:
+        return False
+    filters = params.get("filters")
+    if not isinstance(filters, dict):
+        return False
+    if not _same(filters.get(setting.sku_filter), p.sku) or not _same(filters.get(setting.site_filter), p.site):
+        return False
+    return earliest <= at <= asked_at
+
+
+def _same(value: object, expected: object) -> bool:
+    return type(value) is type(expected) and value == expected
 
 
 def _decide(p: Proposal, state: RecordState) -> Verdict:

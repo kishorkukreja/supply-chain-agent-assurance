@@ -207,7 +207,7 @@ def _recheck_change(
     A label that has gone, or a new automatic one, changes nothing.
     """
     state = read_state(queue.conn, proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
-    judged, current = assess(context, proposal, state, decision)
+    judged, current = assess(context, proposal, state, decision, agent=hold.agent, asked_at=hold.created_at)
     if judged.outcome is Outcome.BLOCK:
         return _Recheck(f"the guard's checks no longer pass: {judged.reason}", judged)
     approved_level = hold.resolved.get("current_level")
