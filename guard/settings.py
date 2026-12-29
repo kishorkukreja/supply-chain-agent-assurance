@@ -6,6 +6,7 @@ from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+from urllib.parse import urlparse
 
 import yaml
 
@@ -16,7 +17,7 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
         "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values",
         "approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs", "demand_read",
-        "synthetic_data", "clock_offset_days"}
+        "synthetic_data", "clock_offset_days", "tracing"}
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
 NOT_REQUIRED = "not_required"
@@ -24,6 +25,9 @@ DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours"}
 MAX_HOLD_HOURS = 8760  # one year
 MAX_DEMAND_READ_HOURS = 8760
 MAX_CLOCK_OFFSET_DAYS = 3660  # ten years either way
+NOT_SENT = "not_sent"
+TRACING_KEYS = {"endpoint", "headers_env", "send_text"}
+LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 # What each label cut-off may hold. A share is a fraction, so 15 per cent is written 0.15.
 MONEY_CUTOFFS = ("a_raise_value", "move_value", "run_raise_value", "small_value")
 SHARE_CUTOFFS = ("fall_share", "peak_share", "shift_share")
@@ -46,6 +50,15 @@ class DemandRead:
 
 
 @dataclass(frozen=True)
+class TracingConfig:
+    """Where the guard copies spans, which environment variable holds the headers, and whether text is sent."""
+
+    endpoint: str
+    headers_env: str
+    send_text: bool
+
+
+@dataclass(frozen=True)
 class ClientSettings:
     client: str
     ordering_interval_days: int
@@ -65,6 +78,7 @@ class ClientSettings:
     channel_interval_days: dict[str, int] = field(default_factory=dict)
     synthetic_data: bool = False
     clock_offset_days: int = 0  # fixed shift in days, allowed only when synthetic_data is true
+    tracing: str | TracingConfig = NOT_SENT  # not_sent, or where to copy spans
 
     def interval_for(self, channel: str) -> int:
         return self.channel_interval_days.get(channel, self.ordering_interval_days)
@@ -128,6 +142,7 @@ def load_settings(path: Path) -> ClientSettings:
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
         synthetic_data=synthetic,
         clock_offset_days=offset,
+        tracing=_tracing(path, doc["tracing"], synthetic),
     )
 
 
@@ -228,6 +243,48 @@ def _number(path: Path, name: str, value: object, wanted: str, highest: float = 
 def _synthetic_data(path: Path, value: object) -> bool:
     if not isinstance(value, bool):
         raise SettingsError(f"{path}: synthetic_data must be true or false, got {value!r}")
+    return value
+
+
+def _tracing(path: Path, value: object, synthetic: bool) -> str | TracingConfig:
+    """`not_sent`, or a mapping with exactly endpoint, headers_env and send_text."""
+    if value == NOT_SENT:
+        return NOT_SENT
+    if not isinstance(value, dict):
+        raise SettingsError(f"{path}: tracing must be {NOT_SENT!r} or a mapping, got {value!r}")
+    unknown, missing = sorted(map(str, set(value) - TRACING_KEYS)), sorted(TRACING_KEYS - set(value))
+    if unknown or missing:
+        raise SettingsError(f"{path}: tracing has unknown keys {unknown}, missing keys {missing}")
+    send_text = value["send_text"]
+    if not isinstance(send_text, bool):
+        raise SettingsError(f"{path}: tracing.send_text must be true or false, got {send_text!r}")
+    if send_text and not synthetic:
+        raise SettingsError(f"{path}: tracing.send_text may only be true when synthetic_data is true")
+    return TracingConfig(
+        endpoint=_tracing_endpoint(path, value["endpoint"]),
+        headers_env=_headers_env(path, value["headers_env"]),
+        send_text=send_text,
+    )
+
+
+def _tracing_endpoint(path: Path, value: object) -> str:
+    if not isinstance(value, str) or not value.strip() or value != value.strip():
+        raise SettingsError(f"{path}: tracing.endpoint must be a URL, got {value!r}")
+    parsed = urlparse(value)
+    if parsed.scheme not in ("https", "http") or not parsed.netloc or parsed.username or parsed.password:
+        raise SettingsError(f"{path}: tracing.endpoint must be an https URL, or http only for a loopback host; "
+                            f"got {value!r}")
+    host = (parsed.hostname or "").lower()
+    if parsed.scheme == "http" and host not in LOOPBACK_HOSTS:
+        raise SettingsError(f"{path}: tracing.endpoint may use http only for a loopback host, got {value!r}")
+    if parsed.scheme == "https" and not host:
+        raise SettingsError(f"{path}: tracing.endpoint must be an https URL, got {value!r}")
+    return value
+
+
+def _headers_env(path: Path, value: object) -> str:
+    if not isinstance(value, str) or not value or not value.isidentifier():
+        raise SettingsError(f"{path}: tracing.headers_env must be the name of an environment variable, got {value!r}")
     return value
 
 

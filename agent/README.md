@@ -12,7 +12,7 @@ Install packages once (exact versions from `package-lock.json`, no install scrip
 cd agent && npm ci --ignore-scripts
 ```
 
-Run with an env file that holds `GUARD_AGENT_TOKEN` and (for live runs) `SARVAM_API_KEY`:
+Run with an env file that holds `GUARD_AGENT_TOKEN` and (for live runs) `SARVAM_API_KEY`. Tracing also needs `LANGFUSE_SECRET_KEY` and `LANGFUSE_PROJECT_ID`:
 
 ```bash
 ./agent/run.sh path/to/env \
@@ -28,13 +28,15 @@ For offline tests with a scripted model, pass `--script path/to/script.json`. No
 
 `run.sh` loads the env file with the shell, unsets every exported variable not on the allow list, and runs `exec node agent/start.ts ...` so no secret is placed on any command line. `start.ts` checks the environment again and refuses to start if any unexpected variable is set (reporting only how many unexpected variables were found, never their names or values).
 
-Allowed environment variables: `SARVAM_API_KEY`, `GUARD_AGENT_TOKEN`, `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP`, `TMP`, `TERM`, `USER`, `LOGNAME`, `SHELL`, `TZ`, `PWD`, `SHLVL`, `_`.
+Allowed environment variables: `SARVAM_API_KEY`, `GUARD_AGENT_TOKEN`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_PROJECT_ID`, `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP`, `TMP`, `TERM`, `USER`, `LOGNAME`, `SHELL`, `TZ`, `PWD`, `SHLVL`, `_`.
+
+`settings.json` has `tracing: {endpoint, sendText}`. The endpoint is `https://cloud.langfuse.com/api/public/otel/v1/traces` and `sendText` is true for Quillmere. If the tracing block is missing, or either Langfuse variable is missing, tracing is off and the review runs as before. With `sendText` true the spans carry the request, prompts, messages, thinking, tool arguments and results, the result message, SKU and site, after secrets are replaced. With `sendText` false those texts are left out; model name, tokens, cost, tool names, statuses and hold ID are still sent. Turn tracing off by leaving out the tracing block, leaving out the Langfuse variables, or setting no keys. The result JSON includes `trace_id`, or null when tracing is off.
 
 Live runs use this item, chosen by a rule fixed in advance: sort `policy_cover.csv` by `sku_id`, then `site_id`, and take the first row (Quillmere v0.5, default seed).
 
 ## Output and status table
 
-At the end of a run, the agent prints one JSON line to stdout with `status`, `hold_id` (when held), `message`, `rounds`, `tokens_in`, `tokens_out`, `cost_inr`, `proposal_sent`, `proposal_status`, `limit_hit` (when a limit stopped the run), and `model_own_words` (the model's own words, never used to decide the status).
+At the end of a run, the agent prints one JSON line to stdout with `status`, `hold_id` (when held), `message`, `rounds`, `tokens_in`, `tokens_out`, `cost_inr`, `proposal_sent`, `proposal_status`, `limit_hit` (when a limit stopped the run), `model_own_words` (the model's own words, never used to decide the status), and `trace_id` (null when tracing is off). The result line is printed before traces are flushed.
 
 The final `status` always comes from the guard's reply metadata (`_meta["supply-chain-guard/status"]`), never from the model's text.
 

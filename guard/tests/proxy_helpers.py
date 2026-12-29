@@ -206,12 +206,13 @@ def in_process_proxy(tmp_path: Path, tools: CountingTools, *, abc: str = "B", ti
     return SimpleNamespace(url=running.url, running=running, ctx=ctx, agents=agents)
 
 
-async def call(url: str, tool: str, arguments: dict, token: str = TOKEN, mode: str = "auto", timeout: float = 5.0):
+async def call(url: str, tool: str, arguments: dict, token: str = TOKEN, mode: str = "auto", timeout: float = 5.0,
+               meta: dict | None = None):
     async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {token}"}, timeout=timeout) as http:
         async with Client(
             streamable_http_client(url, http_client=http), mode=mode, validate_tool_results=False,
         ) as client:
-            return await client.session.call_tool(tool, arguments)
+            return await client.session.call_tool(tool, arguments, meta=meta)
 
 
 async def list_tools(url: str, token: str = TOKEN, mode: str = "auto"):
@@ -256,6 +257,7 @@ def settings_file(tmp_path: Path) -> Path:
         "approvers": list(helpers.APPROVERS), "max_hold_age_hours": 24, "approval_valid_hours": 24,
         "label_cutoffs": dict(helpers.LABEL_SETTINGS["label_cutoffs"]),
         "demand_read": "not_required",
+        "tracing": "not_sent",
     }
     path = tmp_path / "client.yaml"
     path.write_text(yaml.safe_dump(values))

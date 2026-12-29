@@ -15,6 +15,7 @@ from typing import Any
 from guard.approved import run_approved
 from guard.guard import AgentMapping, GuardContext
 from guard.holds import Hold
+from guard.tracing import GuardTracing
 
 
 class Runner:
@@ -38,11 +39,13 @@ class Runner:
         upstream: Any,
         interval: float = 1.0,
         retry_delay: float = 60.0,
+        tracing: GuardTracing | None = None,
     ):
         self.context = context
         self.upstream = upstream
         self.interval = interval
         self.retry_delay = retry_delay
+        self.tracing = tracing
         self.mappings = {mapping.agent: mapping for mapping in mappings}
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
@@ -101,17 +104,56 @@ class Runner:
         def tool_fn(**sent: Any) -> Any:
             return self.upstream.call(hold.tool, sent)
 
+        opened = None
+        if self.tracing is not None:
+            try:
+                opened = self.tracing.begin_run(hold.trace_id)
+            except Exception:
+                opened = None
+        trace_id = opened.trace_id if opened is not None else None
         try:
-            decision, _ = run_approved(mapping, hold.id, hold.tool, hold.args, tool_fn, self.context, hold.trace_id)
+            decision, _ = run_approved(mapping, hold.id, hold.tool, hold.args, tool_fn, self.context, trace_id)
         except BaseException as err:
+            self._finish_run(opened, hold, None, type(err).__name__)
             self._note(type(err).__name__)
             if self._still_approved(hold.id):
                 self._next_try[hold.id] = time.monotonic() + self.retry_delay
             return
+        self._finish_run(opened, hold, decision, None)
         if decision.allowed:
             return
         if self._still_approved(hold.id):
             self._next_try[hold.id] = time.monotonic() + self.retry_delay
+
+    def _finish_run(self, opened: Any, hold: Hold, decision: Any, error_type: str | None) -> None:
+        if opened is None:
+            return
+        try:
+            if error_type == "ToolRanError":
+                status = "ran_not_logged"
+            elif error_type is not None:
+                status = "outcome_unknown"
+            elif decision is not None and decision.allowed:
+                status = "allowed"
+            else:
+                status = "blocked"
+            opened.finish(
+                status=status,
+                outcome=None if decision is None else decision.outcome.value,
+                action=hold.action,
+                effect=hold.effect,
+                tool=hold.tool,
+                agent=hold.agent,
+                hold_id=hold.id,
+                change_id=hold.change_id,
+                labels=hold.labels,
+                reason=None if decision is None else decision.reason,
+                mapped=True,
+                error_type=error_type,
+                first_trace_id=hold.trace_id,
+            )
+        except Exception:
+            pass
 
     def _still_approved(self, hold_id: int) -> bool:
         try:

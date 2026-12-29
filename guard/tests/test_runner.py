@@ -580,9 +580,13 @@ def test_the_runner_passes_the_hold_trace_id_on(tmp_path):
     upstream = FakeUpstream()
     with running(ctx, upstream):
         wait_until(lambda: status(ctx, decision.hold_id) == "done")
+    with sqlite3.connect(f"file:{ctx.holds.path}?mode=ro", uri=True, timeout=30) as conn:
+        stored = conn.execute("SELECT trace_id FROM holds WHERE id = ?", (decision.hold_id,)).fetchone()
+    assert stored is not None and stored[0] == "trace-hold-1"
     run_lines = [line for line in helpers.audit_lines(ctx) if line["event"] in ("run", "outcome")]
     assert run_lines
-    assert all(line["trace_id"] == "trace-hold-1" for line in run_lines)
+    # With tracing off the run has no trace of its own. The hold keeps the first call's ID.
+    assert all(line["trace_id"] is None for line in run_lines)
 
 
 # 21. The approve command does not say the change was made -------------------------------------------------------------------------

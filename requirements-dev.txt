@@ -4,3 +4,6 @@ hypothesis>=6
 numpy>=2,<3   # Quillmere test counts assume numpy's random stream stays the same
 pandas>=2
 mcp==2.4.1    # the guard and the Quillmere tool server speak MCP over streamable HTTP
+# Tracing copies spans to Langfuse over OTLP HTTP. The guard never waits on that server.
+opentelemetry-sdk==1.46.2
+opentelemetry-exporter-otlp-proto-http==1.46.2

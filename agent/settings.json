@@ -15,5 +15,9 @@
       "output": 45
     },
     "maxRetries": 1
+  },
+  "tracing": {
+    "endpoint": "https://cloud.langfuse.com/api/public/otel/v1/traces",
+    "sendText": true
   }
 }

@@ -34,3 +34,7 @@ demand_read:                       # a raise or cut waits for a person unless th
 history_days: 365                  # cap and floor use the last 365 days of the demand table
 record_path: guard/records/quillmere-changes.sqlite   # git-ignored; create it once with ChangeRecord.create
 audit_path: guard/records/quillmere-audit.jsonl       # git-ignored; create it once with AuditLog.create
+tracing:                           # a copy of decisions for people to look at; the audit log stays the record
+  endpoint: https://cloud.langfuse.com/api/public/otel/v1/traces
+  headers_env: GUARD_TRACE_HEADERS
+  send_text: true                  # allowed only because synthetic_data is true

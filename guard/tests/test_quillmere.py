@@ -67,6 +67,9 @@ def test_quillmere_settings_are_qcom_one_day_seven_elsewhere():
     assert settings.interval_for("RETAIL") == settings.interval_for("ECOM") == 7
     assert settings.synthetic_data is True
     assert settings.clock_offset_days == -362
+    assert settings.tracing.endpoint == "https://cloud.langfuse.com/api/public/otel/v1/traces"
+    assert settings.tracing.headers_env == "GUARD_TRACE_HEADERS"
+    assert settings.tracing.send_text is True
 
 
 def test_counts_with_qcom_at_one_day(quillmere):

@@ -296,6 +296,7 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 | `synthetic_data` | `true` | Optional, default `false`. Must be `true` or `false` |
 | `clock_offset_days` | `-362` | Optional, default `0`. Whole number within 3660 days either way. Non-zero only when `synthetic_data` is `true`. Fixed shift for `client_clock(settings)` so Quillmere's 2025 data stays testable without disabling the data age rule |
 | `demand_read` | `{dataset: demand_daily, sku_filter: sku, site_filter: site_id, max_age_hours: 24}` | Required. `not_required`, or a mapping with exactly those four keys. Dataset and filter names are text that is not blank. `max_age_hours` is a whole number from 1 to 8760 |
+| `tracing` | `{endpoint: https://cloud.langfuse.com/api/public/otel/v1/traces, headers_env: GUARD_TRACE_HEADERS, send_text: true}` | Required. `not_sent`, or a mapping with exactly those three keys. `endpoint` is https, or http only for a loopback host. `headers_env` names the environment variable that holds `name=value,name=value`. `send_text: true` is allowed only when `synthetic_data` is true |
 
 **Limits.**
 
@@ -464,6 +465,8 @@ tool server's key, so a tool call it makes over MCP has to pass `guarded_call`.
     # the same command without --create-stores starts the proxy, on 127.0.0.1:8800 unless told otherwise
 
 It needs `TOOL_SERVER_KEY` and one token variable per agent in its environment, each at least 32 characters.
+
+Tracing is a copy for people to look at. The audit log stays the record. Set `tracing` in the client file. For Quillmere, put Langfuse headers in `GUARD_TRACE_HEADERS` as `Authorization=Bearer <secret>,langfuse-project-id=<id>,x-langfuse-ingestion-version=4`. If that variable is unset or malformed, the proxy prints one note that names the variable and runs without tracing. With `send_text: true` the span may carry the guard's reason and an unmapped tool name, after secrets are replaced. Arguments, results, headers and exception messages are never sent. Turn tracing off with `tracing: not_sent`.
 
 **Agents file.** A list of `token_env` (the variable's name, never the token) and `mapping`. The token on each request
 decides which agent is calling and which mapping applies. The proxy won't start if a token is missing, short, shared or

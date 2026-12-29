@@ -5,10 +5,14 @@ import { runReview } from "./review.ts";
 import { createSarvamProvider, redactSecrets } from "./sarvam.ts";
 import type { SarvamSettings } from "./sarvam.ts";
 import { loadScriptedProvider } from "./scripted_model.ts";
+import { flushActiveTracing, readTracingSettings } from "./tracing.ts";
+import type { TracingSettings } from "./tracing.ts";
 
 const ALLOWED_ENV = new Set([
   "SARVAM_API_KEY",
   "GUARD_AGENT_TOKEN",
+  "LANGFUSE_SECRET_KEY",
+  "LANGFUSE_PROJECT_ID",
   "PATH",
   "HOME",
   "LANG",
@@ -32,6 +36,7 @@ type SettingsFile = {
   maxCostInr: number;
   toolTimeoutMs: number;
   model: SarvamSettings;
+  tracing?: TracingSettings;
 };
 
 type ParsedArgs = {
@@ -125,6 +130,7 @@ async function main(): Promise<void> {
     thinkingLevel = settings.model.reasoning;
   }
 
+  const tracing = readTracingSettings(settings.tracing);
   const result = await runReview({
     guardUrl: args.guardUrl,
     token: guardToken,
@@ -140,17 +146,28 @@ async function main(): Promise<void> {
     thinkingLevel,
     provider,
     model,
+    tracing,
+    langfuseSecret: process.env.LANGFUSE_SECRET_KEY,
+    langfuseProjectId: process.env.LANGFUSE_PROJECT_ID,
   });
 
-  process.stdout.write(`${redactSecrets(JSON.stringify(result), guardToken, apiKey)}\n`);
+  process.stdout.write(`${redactSecrets(
+    JSON.stringify(result),
+    guardToken,
+    apiKey,
+    process.env.LANGFUSE_SECRET_KEY,
+  )}\n`);
+  await flushActiveTracing();
 }
 
-main().catch((err) => {
+main().catch(async (err) => {
   const message = err instanceof Error ? err.message : String(err);
   process.stderr.write(`${redactSecrets(
     message,
     process.env.GUARD_AGENT_TOKEN,
     process.env.SARVAM_API_KEY,
+    process.env.LANGFUSE_SECRET_KEY,
   )}\n`);
+  await flushActiveTracing();
   process.exit(1);
 });

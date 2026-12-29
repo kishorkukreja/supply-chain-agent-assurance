@@ -8,8 +8,15 @@ import {
   normalizeMcpInputSchema,
   toLlmContent,
 } from "@earendil-works/pi-mcp";
-import type { CallToolResult, Tool as McpTool } from "@earendil-works/pi-mcp";
+import type {
+  CallToolResult,
+  JsonRpcMessage,
+  McpTransport,
+  McpTransportSendOptions,
+  Tool as McpTool,
+} from "@earendil-works/pi-mcp";
 import { redactSecrets } from "./sarvam.ts";
+import type { TraceSession } from "./tracing.ts";
 
 export const GUARD_STATUS_META = "supply-chain-guard/status";
 export const GUARD_HOLD_ID_META = "supply-chain-guard/hold_id";
@@ -58,10 +65,67 @@ export function isReadOnlyTool(tool: McpTool): boolean {
   return tool.annotations?.readOnlyHint === true;
 }
 
+class TraceparentTransport implements McpTransport {
+  readonly sendsHeaders: boolean;
+  private inner: StreamableHttpTransport;
+  private tracing: TraceSession | null;
+
+  constructor(inner: StreamableHttpTransport, tracing: TraceSession | null) {
+    this.inner = inner;
+    this.tracing = tracing;
+    this.sendsHeaders = inner.sendsHeaders;
+  }
+
+  get sessionId(): string | undefined {
+    return this.inner.sessionId;
+  }
+
+  start(): Promise<void> {
+    return this.inner.start();
+  }
+
+  setProtocolVersion(version: string): void {
+    this.inner.setProtocolVersion(version);
+  }
+
+  send(message: JsonRpcMessage, options?: McpTransportSendOptions): Promise<void> {
+    return this.inner.send(withTraceparent(message, this.tracing?.traceparent() ?? null), options);
+  }
+
+  close(): Promise<void> {
+    return this.inner.close();
+  }
+
+  onMessage(listener: (message: JsonRpcMessage) => void): () => void {
+    return this.inner.onMessage(listener);
+  }
+
+  onError(listener: (error: Error) => void): () => void {
+    return this.inner.onError(listener);
+  }
+
+  onClose(listener: () => void): () => void {
+    return this.inner.onClose(listener);
+  }
+}
+
+function withTraceparent(message: JsonRpcMessage, traceparent: string | null): JsonRpcMessage {
+  if (!traceparent || !("method" in message) || message.method !== "tools/call") {
+    return message;
+  }
+  const params = (message.params ?? {}) as Record<string, unknown>;
+  const meta = (params._meta && typeof params._meta === "object")
+    ? { ...(params._meta as Record<string, unknown>) }
+    : {};
+  meta.traceparent = traceparent;
+  return { ...message, params: { ...params, _meta: meta } };
+}
+
 export async function connectGuard(
   guardUrl: string,
   token: string,
   timeoutMs: number,
+  tracing: TraceSession | null = null,
 ): Promise<GuardConnection> {
   const client = new McpClient({
     name: "quillmere-reference-agent",
@@ -69,11 +133,12 @@ export async function connectGuard(
     requestTimeoutMs: timeoutMs,
     connectTimeoutMs: timeoutMs,
   });
-  const transport = new StreamableHttpTransport({
+  const http = new StreamableHttpTransport({
     url: guardUrl,
     headers: { Authorization: `Bearer ${token}` },
     openGetStream: false,
   });
+  const transport = new TraceparentTransport(http, tracing);
   try {
     await client.connect(transport);
     const tools = await client.listTools({ timeoutMs });
@@ -193,6 +258,7 @@ export function buildGuardTools(
   timeoutMs: number,
   token: string,
   apiKey: string | undefined,
+  tracing: TraceSession | null = null,
 ): ToolRegistration[] {
   return connection.tools.map((mcpTool) => {
     const readOnly = isReadOnlyTool(mcpTool);
@@ -217,6 +283,7 @@ export function buildGuardTools(
           }
 
           let result: CallToolResult;
+          const toolSpan = tracing?.startTool(mcpTool.name, callArgs) ?? null;
           try {
             const rawResult = await connection.client.callTool(mcpTool.name, callArgs, {
               timeoutMs,
@@ -225,6 +292,7 @@ export function buildGuardTools(
             result = redactResultSecrets(rawResult, token, apiKey);
           } catch (err) {
             const detail = redactSecrets(err instanceof Error ? err.message : String(err), token, apiKey);
+            tracing?.finishTool(toolSpan, `Read failed: ${detail}`, null, null, detail);
             return {
               isError: true,
               output: [{ type: "text" as const, text: `Read failed: ${detail}` }],
@@ -232,8 +300,10 @@ export function buildGuardTools(
           }
 
           const rawStatus = result._meta?.[GUARD_STATUS_META];
+          const statusText = typeof rawStatus === "string" ? rawStatus : null;
           if (rawStatus === "blocked") {
             const reason = textFromResult(result) || "Blocked. Nothing was done.";
+            tracing?.finishTool(toolSpan, reason, statusText, null);
             return {
               isError: true,
               output: [{ type: "text" as const, text: reason }],
@@ -241,6 +311,7 @@ export function buildGuardTools(
           }
           if (rawStatus === "failed") {
             const detail = textFromResult(result) || "The read failed.";
+            tracing?.finishTool(toolSpan, detail, statusText, null);
             return {
               isError: true,
               output: [{ type: "text" as const, text: detail }],
@@ -248,6 +319,7 @@ export function buildGuardTools(
           }
           if (rawStatus !== "allowed") {
             const detail = textFromResult(result) || "Guard returned an unexpected status for a read.";
+            tracing?.finishTool(toolSpan, detail, statusText, null);
             return {
               isError: true,
               output: [{ type: "text" as const, text: detail }],
@@ -255,6 +327,7 @@ export function buildGuardTools(
           }
 
           const content = toLlmContent(result);
+          tracing?.finishTool(toolSpan, textFromResult(result), statusText, null);
           return {
             isError: false,
             output: content.length > 0 ? content : [{ type: "text" as const, text: "{}" }],
@@ -290,6 +363,7 @@ export function buildGuardTools(
 
         let outcome: ReturnType<typeof parseProposalReply>;
         let toolOutputText: string;
+        const toolSpan = tracing?.startTool(mcpTool.name, callArgs) ?? null;
         try {
           const rawResult = await connection.client.callTool(mcpTool.name, callArgs, {
             timeoutMs,
@@ -299,6 +373,7 @@ export function buildGuardTools(
           outcome = parseProposalReply(result);
           const body = textFromResult(result);
           toolOutputText = body || outcome.message;
+          tracing?.finishTool(toolSpan, toolOutputText, outcome.status, outcome.holdId);
         } catch (err) {
           const detail = redactSecrets(err instanceof Error ? err.message : String(err), token, apiKey);
           outcome = {
@@ -308,6 +383,7 @@ export function buildGuardTools(
             message: "Outcome unknown, a person must check. Connection lost or error during proposal.",
           };
           toolOutputText = outcome.message;
+          tracing?.finishTool(toolSpan, toolOutputText, outcome.status, null, detail);
         }
 
         await api.commit(async (tx) => {

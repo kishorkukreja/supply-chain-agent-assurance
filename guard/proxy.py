@@ -33,6 +33,7 @@ from guard.planning_data import load_planning_data
 from guard.runner import Runner
 from guard.settings import REPO_DIR, ClientSettings, client_clock, load_settings
 from guard.suppliers import SupplierList
+from guard.tracing import GuardTracing, parse_traceparent, request_traceparent
 from guard.upstream import Upstream, UpstreamToolError
 
 MIN_TOKEN_LENGTH = 32
@@ -55,10 +56,12 @@ class Agent:
 
 
 class GuardProxy:
-    def __init__(self, context: GuardContext, agents: list[Agent], upstream: Upstream):
+    def __init__(self, context: GuardContext, agents: list[Agent], upstream: Upstream,
+                 tracing: GuardTracing | None = None):
         self.context = context
         self.agents = agents
         self.upstream = upstream
+        self.tracing = tracing
         self.limiter = anyio.CapacityLimiter(8)
 
     def app(self) -> Any:
@@ -98,50 +101,102 @@ class GuardProxy:
 
     async def _call_tool(self, ctx: Any, params: Any) -> types.CallToolResult:
         agent = self._agent(ctx)
+        name = getattr(params, "name", None)
+        mapped = agent.mapping.tools.get(name) if agent is not None and isinstance(name, str) else None
+        incoming = request_traceparent(ctx, params)
+        parsed = parse_traceparent(incoming)
+        agent_trace_id = parsed[0] if parsed is not None else None
+        opened = None
+        if self.tracing is not None:
+            try:
+                opened = self.tracing.begin_tool(
+                    incoming,
+                    name if isinstance(name, str) else "",
+                    agent.mapping.agent if agent is not None else "",
+                    mapped is not None,
+                )
+            except Exception:
+                opened = None
+        try:
+            result, decision, error_type = await self._judge_tool(ctx, params, agent, agent_trace_id)
+        except BaseException as err:
+            self._finish_span(opened, "outcome_unknown", None, name, agent, mapped, type(err).__name__)
+            raise
+        status = (result.meta or {}).get(STATUS) or "outcome_unknown"
+        self._finish_span(opened, status, decision, name, agent, mapped, error_type)
+        return result
+
+    async def _judge_tool(self, ctx: Any, params: Any, agent: Agent | None, trace_id: str | None):
         if agent is None:
-            return _error("outcome_unknown", "OUTCOME UNKNOWN. The request could not be checked. A person must check. Do not send it again.")
+            return _error(
+                "outcome_unknown",
+                "OUTCOME UNKNOWN. The request could not be checked. A person must check. Do not send it again.",
+            ), None, None
         name = params.name
         arguments = {} if params.arguments is None else params.arguments
         mapped = agent.mapping.tools.get(name)
         effect = mapped.action.effect if mapped is not None else None
-
         def tool_fn(**sent: Any) -> types.CallToolResult:
             return self.upstream.call(name, sent)
 
         try:
             decision, result = await anyio.to_thread.run_sync(
-                guarded_call, agent.mapping, name, arguments, tool_fn, self.context,
+                lambda: guarded_call(agent.mapping, name, arguments, tool_fn, self.context, trace_id),
                 abandon_on_cancel=False, limiter=self.limiter,
             )
         except ToolRanError:
             return _error(
                 "ran_not_logged",
                 "The tool DID run, but the guard could not log the outcome. A person must check. Do not send it again.",
-            )
+            ), None, "ToolRanError"
         except UpstreamToolError as err:
             if effect is Effect.READ:
-                return _error("failed", _read_failure(err.server_text))
+                return _error("failed", _read_failure(err.server_text)), None, "UpstreamToolError"
             traceback.print_exc()
-            return _unknown()
-        except Exception:
+            return _unknown(), None, "UpstreamToolError"
+        except Exception as err:
             traceback.print_exc()
-            return _error("failed", "The read failed.") if effect is Effect.READ else _unknown()
+            reply = _error("failed", "The read failed.") if effect is Effect.READ else _unknown()
+            return reply, None, type(err).__name__
         if decision.outcome is Outcome.BLOCK:
-            return _error("blocked", f"BLOCKED. Nothing was done. {decision.reason} Do not send it again.")
+            return _error("blocked", f"BLOCKED. Nothing was done. {decision.reason} Do not send it again."), decision, None
         if decision.outcome is Outcome.HOLD:
             # The guard's reason can contain internal approval wording and cut-offs; neither belongs in this reply.
             meta = {STATUS: "held", HOLD_ID: decision.hold_id}
-            return types.CallToolResult(
+            held = types.CallToolResult(
                 meta=meta, is_error=True,
                 content=[types.TextContent(type="text", text=(
                     f"NOT DONE. Held as hold #{decision.hold_id}. Nothing has changed. A person must decide. "
                     "Do not send it again."
                 ))],
             )
-        return types.CallToolResult(
+            return held, decision, None
+        allowed = types.CallToolResult(
             meta={STATUS: "allowed"}, content=result.content,
             structured_content=result.structured_content, is_error=False,
         )
+        return allowed, decision, None
+
+    def _finish_span(self, opened: Any, status: str, decision: Any, name: Any, agent: Agent | None,
+                     mapped: Any, error_type: str | None) -> None:
+        if opened is None:
+            return
+        try:
+            opened.finish(
+                status=status,
+                outcome=None if decision is None else decision.outcome.value,
+                action=None if decision is None else decision.action,
+                effect=None if decision is None else decision.effect,
+                tool=name if isinstance(name, str) else None,
+                agent=None if agent is None else agent.mapping.agent,
+                hold_id=None if decision is None else decision.hold_id,
+                labels=None if decision is None else decision.labels,
+                reason=None if decision is None else decision.reason,
+                mapped=mapped is not None,
+                error_type=error_type,
+            )
+        except Exception:
+            pass
 
 
 def _error(status: str, text: str, hold_id: int | None = None) -> types.CallToolResult:
@@ -289,8 +344,10 @@ def main() -> int:
         print(f"client {settings.client}; clock offset {settings.clock_offset_days} days; guard date {clock.date()}",
               flush=True)
         upstream = Upstream(args.upstream, tool_key)
-        app = GuardProxy(context, agents, upstream).app()
-        runner = Runner(context, [agent.mapping for agent in agents], upstream)
+        secrets = [tool_key, *[agent.token for agent in agents]]
+        tracing = GuardTracing.start(settings, secrets)
+        app = GuardProxy(context, agents, upstream, tracing).app()
+        runner = Runner(context, [agent.mapping for agent in agents], upstream, tracing=tracing)
         # uvicorn re-raises a captured SIGTERM/SIGINT with the previous handler restored; the default then kills the
         # process before this finally can stop the runner. Raise SystemExit instead, so a run in progress finishes and
         # its outcome is recorded. A second signal while stop() waits is ignored, not fatal.
@@ -309,6 +366,7 @@ def main() -> int:
             run_server(app, args.host, args.port)
         finally:
             runner.stop()
+            tracing.shutdown()
             for signum, handler in previous.items():
                 signal.signal(signum, handler)
     except Exception as err:

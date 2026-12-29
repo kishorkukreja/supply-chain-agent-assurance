@@ -27,6 +27,11 @@ import type {
 import { ReviewDoc, buildGuardTools, connectGuard } from "./mcp_bridge.ts";
 import type { ProposalStatus, ReviewState } from "./mcp_bridge.ts";
 import { redactSecrets } from "./sarvam.ts";
+import {
+  TraceSession,
+  setActiveTracing,
+  type TracingSettings,
+} from "./tracing.ts";
 
 const SENTINEL_COST_LIMIT = "__COST_LIMIT__";
 const SENTINEL_PROPOSAL_INTERRUPTED = "__PROPOSAL_INTERRUPTED__";
@@ -47,6 +52,9 @@ export type ReviewConfig = {
   thinkingLevel: "off" | "minimal" | "low" | "medium" | "high";
   provider: Provider;
   model: Model<string>;
+  tracing?: TracingSettings | null;
+  langfuseSecret?: string;
+  langfuseProjectId?: string;
 };
 
 export type ReviewResult = {
@@ -71,6 +79,7 @@ export type ReviewResult = {
   proposal_status: Exclude<ProposalStatus, "started"> | null;
   limit_hit: "turn_limit" | "cost_limit" | null;
   model_own_words: string;
+  trace_id: string | null;
 };
 
 export function buildSystemPrompt(sku: string, site: string): string {
@@ -139,12 +148,15 @@ function wrapProviderWithLimits(
     checkBeforeCall: () => Promise<string | null>;
   },
   secrets: Array<string | undefined>,
+  tracing: TraceSession | null,
 ): Provider {
   const runStream = (
     model: Model<string>,
+    context: { messages: unknown; systemPrompt?: string },
     invoke: () => AssistantMessageEventStream,
   ): AssistantMessageEventStream => {
     const out = createAssistantMessageEventStream();
+    let modelSpan: ReturnType<TraceSession["startModel"]> = null;
     (async () => {
       const stopReason = await hooks.checkBeforeCall();
       if (stopReason !== null) {
@@ -163,6 +175,7 @@ function wrapProviderWithLimits(
         out.end(msg);
         return;
       }
+      modelSpan = tracing?.startModel(model.id, context) ?? null;
       const stream = invoke();
       for await (const event of stream) {
         if (event.type === "done") {
@@ -193,22 +206,26 @@ function wrapProviderWithLimits(
                 "The model reported no token usage, so its cost could not be counted against the limit.",
               timestamp: Date.now(),
             };
+            tracing?.finishModel(modelSpan, errorMsg);
             out.push({ type: "error", reason: "error", error: errorMsg });
             out.end(errorMsg);
             return;
           }
+          tracing?.finishModel(modelSpan, msg);
           out.push({ ...event, message: msg });
           out.end(msg);
           return;
         }
         if (event.type === "error") {
           const msg = redactProviderError(event.error, secrets);
+          tracing?.finishModel(modelSpan, msg);
           out.push({ ...event, error: msg });
           out.end(msg);
           return;
         }
         out.push(event);
       }
+      tracing?.finishModelError(modelSpan, "The model stream ended without a result.");
       out.end();
     })().catch((err) => {
       const msg: AssistantMessage = {
@@ -222,6 +239,7 @@ function wrapProviderWithLimits(
         errorMessage: redactSecrets(err instanceof Error ? err.message : String(err), ...secrets),
         timestamp: Date.now(),
       };
+      tracing?.finishModelError(modelSpan, msg.errorMessage ?? "The model call failed.");
       out.push({ type: "error", reason: "error", error: msg });
       out.end(msg);
     });
@@ -231,9 +249,9 @@ function wrapProviderWithLimits(
   return {
     ...inner,
     stream: (model, context, options?: StreamOptions) =>
-      runStream(model, () => inner.stream(model, context, options)),
+      runStream(model, context, () => inner.stream(model, context, options)),
     streamSimple: (model, context, options?: SimpleStreamOptions) =>
-      runStream(model, () => inner.streamSimple(model, context, options)),
+      runStream(model, context, () => inner.streamSimple(model, context, options)),
   };
 }
 
@@ -350,6 +368,7 @@ function buildResultFromState(
       proposal_status: propStatus,
       limit_hit: limitHit,
       model_own_words: safeWords,
+      trace_id: null,
     };
   }
 
@@ -366,6 +385,7 @@ function buildResultFromState(
       proposal_status: null,
       limit_hit: "turn_limit",
       model_own_words: safeWords,
+      trace_id: null,
     };
   }
 
@@ -382,6 +402,7 @@ function buildResultFromState(
       proposal_status: null,
       limit_hit: "cost_limit",
       model_own_words: safeWords,
+      trace_id: null,
     };
   }
 
@@ -403,6 +424,7 @@ function buildResultFromState(
       proposal_status: null,
       limit_hit: null,
       model_own_words: safeWords,
+      trace_id: null,
     };
   }
 
@@ -419,6 +441,7 @@ function buildResultFromState(
       proposal_status: null,
       limit_hit: null,
       model_own_words: safeWords,
+      trace_id: null,
     };
   }
 
@@ -434,6 +457,7 @@ function buildResultFromState(
     proposal_status: null,
     limit_hit: null,
     model_own_words: safeWords,
+    trace_id: null,
   };
 }
 
@@ -476,12 +500,26 @@ async function readExistingStateBeforeConnect(statePath: string): Promise<{
   }
 }
 
+function withTraceId(result: ReviewResult, tracing: TraceSession): ReviewResult {
+  tracing.finishRoot(result.message, result.status);
+  return { ...result, trace_id: tracing.traceId };
+}
+
 export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
   const ctx = BACKGROUND_CONTEXT;
+  const tracing = new TraceSession(
+    config.tracing ?? null,
+    config.langfuseSecret,
+    config.langfuseProjectId,
+    [config.token, config.apiKey],
+    { reviewId: config.reviewId, sku: config.sku, site: config.site },
+  );
+  setActiveTracing(tracing);
+  tracing.startRoot(config.requestText);
 
   let guard;
   try {
-    guard = await connectGuard(config.guardUrl, config.token, config.toolTimeoutMs);
+    guard = await connectGuard(config.guardUrl, config.token, config.toolTimeoutMs, tracing);
   } catch (err) {
     // Before reporting guard_unreachable, check if a previous run had already started a proposal.
     let existing = null;
@@ -491,7 +529,7 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
       existing = null;
     }
     if (existing?.reviewState.proposalStarted) {
-      return buildResultFromState(
+      return withTraceId(buildResultFromState(
         existing.reviewState,
         undefined,
         "unanswered",
@@ -504,10 +542,10 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
         config.maxCostInr,
         config.token,
         config.apiKey,
-      );
+      ), tracing);
     }
     const detail = redactSecrets(err instanceof Error ? err.message : String(err), config.token, config.apiKey);
-    return {
+    return withTraceId({
       status: "guard_unreachable",
       hold_id: null,
       message: `Guard not reachable; no change was sent. (${detail})`,
@@ -519,13 +557,14 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
       proposal_status: null,
       limit_hit: null,
       model_own_words: redactSecrets(existing?.modelOwnWords ?? "", config.token, config.apiKey),
-    };
+      trace_id: null,
+    }, tracing);
   }
 
   let storage: Awaited<ReturnType<typeof openNodeSqliteStorage>> | undefined;
   let harness: Harness | undefined;
   try {
-    const tools = buildGuardTools(guard, config.toolTimeoutMs, config.token, config.apiKey);
+    const tools = buildGuardTools(guard, config.toolTimeoutMs, config.token, config.apiKey, tracing);
     const registry = createRegistry();
     // Install exactly the tools that the guard lists for this token, and nothing else.
     registry.install(defineExtension({
@@ -564,7 +603,7 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
         }
         return null;
       },
-    }, [config.token, config.apiKey]);
+    }, [config.token, config.apiKey, config.langfuseSecret], tracing);
     models.setProvider(wrappedProvider);
 
     harness = await Harness.open(
@@ -622,7 +661,7 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
     const { tokensIn, tokensOut, costInr } = sumUsage(usage.models);
     const { rounds, modelOwnWords } = await readTranscriptSummary(harness, root.id);
 
-    return buildResultFromState(
+    return withTraceId(buildResultFromState(
       finalState,
       live?.runFailure,
       settled.status,
@@ -635,7 +674,10 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
       config.maxCostInr,
       config.token,
       config.apiKey,
-    );
+    ), tracing);
+  } catch (err) {
+    tracing.finishRoot("Review ended without an answer.", "error");
+    throw err;
   } finally {
     if (harness) {
       await harness.close(ctx).catch(() => {});
