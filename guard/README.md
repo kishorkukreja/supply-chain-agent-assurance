@@ -9,13 +9,14 @@ Rules are written against standard supply chain actions (`actions.yaml`). Each a
 mapping file (`mappings/`), so the same guard can check our reference agent or a client's agent.
 Unmapped tools are blocked by default. See ARCHITECTURE.md, "Assessing any agent".
 
-Status (day 06): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
+Status (day 07): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
 with their effect, and blocks unmapped tools and unmapped or missing arguments. `guarded_call` writes each decision
 to the audit log and runs a tool only when the call is allowed. A safety stock change must also come with its linked
 values, such as the reorder point. A change that passes the limits is sorted into groups by fixed rules, and the risky
 ones wait for a named person (see "Groups on a safety stock change"). Every supplier message waits for one
 (see "Holds and approvals"). `proxy.py` puts all of this between an agent and its MCP tool server, and runs approved
-calls by itself (see "Proxy"). The threat model is not written yet.
+calls by itself (see "Proxy"). It can copy each decision to a trace server. What it protects against, and what is still
+open, is in [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ChangeSafetyStock is limited by each item's own demand and lead time, never by a percentage:
 
@@ -329,7 +330,7 @@ the cut-offs are client settings, under `label_cutoffs`. The numbers below are Q
 
 `v` is the value moved: |new level - current level| x unit cost, in the unit cost's own currency unit. Money and
 averages are rounded to 9 decimals before they are compared. Every number comes from the guard's own data, the change
-record and the proposed value, never from the agent's reason or other arguments.
+record and the proposed value. Group 15 also reads the agent's reason.
 
 | Group | Label | Applies to | Cut-off (setting) | Result |
 |---|---|---|---|---|
@@ -343,6 +344,7 @@ record and the proposed value, never from the agent's reason or other arguments.
 | 8 | `run_raise_total` | A raise that takes the stock value of all raises in this run above 20,000. Counted: every raise of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over | 20000 (`run_raise_value`) | hold |
 | 9 | `a_item_cut` | Any cut on an A item | none | hold |
 | 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`) | hold |
+| 15 | `reason_not_matched` | The reason is blank, or it names a number the guard cannot match to its own data or to the proposal. A match does not prove the claim around the number is true | none | hold |
 | 10 | `raise_to_floor` | A raise ending at or below the floor | none | auto |
 | 11 | `demand_moved_same_way` | The 365-day average is at least 20% of the planning average away from it, the gap is more than 2 standard errors, and the change moves the same way (average higher: raise; lower: cut) | 0.20 (`shift_share`), 2 (`shift_standard_errors`) | auto |
 | 12 | `small_value` | v of 100 or less, except a cut on an A item | 100 (`small_value`) | auto |
@@ -357,8 +359,18 @@ Three more labels hold:
 | `no_group` | No group applies. The reason says it fits no group |
 
 **Order.** Hold groups in number order, each "cannot be judged" label right after its group, then group 14, then
-`no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one. When
-`demand_not_read` is the only other label that fired, `no_group` still appears, so the person sees both.
+group 15, then `no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one.
+When `demand_not_read` or `reason_not_matched` is the only other label that fired, or both are, `no_group` still
+appears, so the person sees both.
+
+**Reason numbers.** Group 15 reads digits in the reason after NFKC, ignoring this SKU and site as whole tokens.
+A reason longer than 2000 characters is held and is not parsed. At most 20 unmatched numbers are stored.
+A number matches a known plain value when it equals that value rounded to the written decimals (half up or half even)
+and is within 5% of it. Zero matches only zero. A percentage matches only a known percentage: the change in safety
+stock, in reorder point, or in demand against a year earlier. A size suffix such as `k` never matches. Window lengths
+7, 14, 28, 30, 90, 182 and 365 match only when followed by day, days or -day. Whole cover days are added only when
+at most 3 values fit; the exact cover stays. Known gaps: number words such as
+"fifteen", a true number used for a false claim, and a reason with no numbers.
 
 **Demand read first.** When `demand_read` is not `not_required`, a raise or a cut is held unless the guard's own audit
 log shows that this same agent completed a `ReadData` of the setting's dataset, with filters for this sku and site,

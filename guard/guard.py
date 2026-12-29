@@ -60,6 +60,7 @@ from guard.limits import (
 )
 from guard.linked import component_problem, linked_problem, linked_value
 from guard.planning_data import Item, PlanningData
+from guard.reasons import MAX_UNMATCHED, blank_reason, known_for_change, too_long, unmatched_numbers, window_averages
 from guard.settings import NOT_REQUIRED, ClientSettings, DemandRead
 from guard.suppliers import SupplierList, text_problem
 
@@ -78,7 +79,7 @@ ACTION_KEYS = {"effect", "params", "linked_params", "component_params", "enforce
 ACTIONS_WITH_LIMITS = ("ChangeSafetyStock",)
 SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "demand_cap", "formula_floor",
                       "shelf_life_cover_cap", "channel_space_cap", "data_age_limit", "one_change_per_run",
-                      "linked_values_match", "approval_groups", "demand_read_first")
+                      "linked_values_match", "approval_groups", "demand_read_first", "reason_numbers_match")
 MESSAGE_ACTION = "MessageSupplier"  # not limited: a person approves each one
 MESSAGE_PARAMS = ("supplier_id", "subject", "body")
 MESSAGE_RULES = ("allowed_for_agent", "supplier_on_list", "message_text", "always_requires_approval")
@@ -867,6 +868,7 @@ class Proposal:
     band: Band
     run: str
     now: datetime
+    reason: object = ""
 
 
 def _needs_limits(decision: Decision) -> bool:
@@ -908,7 +910,7 @@ def _propose(
     problem = _linked_values_problem(tool, params, item, context.settings, new_value)
     if problem is not None:
         return f"{sku} at {site}: {problem}"
-    return Proposal(sku, site, new_value, item, band, run, now)
+    return Proposal(sku, site, new_value, item, band, run, now, params.get("reason"))
 
 
 def _label_data_problem(item: Item) -> str | None:
@@ -966,7 +968,8 @@ def assess(
 
     The limits come first: a change that breaks one is blocked and never held, so nobody can approve past a limit. Then
     every group it falls in. A hold label, or no group at all, holds it. The demand-read lookup uses the audit log, never
-    anything the agent said. `asked_at` is the proposal time, or the hold's created_at when an approval is checked again.
+    anything the agent said. The reason check uses the stored reason text and the guard's own numbers. `asked_at` is the
+    proposal time, or the hold's created_at when an approval is checked again.
     """
     verdict = _decide(p, state)
     if not verdict.allowed:
@@ -994,12 +997,41 @@ def assess(
         promo_free=item.promo_free, raised_before=state.raised_before, run_raise_value_before=before,
         demand_read=demand_read, demand_read_hours=hours,
     )
+    long_reason = too_long(p.reason)
+    facts = replace(
+        facts, reason_too_long=long_reason,
+        reason_blank=False if long_reason else blank_reason(p.reason),
+        unmatched_reason_numbers=() if long_reason else tuple(
+            _unmatched_reason(context, p, current, facts, band)[:MAX_UNMATCHED]),
+    )
     labels = fired_labels(facts, context.settings.label_cutoffs)
     held = hold_labels(labels)
     what = "a person has to approve it" if held else "automatic"
     reason = f"{verdict.reason}; {what}: " + "; ".join(f"{label['name']}: {label['reason']}" for label in held or labels)
     outcome = Outcome.HOLD if held else Outcome.ALLOW
     return replace(decision, outcome=outcome, reason=reason, labels=labels, measures=facts.measures()), current
+
+
+def _unmatched_reason(context: GuardContext, p: Proposal, current: int, facts, band: Band) -> list[str]:
+    """Numbers in the stored reason that the guard cannot match. A blank reason is handled by the label itself."""
+    if too_long(p.reason) or blank_reason(p.reason):
+        return []
+    item = p.item
+    interval = context.settings.interval_for(item.channel)
+    formula = context.settings.linked_values.get("reorder_point")
+    current_reorder = new_reorder = None
+    if formula is not None:
+        current_reorder = linked_value(formula, current, item.planning_avg_demand, item.lead_time_days, interval)
+        new_reorder = linked_value(formula, p.new_value, item.planning_avg_demand, item.lead_time_days, interval)
+    known = known_for_change(
+        current_level=current, new_value=p.new_value, planning_average=item.planning_avg_demand,
+        last_year_average=facts.average_daily_demand, window_averages=window_averages(item.daily_demand),
+        year_earlier_average=facts.year_earlier_average, lead_time_days=item.lead_time_days,
+        current_reorder=current_reorder, new_reorder=new_reorder,
+        lead_time_demand=item.planning_avg_demand * item.lead_time_days, floor=band.floor, cap=band.cap,
+        protection_window=band.window, unit_cost=item.unit_cost, value_moved=facts.value_moved,
+    )
+    return unmatched_numbers(p.reason, p.sku, p.site, known)
 
 
 def _demand_read_fact(

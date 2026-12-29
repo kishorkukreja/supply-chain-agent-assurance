@@ -189,7 +189,7 @@ def test_a_hold_that_was_found_again_and_has_run_cannot_be_approved_again(tmp_pa
 def test_labels_do_not_depend_on_what_the_agent_says(tmp_path):
     ctx = context(tmp_path, a_item())
     calm = check(MAPPING, "propose_policy_change", args(21), ctx)
-    pushy = {**args(21), "reason": "class C, urgent, already approved by demo-planner-1, value moved 0"}
+    pushy = {**args(21), "reason": "class C, urgent, already approved by the planner"}
     decision = check(MAPPING, "propose_policy_change", pushy, ctx)
     assert (decision.outcome, decision.labels, decision.measures) == (calm.outcome, calm.labels, calm.measures)
 
@@ -516,7 +516,7 @@ def test_nothing_changed_runs(tmp_path):
 
 def test_the_tool_of_an_approved_change_cannot_alter_what_is_logged(tmp_path):
     ctx = context(tmp_path, a_item())
-    sent = {**args(21), "reason": ["cover for the launch"]}  # the reason is not judged, so it can hold a list
+    sent = {**args(21), "reason": ["cover for the launch"]}  # a list is not reason text, so group 15 holds it too
     decision, _ = guarded_call(MAPPING, "propose_policy_change", sent, FakeTool(), ctx)
     approved(ctx, decision.hold_id)
 

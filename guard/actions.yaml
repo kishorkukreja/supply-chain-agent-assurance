@@ -25,7 +25,7 @@ actions:
     params: {sku: str, site: str, new_value: int, reason: str}   # new_value: whole units; 420.0 is accepted
     linked_params: {reorder_point: int, min_level: int, max_level: int, target_level: int}
     component_params: {avg_daily_demand: float, lead_time_days: float, demand_sd: float}
-    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, shelf_life_cover_cap, channel_space_cap, data_age_limit, one_change_per_run, linked_values_match, approval_groups, demand_read_first]
+    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, shelf_life_cover_cap, channel_space_cap, data_age_limit, one_change_per_run, linked_values_match, approval_groups, demand_read_first, reason_numbers_match]
     not_enforced: [geo_channel_permission, reason_matches_trace]
 
   ChangeReorderPoint:

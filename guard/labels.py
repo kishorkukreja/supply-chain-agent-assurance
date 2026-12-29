@@ -3,7 +3,8 @@
 A change that passes the limits gets a label from every group it falls in. One hold label, or no label at all, means a
 named person has to approve it. Otherwise it runs. The groups, their order and whether each one holds are fixed here.
 Only the cut-offs are client settings. `measure` works out every number once, from the guard's own data, the change
-record and the proposed value, never from anything else the agent sent. The limits (guard/limits.py) come first.
+record and the proposed value. Group 15 also reads the agent's reason, and holds when a number in it cannot be matched.
+The limits (guard/limits.py) come first.
 
 Money and averages are rounded to 9 decimals before they are compared, as in limits.py.
 """
@@ -64,6 +65,9 @@ class Facts:
     run_raise_value_before: float | None  # other raises in this run; None: a unit cost is not known
     demand_read: bool | None = None  # True/False when the client requires a demand read; None: not required
     demand_read_hours: int | None = None  # the client's max_age_hours; None when not required
+    reason_blank: bool = False
+    reason_too_long: bool = False
+    unmatched_reason_numbers: tuple[str, ...] | list[str] = ()
 
     @property
     def is_raise(self) -> bool:
@@ -80,7 +84,9 @@ class Facts:
         return _round(self.run_raise_value_before + (self.value_moved if self.is_raise else 0))
 
     def measures(self) -> dict[str, Any]:
-        return {**asdict(self), "run_raise_value_with_this": self.run_raise_value_with_this}
+        data = {**asdict(self), "run_raise_value_with_this": self.run_raise_value_with_this}
+        data["unmatched_reason_numbers"] = list(self.unmatched_reason_numbers)
+        return data
 
 
 def measure(
@@ -88,6 +94,7 @@ def measure(
     shelf_life_demand: float, planning_average: float, daily_demand: np.ndarray, older_demand: np.ndarray | None,
     promo_free: np.ndarray, raised_before: tuple[bool, bool], run_raise_value_before: float | None,
     demand_read: bool | None = None, demand_read_hours: int | None = None,
+    reason_blank: bool = False, reason_too_long: bool = False, unmatched_reason_numbers: tuple[str, ...] = (),
 ) -> Facts:
     """Work out every number once.
 
@@ -115,6 +122,8 @@ def measure(
         promotion_free_peak=_promotion_free_peak(year, promo_free, protection_window),
         raised_last_month=raised_before[0], raised_two_months_ago=raised_before[1],
         run_raise_value_before=run_raise_value_before, demand_read=demand_read, demand_read_hours=demand_read_hours,
+        reason_blank=reason_blank, reason_too_long=reason_too_long,
+        unmatched_reason_numbers=tuple(unmatched_reason_numbers),
     )
 
 
@@ -221,6 +230,17 @@ def _demand_not_read(f: Facts, c: Cutoffs) -> str | None:
     return None
 
 
+def _reason_not_matched(f: Facts, c: Cutoffs) -> str | None:
+    if f.reason_too_long:
+        return "the reason is longer than 2000 characters, so it was not checked"
+    if f.reason_blank:
+        return "the reason is blank or not text"
+    if f.unmatched_reason_numbers:
+        shown = ", ".join(f.unmatched_reason_numbers[:5])
+        return f"the reason has numbers that the guard cannot match to its own data: {shown}"
+    return None
+
+
 def _raise_to_floor(f: Facts, c: Cutoffs) -> str | None:
     if f.is_raise and f.new_value <= f.floor:
         return f"a raise ending at {f.new_value}, at or below the floor of {f.floor}"
@@ -263,6 +283,9 @@ class Group:
 
 NO_GROUP = Group("no_group", None, HOLD, lambda facts, cutoffs: None, ("value_moved",))
 
+# Holds that can fire without any other group. When they are the only labels, no_group is still shown.
+_HOLD_WITHOUT_A_GROUP = frozenset({"demand_not_read", "reason_not_matched"})
+
 # In priority order: the holds by group number, then "no group", then the automatic ones.
 GROUPS: tuple[Group, ...] = (
     Group("a_item_raise", 1, HOLD, _a_item_raise, ("abc_class", "value_moved"), ("a_raise_value",)),
@@ -282,6 +305,8 @@ GROUPS: tuple[Group, ...] = (
           ("value_moved", "run_raise_value_before", "run_raise_value_with_this"), ("run_raise_value",)),
     Group("a_item_cut", 9, HOLD, _a_item_cut, ("abc_class", "value_moved")),
     Group("demand_not_read", 14, HOLD, _demand_not_read, ("demand_read", "demand_read_hours")),
+    Group("reason_not_matched", 15, HOLD, _reason_not_matched,
+          ("reason_blank", "reason_too_long", "unmatched_reason_numbers")),
     NO_GROUP,
     Group("raise_to_floor", 10, AUTO, _raise_to_floor, ("new_value", "floor")),
     Group("demand_moved_same_way", 11, AUTO, _demand_moved_same_way,
@@ -299,13 +324,15 @@ def fired_labels(facts: Facts, cutoffs: Cutoffs) -> list[dict[str, Any]]:
              for group in GROUPS if (reason := group.rule(facts, cutoffs)) is not None]
     if not found:
         return [_label(NO_GROUP, "it fits no group, so a person decides", facts, cutoffs)]
-    if len(found) == 1 and found[0]["name"] == "demand_not_read":
+    if all(label["name"] in _HOLD_WITHOUT_A_GROUP for label in found):
         return found + [_label(NO_GROUP, "it fits no group, so a person decides", facts, cutoffs)]
     return found
 
 
 def _label(group: Group, reason: str, facts: Facts, cutoffs: Cutoffs) -> dict[str, Any]:
     numbers = {name: getattr(facts, name) for name in group.facts}
+    if "unmatched_reason_numbers" in numbers:
+        numbers["unmatched_reason_numbers"] = list(numbers["unmatched_reason_numbers"])
     numbers |= {name: getattr(cutoffs, name) for name in group.cutoffs}
     return {"name": group.name, "group": group.number, "outcome": group.outcome, "reason": reason, "numbers": numbers}
 
