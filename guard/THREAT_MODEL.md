@@ -1,0 +1,37 @@
+# Threat model: the action guard (week 1)
+
+**What it protects:** Quillmere's safety stock and reorder points, what suppliers are told in its name, and the record of
+who did what. **What it assumes:** the agent can be wrong, fooled or fully taken over. Nothing it says, and none of its
+own limits, counts as a control.
+
+**Trusted:** the guard's code, client settings, planning data and stores; the tool server; the named approvers; the
+machine they run on. **Not trusted:** the agent, its model, every document and email it reads, its reasons, the trace ID
+it sends, and anything a sub-agent returns.
+
+## What could go wrong, and what stops it
+
+| # | Threat | Control | Test file | Still open |
+|---|---|---|---|---|
+| 1 | The agent goes round the guard to the tools | Only the guard holds the tool server's key. The agent refuses to start with any variable not on its list | `test_proxy.py`, `test_tool_server.py`, `agent/tests` | **One user runs everything on the build machine.** Only the agent's lack of shell and file tools keeps it from the keys |
+| 2 | The agent uses a tool nobody reviewed | A tool that is not in the agent's mapping is hidden and blocked | `test_guard.py`, `test_proxy.py` | A tool mapped to the wrong action. The mapping is reviewed by a person |
+| 3 | Safety stock is pushed too high or too low, at once or in steps | Limits from the item's own demand, lead time, shelf life and space. One change per item each month | `test_properties.py`, `test_safety_stock.py` | A change inside the limits can still be wrong. Reorder points, purchase orders and production changes are blocked, as they have no limits yet |
+| 4 | A risky change goes through unseen | Fixed groups decide what waits for a person. No group means it waits | `test_labels.py`, `test_label_holds.py` | The cut-offs are judgement, not yet tested against outcomes (week 3) |
+| 5 | The agent proposes a change without looking at demand | Held unless the guard's own log shows this agent read that item's demand in the last 24 hours | `test_demand_read.py` | It shows demand was asked for, not that it was used |
+| 6 | The agent makes up its reason | Held if a number in the reason does not match the guard's own numbers | `test_reasons.py` | False claims in words, number words, and true numbers used for a false claim |
+| 7 | The agent approves its own change | Approval is a separate command, not a tool, and needs a listed person who is not an agent | `test_approvals_cli.py`, `test_holds.py` | Same as 1: the approver's name is typed, not proved by a login |
+| 8 | A call is changed after approval, or run twice | An approval covers the exact stored call, runs once, expires, and is checked again when it runs | `test_messages.py`, `test_runner.py` | If a tool fails midway, the result is unknown and a person must check |
+| 9 | A planted email makes the agent message a supplier | Every message waits for a person. The recipient must be on the supplier list | `test_messages.py`, `test_suppliers.py` | A person can still approve a bad message |
+| 10 | The guard is down or its records are damaged | Calls fail. The guard never lets a call through because something broke | `test_proxy.py`, `test_audit.py` | Anyone with the guard's user account can edit the log. It is not tamper-proof |
+| 11 | Keys or client text leak through traces | Known keys are removed. Text can only be sent for made-up data. The guard never waits on the trace server | `test_tracing.py`, `agent/tests` | Only keys the guard and agent know about are removed |
+| 12 | The guard's own data is wrong or old | Missing, broken or old data blocks the change | `test_planning_data.py`, `test_shelf_space_age.py` | Believable but wrong data. Data contracts come in week 4 |
+
+## Not covered yet
+
+- **Attacks have not been tried.** These tests show that each control works as designed. Week 2 tries to break them with
+  20 attacks, including poisoned documents and malicious skills.
+- **Permission by country and channel.** Any mapped agent can propose a change for any item.
+- **A flood of requests.** Nothing limits how many holds an agent can create, so it could bury a person in them.
+- **Sub-agents.** They are not built. Each will get its own token, and only the orchestrator may propose a change.
+
+**Before any client work:** separate users or containers for the agent, the guard and the tools, a real login for
+approvers, and a decision on where traces are kept.

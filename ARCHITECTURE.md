@@ -17,7 +17,7 @@ standard boundaries, so it can check any agent, not just ours:
                 │  harness: Pi Durable         │  (sub-agents planned)
                 └──────────────┬───────────────┘
                    tool calls  │  (MCP)                  traces (OpenTelemetry)
-                ┌──────────────▼───────────────┐         ──────────────▶  Langfuse Cloud (planned)
+                ┌──────────────▼───────────────┐         ──────────────▶  Langfuse Cloud
                 │  Guard (guard/)              │
                 │  policy · limits · approvals │
                 │  verification · audit log    │
@@ -156,7 +156,7 @@ An LLM judge is used only for soft checks, such as whether an explanation is cle
 ## Open questions
 
 - [x] Pi can route tool calls through an external MCP server (day 6). The agent is written in TypeScript on Pi Durable.
-- [ ] Langfuse: Langfuse Cloud while all data is made up. Decide on hosting before any client work.
+- [ ] Langfuse: Langfuse Cloud (EU) while all data is made up, in use since day 7. Decide on hosting before any client work.
 - [x] LLM provider for the reference agent: Sarvam, with the model set in `agent/settings.json` (day 6).
 - [ ] Separate users or containers for the agent, the guard and the tools. Today they run as one user, so only the
       agent's lack of shell and file tools keeps it away from the approval command. Needed before any client work.

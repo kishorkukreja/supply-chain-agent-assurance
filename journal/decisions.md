@@ -337,11 +337,46 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 
 - The verifier uses the same model as the orchestrator. DeepSeek V4 Pro or Kimi K3.1 Pro on Sarvam would be more
   independent, but access to them has to be enabled first.
-- *(Added at the end of day 6)* Should the guard hold or block a raise when the agent never read demand? The guard checks
-  limits, not whether the change is needed. This is separate from the day 7 check for made-up reasons.
+- *(Added at the end of day 6, answered on day 7: hold)* Should the guard hold or block a raise when the agent never read
+  demand?
 - Weekend gap: under 48 hours, a request made on Friday at 17:00 can't be approved on Monday.
 - The agent and the guard run under one user on the build machine, because Docker doesn't work there. Fix this before
   any client work.
+
+## Day 7, 28 Dec 2026: the agent's reasons, and tracing
+
+**Kish decided**
+
+- **A change made without reading demand is held for a person**, not blocked. It covers raises and cuts, and looks back 24
+  hours. This answers the question left open on day 6.
+- **A made-up reason is held for a person**, not blocked.
+- **The day 6 branch is pushed, and tracing starts.** Traces go to the Langfuse Cloud project `supply-chain-assurance`,
+  in the EU region.
+- **Grok builds the day 7 code. Kimi or DeepSeek check it.**
+- **One live run for tracing**, with a limit of 10 rupees.
+
+**Claude's calls**
+
+- The demand-read rule uses the guard's own log, not a trace. Claude first told Kish it needed tracing, and that was wrong.
+- The guard's part of a trace uses OpenTelemetry names only, so another trace server can take the place of Langfuse.
+- A client's settings may turn on sending text only when its data is marked as made up. For a real client the guard sends
+  only codes, such as the outcome, the labels and the hold number.
+- If the trace keys are missing, the guard prints one note and runs without tracing. Tracing never stops the guard.
+- The trace ID an agent sends is untrusted text. The guard checks its format and writes it to its log.
+- The cost of a model call is kept in rupees as `cost_inr`. Langfuse reads its own cost field as US dollars.
+- A made-up reason means a number the guard can't match to its own data or to the proposal. Words are not checked.
+- A reason longer than 2,000 characters is held without being read.
+
+**Replaced or rejected**
+
+- A link from an approved change's trace back to the first one. The guard doesn't store the step it would have to point at.
+  The later trace carries the first trace's ID as a field instead.
+- Pi's own telemetry for the agent's steps. The agent writes its steps where its model and tool calls already pass.
+
+**Open**
+
+- The approver's name is typed, not proved by a login. Fix this before any client work.
+- Nothing limits how many holds an agent can create.
 
 ## Working rules
 
@@ -351,4 +386,5 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 | Opus only plans and checks. Sonnet, Kimi or DeepSeek build, as subagents of the thread that plans the work. *Replaced on 28 Dec* | Kish | 23 Dec 2026 |
 | Opus only plans and checks. Antigravity (Gemini), DeepSeek or Kimi build. No Claude subagents | Kish | 28 Dec 2026 |
 | Whoever wrote the code doesn't check it, and checks that turn a control off run in a scratch copy | Kish | 28 Dec 2026 |
+| Grok may build and check, through Grok Build and never on its Claude models. The builder still doesn't check its own code | Kish | 28 Dec 2026 |
 | Each day's decisions are written in this file | Kish | 25 Dec 2026 |

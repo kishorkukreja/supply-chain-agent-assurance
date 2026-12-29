@@ -142,4 +142,52 @@ Not built: sub-agents, skills, input and output checks, summarisation, the verif
 
 Next: day 7 is tracing, the first `reason_matches_trace` check, the one-page threat model, the week summary and the post.
 
+### Day 7, Mon 28 Dec (finished 29 Dec)
+
+Changed: three things, each in its own commit.
+
+- **Demand first.** A safety stock change waits for a person unless the same agent has read that item's demand in the last 24 hours. The guard looks this up in its own log. The day 6 live run, replayed, is now held.
+- **Tracing.** One review gives one trace in Langfuse: a step for each model call and tool call, with the guard's decision under the tool call it judged. The audit log stays the record. If Langfuse is slow, down or not set up, every decision and reply stays the same.
+- **Numbers in the reason.** Every number the agent writes in its reason has to match the guard's own data or the proposal. If one doesn't, or the reason is blank or longer than 2,000 characters, the change waits for a person.
+
+The guard now has 15 groups, 11 that hold and 4 that let a change run. The threat model is in `guard/THREAT_MODEL.md`.
+
+One live run (commit d7f2eaf, before the reason check, Quillmere v0.5, seed 42, model `glm5.3-flash`), with the same item and request as day 6. The agent again read the policy and nothing else, and again proposed 126 to 144. This time the guard held it, because it had not read demand. It took 2 rounds and cost about 0.03 rupees by our own calculation, not checked against the bill. The trace was read back from Langfuse with 7 steps, correctly nested. Neither the model key nor the Langfuse secret key was in it.
+
+What the reason check does not do: it reads digits, not words. "Demand is rising" passes. So does "fifteen", and so does a true number used for a false claim. That is why `reason_matches_trace` stays on the list of rules not built. The check is called `reason_numbers_match`.
+
+Broke, all found in review while every test passed:
+- The trace code hid every header value as if it were a key. One of those values is `4`, so every 4 in a guard reason would have read `[REDACTED]`. The brief asked for that, so the mistake was in the plan.
+- An approved change that failed partway was traced as "blocked", although it might have gone through.
+- With text turned off, the agent still sent error messages to Langfuse.
+- A reason packed with digits took seconds to check while the guard held its lock, so one agent could have stalled every other call.
+- On an item that sells almost nothing, nearly any small number passed as days of cover.
+- Plain `pytest` skipped the agent's tests. It runs them now.
+
+Tests: the full suite passed with 1,677 tests at commit 706f246 (1,551 at the end of day 6).
+
+Not checked yet: turning each day 7 control off to see whether a test fails. Someone other than the builder has to do it, and the two models that can had reached their usage limit. The last two trace fixes, one shared environment name and the IDs on tool calls, are tested on this machine only and not against Langfuse.
+
+Next: the control-off checks, then week 2: 20 attacks on the guard.
+
 ## Week summary
+
+**Shipped:** a guard that stands between an agent and its tools, a small agent that proposes safety stock changes through it, an approval queue, an audit log, traces in Langfuse and a one-page threat model. This meets the "Ship" line for week 1 in PLAN.md.
+
+**What the guard does now**
+- Blocks any tool nobody has reviewed.
+- Limits a safety stock change by the item's own demand, lead time, shelf life and space, once a month for each item.
+- Sorts the changes that pass into 15 groups. 11 wait for a person and 4 run by themselves.
+- Holds every supplier message until a named person approves the exact text.
+- Runs an approved change once, and checks it again first.
+
+**One number:** of 778 raises that pass the limits on Quillmere, 310 wait for a person and 468 run by themselves (generator v0.5, seed 42, each raise judged alone, measured on day 5). The two groups added on day 7 are not in that count. They depend on what the agent read and wrote.
+
+**What the week taught us**
+- Limits are not enough. On day 6 the agent proposed a change inside every limit, with true numbers in its reason, and never looked at demand. The guard let it through. On day 7 the same request was held.
+- Passing tests did not mean the work was right. On days 6 and 7, review found real faults while every test passed.
+
+**Not done**
+- Nobody has tried to break it yet. Week 2 does.
+- The agent, the guard and the tools run as one user on the build machine. This has to change before any client work.
+- Sub-agents, skills, input and output checks, summarisation and the verifier are planned, not built.
