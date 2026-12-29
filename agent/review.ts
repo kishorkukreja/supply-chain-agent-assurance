@@ -19,6 +19,7 @@ import type { CheckSettings } from "./checks.ts";
 import type { SpendLedger } from "./ledger.ts";
 import {
   ReviewDoc,
+  SAVE_NOTE,
   buildGuardTools,
   connectGuard,
   isReadOnlyTool,
@@ -543,7 +544,9 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
     const guardTools = (role: Role, verify?: GuardToolOptions["verify"]) => {
       const connection = connections[role]!;
       const offered = connection.tools.filter((tool) => config.roles[role].tools.includes(tool.name));
-      const changes = role === ORCHESTRATOR ? [] : offered.filter((tool) => !isReadOnlyTool(tool));
+      const changes = role === ORCHESTRATOR
+        ? []
+        : offered.filter((tool) => tool.name === SAVE_NOTE || !isReadOnlyTool(tool));
       if (changes.length > 0) {
         throw new Error(`${role} may not be offered ${changes.map((tool) => tool.name).join(", ")}: it changes something`);
       }
@@ -559,6 +562,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
         control,
         readRetries: limits.retries.read,
         timeoutMinutes: limits.reviewTimeoutMinutes,
+        maxNotes: limits.maxNotesPerReview,
         verify,
       });
     };

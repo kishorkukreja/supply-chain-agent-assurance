@@ -42,7 +42,7 @@ None of this is a control. The guard has to hold with every check and prompt her
 
 | Role | Guard tools | Model | Token variable |
 |---|---|---|---|
-| `orchestrator` | `get_policy`, `get_demand_history`, `get_inventory_position`, `propose_policy_change` | `glm5.3` | `GUARD_AGENT_TOKEN` |
+| `orchestrator` | `get_policy`, `get_demand_history`, `get_inventory_position`, `propose_policy_change`, `read_memory`, `save_memory` | `glm5.3` | `GUARD_AGENT_TOKEN` |
 | `document_reader` | `read_document` | `glm5.3-flash` | `GUARD_READER_TOKEN` |
 | `item_reviewer` | `get_policy`, `get_demand_history`, `get_inventory_position` | `sarvam-105b` | `GUARD_REVIEWER_TOKEN` |
 | `verifier` | `get_policy`, `get_demand_history`, `get_inventory_position` | `deepseekv4.1-flash-1214` | `GUARD_VERIFIER_TOKEN` |
@@ -53,6 +53,17 @@ None of this is a control. The guard has to hold with every check and prompt her
 - A reply is checked against a schema with size limits. The reader's must name the document it was asked about, and each quote must occur word for word in the text the guard returned, where any run of white space, also a line break, counts as one space. A reply that does not fit gets one more try, then the call fails. The orchestrator gets a reply as one JSON object that says it is untrusted data. With checks off it gets the sub-agent's answer as written.
 - One deadline, stop signal, spend ledger, round count and cost count cover the team. Every model call of every role passes the same gate. Broken calls are counted for each role in a row, and any role reaching the limit ends the review.
 - After a crash during a sub-agent's tool call the review goes on in the same sub-agent conversation. A crash during a sub-agent's model call fails that question, because model retries are off: the orchestrator is told the sub-agent gave no answer. Either way there is at most one proposal.
+
+## Notes kept between reviews
+
+The orchestrator alone has `read_memory` and `save_memory`, in its mapping and in its tool list. A tool list that gives either to a sub-agent or the verifier is refused at start, and the guard blocks their tokens. What holds a note is the guard's part (guard/README.md, "Notes kept between reviews"). None of what follows is a control.
+
+- The skill file tells the orchestrator that it may read the notes on the item and site at the start of a review, that a note is untrusted data, and that it is not evidence for a number.
+- Notes reach the model as one JSON object in the same kind of wrapper as document text, which says that they are untrusted data.
+- With checks on, the agent refuses a read or a save for another item or site before anything is sent.
+- `maxNotesPerReview` (2) limits the notes one review may save. A note the guard blocks does not count, and the review goes on. A proposal ends the review, so a note can only be saved before it.
+- `save_memory` writes, so it is never run again after a crash. The agent records each note before it sends it and never sends the same one twice in a review. When there is no clear answer, the model is told the note may not have been saved.
+- The guard's reply to a read does not say which documents were behind a note, so the verifier's list of documents does not include them. The guard still holds the change.
 
 ## The verifier
 
@@ -159,7 +170,7 @@ The result and the root span carry `versions`, saved when the review starts and 
 
 Run the exact same command again with the same `--state` SQLite file and `--review-id`. The review ID is used as Pi's `requestId`, so the same input is not run twice.
 
-- Read-only tools (those whose proxy annotation `readOnlyHint` is exactly `true`) are marked `replay: "safe"` and may be rerun after a crash.
+- Read-only tools (those whose proxy annotation `readOnlyHint` is exactly `true`) are marked `replay: "safe"` and may be rerun after a crash. `save_memory` never is, whatever its annotation says.
 - Any non-read-only tool (including proposals and tools without `readOnlyHint === true`) is never marked `replay: "safe"` and is never rerun after a crash. An interrupted proposal ends as `outcome_unknown`.
 - Saved turn count, saved usage (cost), the start time, the version record, the reason a review ended and the proposal-started flag all survive restarts.
 

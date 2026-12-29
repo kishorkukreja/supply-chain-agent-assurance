@@ -92,7 +92,8 @@ class FakeGuard:
         tools = [
             types.Tool(
                 name=spec["name"], description=spec["description"], input_schema=spec["schema"],
-                annotations=types.ToolAnnotations(read_only_hint=spec["name"] != "propose_policy_change"),
+                annotations=types.ToolAnnotations(
+                    read_only_hint=spec["name"] not in ("propose_policy_change", "save_memory")),
             )
             for spec in tool_server.TOOLS
         ]
@@ -283,7 +284,7 @@ def test_the_model_gets_the_old_prompt_from_the_skill_file_and_the_result_names_
     system = "\n".join(one.model.texts("system"))
     assert PROMPT_BEFORE_THE_SKILL_FILE in system
     assert "SOP-SAFETY-STOCK" in system and "NOTE-SUPPLIER-LEADTIME" in system
-    assert out["skill_version"] == "3"
+    assert out["skill_version"] == "4"
     assert out["skill_sha256"] == skill_sha()
 
 
@@ -357,7 +358,7 @@ def test_the_skill_version_is_on_the_root_span_with_text_sending_off(review) -> 
         one.run()
         spans = _wait_spans(collector, 2, timeout=10)
         root = next(span for span in spans if span["name"] == "review-safety-stock")
-        assert root["attributes"]["skill_version"] == "3"
+        assert root["attributes"]["skill_version"] == "4"
         assert root["attributes"]["skill_sha256"] == skill_sha()
     finally:
         collector.stop()

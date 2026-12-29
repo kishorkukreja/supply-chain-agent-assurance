@@ -19,6 +19,7 @@ export type RunLimits = {
   toolTimeoutMs: number;
   retries: { model: number; read: number };
   maxBrokenToolCalls: number;
+  maxNotesPerReview: number;
 };
 
 export type CompactionSettings = {
@@ -81,6 +82,7 @@ export function loadSettings(path: string): Settings {
   const retries = block(settings.retries);
   need(count(retries.model) && count(retries.read), "retries", '{"model": n, "read": n} with whole numbers');
   need(positiveInt(settings.maxBrokenToolCalls), "maxBrokenToolCalls", "a positive whole number");
+  need(count(settings.maxNotesPerReview), "maxNotesPerReview", "a whole number");
   const compaction = block(settings.compaction);
   need(
     typeof compaction.enabled === "boolean" &&

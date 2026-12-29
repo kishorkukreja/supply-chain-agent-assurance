@@ -11,6 +11,7 @@
     "read": 2
   },
   "maxBrokenToolCalls": 3,
+  "maxNotesPerReview": 2,
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,
@@ -32,7 +33,9 @@
         "get_policy",
         "get_demand_history",
         "get_inventory_position",
-        "propose_policy_change"
+        "propose_policy_change",
+        "read_memory",
+        "save_memory"
       ],
       "skill": "skills/safety-stock-review.md",
       "model": {
