@@ -1672,13 +1672,9 @@ def test_json_escaped_secret_is_redacted(tmp_path: Path) -> None:
     secret = 'made-up-langfuse-"secret"-0123456789'
     escaped = json.dumps(secret)[1:-1]
     try:
-        env_file = tmp_path / "agent.env"
-        env_file.write_text(
-            "GUARD_AGENT_TOKEN=" + proxy_helpers.TOKEN + "\n"
-            "LANGFUSE_SECRET_KEY='" + secret + "'\n"
-            "LANGFUSE_PROJECT_ID=" + LANGFUSE_PROJECT + "\n",
-            encoding="utf-8",
-        )
+        env_file = _write_env_file(tmp_path, extra={
+            "LANGFUSE_SECRET_KEY": f"'{secret}'", "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
         args = proxy_helpers.read_args()
         args["sku"] = secret
         script = _write_script(tmp_path, [
