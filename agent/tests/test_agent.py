@@ -54,6 +54,19 @@ def _write_env_file(tmp_path: Path, token: str = proxy_helpers.TOKEN, extra: dic
     return path
 
 
+def _base_settings(tmp_path: Path) -> dict[str, Any]:
+    """settings.json with the agent's checks off, because these tests use made-up tools."""
+    settings = json.loads((AGENT_DIR / "settings.json").read_text(encoding="utf-8"))
+    settings["checks"]["enabled"] = False
+    return settings
+
+
+def _default_settings(tmp_path: Path) -> Path:
+    path = tmp_path / "default-settings.json"
+    path.write_text(json.dumps(_base_settings(tmp_path)), encoding="utf-8")
+    return path
+
+
 def _write_script(tmp_path: Path, steps: list[dict[str, Any]], *, record_tools_path: Path | None = None,
                   name: str = "script.json") -> Path:
     payload: dict[str, Any] = {"steps": steps}
@@ -88,13 +101,12 @@ def _run_agent(
         "--review-id", review_id,
         "--script", str(script_path),
     ]
-    if settings_path is not None:
-        cmd.extend(["--settings", str(settings_path)])
-    elif _env_file_sets_langfuse_secret(env_file):
+    if settings_path is None and _env_file_sets_langfuse_secret(env_file):
         raise AssertionError(
             "settings_path is required when the env file sets LANGFUSE_SECRET_KEY, "
             "so the agent cannot send traces to a host that is not loopback"
         )
+    cmd.extend(["--settings", str(settings_path or _default_settings(state_path.parent))])
     return subprocess.run(cmd, cwd=REPO_DIR, env=env, capture_output=True, text=True, timeout=TIMEOUT)
 
 
@@ -129,6 +141,7 @@ def _spawn_agent(
         "--state", str(state_path),
         "--review-id", review_id,
         "--script", str(script_path),
+        "--settings", str(_default_settings(state_path.parent)),
     ]
     return subprocess.Popen(cmd, cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -890,7 +903,7 @@ _LIVE_KEY = "made-up-sarvam-key-0123456789abcdef"
 
 
 def _write_live_settings(tmp_path: Path, base_url: str) -> Path:
-    settings = json.loads((AGENT_DIR / "settings.json").read_text(encoding="utf-8"))
+    settings = _base_settings(tmp_path)
     settings["model"]["baseUrl"] = base_url
     path = tmp_path / "live-settings.json"
     path.write_text(json.dumps(settings), encoding="utf-8")
@@ -1170,7 +1183,7 @@ LANGFUSE_PROJECT = "made-up-project-id"
 
 
 def _agent_tracing_settings(tmp_path: Path, endpoint: str, send_text: bool = True) -> Path:
-    settings = json.loads((AGENT_DIR / "settings.json").read_text(encoding="utf-8"))
+    settings = _base_settings(tmp_path)
     environment = settings.get("tracing", {}).get("environment", "quillmere-brands")
     settings["tracing"] = {"endpoint": endpoint, "sendText": send_text, "environment": environment}
     path = tmp_path / "trace-settings.json"
@@ -1702,7 +1715,7 @@ def test_send_text_yes_as_text_sends_no_trace(tmp_path: Path) -> None:
             "LANGFUSE_SECRET_KEY": LANGFUSE_SECRET,
             "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
         })
-        settings = json.loads((AGENT_DIR / "settings.json").read_text(encoding="utf-8"))
+        settings = _base_settings(tmp_path)
         settings["tracing"] = {
             "endpoint": collector.url, "sendText": "yes", "environment": "quillmere-brands",
         }

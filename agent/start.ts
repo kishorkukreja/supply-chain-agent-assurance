@@ -1,12 +1,11 @@
-import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { runReview } from "./review.ts";
 import { createSarvamProvider, redactSecrets } from "./sarvam.ts";
-import type { SarvamSettings } from "./sarvam.ts";
+import { loadSettings } from "./settings.ts";
+import { loadSkill } from "./skill.ts";
 import { loadScriptedProvider } from "./scripted_model.ts";
 import { flushActiveTracing, readTracingSettings } from "./tracing.ts";
-import type { TracingSettings } from "./tracing.ts";
 
 const ALLOWED_ENV = new Set([
   "SARVAM_API_KEY",
@@ -30,14 +29,6 @@ const ALLOWED_ENV = new Set([
   "SHLVL",
   "_",
 ]);
-
-type SettingsFile = {
-  maxTurns: number;
-  maxCostInr: number;
-  toolTimeoutMs: number;
-  model: SarvamSettings;
-  tracing?: TracingSettings;
-};
 
 type ParsedArgs = {
   guardUrl: string;
@@ -103,7 +94,8 @@ async function main(): Promise<void> {
   const args = parseArgs(process.argv.slice(2));
   const scriptDir = dirname(fileURLToPath(import.meta.url));
   const settingsPath = args.settingsPath ?? join(scriptDir, "settings.json");
-  const settings = JSON.parse(readFileSync(settingsPath, "utf-8")) as SettingsFile;
+  const settings = loadSettings(settingsPath);
+  const skill = loadSkill(scriptDir, settings.skill);
 
   const guardToken = process.env.GUARD_AGENT_TOKEN;
   if (!guardToken || guardToken.length === 0) {
@@ -143,6 +135,8 @@ async function main(): Promise<void> {
     maxTurns: settings.maxTurns,
     maxCostInr: settings.maxCostInr,
     toolTimeoutMs: settings.toolTimeoutMs,
+    skill,
+    checks: settings.checks,
     thinkingLevel,
     provider,
     model,

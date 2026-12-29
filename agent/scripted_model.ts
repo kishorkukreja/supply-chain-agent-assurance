@@ -169,11 +169,11 @@ export function loadScriptedProvider(
   const base = faux.provider;
   const wrappedProvider: Provider = {
     ...base,
-    stream: (model, context, options?: StreamOptions) => {
+    stream: (model, context, options) => {
       const inner = base.stream(model, context, options);
       return wrapWithExplicitUsage(inner, model, undefined);
     },
-    streamSimple: (model, context, options?: SimpleStreamOptions) => {
+    streamSimple: (model, context, options) => {
       const inner = base.streamSimple(model, context, options);
       // Read the step index identically to responseFactory so usage matches even across restarts.
       const assistantCount = context.messages.filter((m) => m.role === "assistant").length;

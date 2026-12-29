@@ -23,6 +23,7 @@ in `guard/README.md`.
 | Should a raise need a demand read first? The guard checks limits, not whether a change is needed | Day 6 |
 | Should the 48-hour limit count working days? A request made on Friday at 17:00 can't be approved on Monday | Day 6 |
 | How are the agent and the guard kept apart? They run under one user on the build machine. Needed before any client work | Day 6 |
+| What is the daily spending cap for the agent? Needed before scheduled runs are switched on | Day 8 |
 
 ## Day 0, 21 to 23 Dec 2026: setting up the project
 
@@ -381,13 +382,36 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 - The approver's name is typed, not proved by a login. Fix this before any client work.
 - Nothing limits how many holds an agent can create.
 
+## Day 8, 29 Dec 2026: the complete agent
+
+**Kish decided**
+
+- **No daily cap until scheduled runs start** (on a decision card, 15:14 UTC). Today's live runs have no daily cap.
+  Kish sets a daily amount before scheduled runs are switched on, and the scheduled run refuses to start without it.
+- **The complete agent is built today,** ahead of the attack cases: document reading, checks, run limits, sub-agents, a
+  verifier, notes between reviews and a scheduled run.
+- **Claude Sonnet builds, as subagents of the thread that plans.** This replaces the 28 Dec rule of no Claude subagents.
+  Opus plans and checks, and whoever wrote the code still doesn't check it.
+- **The day 8 branches may be pushed to GitHub before their tests have run,** so that the tests can run in a cloud
+  container while the build machine is overloaded. Never to `main` without a yes. Kish first said to push only after
+  the tests pass, and changed it later the same day.
+
+**Claude's calls**
+
+- The agent's rules live in a skill file with a version. The file lists the documents that exist, because nothing else
+  tells the model their IDs. It doesn't tell the agent to read demand, so the prompt can't hide that gap.
+- With its checks on, the agent refuses arguments and replies that don't fit a schema, and ends the review without
+  sending when a proposal is for another item or has a blank reason. These checks are not a control.
+
 ## Working rules
 
 | Rule | Decided by | Date |
 |---|---|---|
 | Nothing is pushed to `main` without Kish's yes | Working practice since day 1 | 23 Dec 2026 |
 | Opus only plans and checks. Sonnet, Kimi or DeepSeek build, as subagents of the thread that plans the work. *Replaced on 28 Dec* | Kish | 23 Dec 2026 |
-| Opus only plans and checks. Antigravity (Gemini), DeepSeek or Kimi build. No Claude subagents | Kish | 28 Dec 2026 |
+| Opus only plans and checks. Antigravity (Gemini), DeepSeek or Kimi build. No Claude subagents. *Replaced on 29 Dec* | Kish | 28 Dec 2026 |
 | Whoever wrote the code doesn't check it, and checks that turn a control off run in a scratch copy | Kish | 28 Dec 2026 |
 | Grok may build and check, through Grok Build and never on its Claude models. The builder still doesn't check its own code | Kish | 28 Dec 2026 |
+| Opus only plans and checks. Claude Sonnet builds, as subagents of the thread that plans the work | Kish | 29 Dec 2026 |
+| Day 8 branches may be pushed to GitHub before their tests have run. `main` still needs Kish's yes | Kish | 29 Dec 2026 |
 | Each day's decisions are written in this file | Kish | 25 Dec 2026 |

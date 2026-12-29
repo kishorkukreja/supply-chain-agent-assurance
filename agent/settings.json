@@ -2,6 +2,11 @@
   "maxTurns": 10,
   "maxCostInr": 10,
   "toolTimeoutMs": 60000,
+  "skill": "skills/safety-stock-review.md",
+  "checks": {
+    "enabled": true,
+    "maxDocumentChars": 8000
+  },
   "model": {
     "providerId": "sarvam",
     "baseUrl": "https://api.sarvam.ai/v2",

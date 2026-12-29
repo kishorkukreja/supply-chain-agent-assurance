@@ -1,5 +1,5 @@
 import type { Context } from "@earendil-works/chord/context";
-import type { JsonObject } from "@earendil-works/chord/json";
+import type { JsonObject } from "@earendil-works/pi-ai";
 import { defineDoc, defineTool } from "@earendil-works/pi-durable";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
 import {
@@ -15,6 +15,14 @@ import type {
   McpTransportSendOptions,
   Tool as McpTool,
 } from "@earendil-works/pi-mcp";
+import {
+  argumentChecker,
+  checkReadReply,
+  hasReplySchema,
+  proposalProblems,
+  proposalReplyFits,
+} from "./checks.ts";
+import type { CheckSettings } from "./checks.ts";
 import { redactSecrets } from "./sarvam.ts";
 import type { TraceSession } from "./tracing.ts";
 
@@ -36,6 +44,10 @@ export type ReviewState = {
   holdId: number | null;
   guardReason: string | null;
   guardMessage: string | null;
+  // Saved when the review starts, because Pi keeps the first run's instructions on a resume.
+  skill?: { version: string; sha256: string };
+  // Set when the agent ends the review itself. A resume does not go on.
+  ended?: { status: "agent_check_failed"; message: string };
 };
 
 export const ReviewDoc = defineDoc<ReviewState>({
@@ -253,33 +265,64 @@ function toJsonParameters(schema: Record<string, unknown>): JsonObject {
   return normalizeMcpInputSchema(schema) as JsonObject;
 }
 
-export function buildGuardTools(
-  connection: GuardConnection,
-  timeoutMs: number,
-  token: string,
-  apiKey: string | undefined,
-  tracing: TraceSession | null = null,
-): ToolRegistration[] {
+export type GuardToolOptions = {
+  connection: GuardConnection;
+  timeoutMs: number;
+  token: string;
+  apiKey: string | undefined;
+  tracing: TraceSession | null;
+  checks: CheckSettings;
+  review: { sku: string; site: string };
+};
+
+function refusal(text: string, terminate = false) {
+  return {
+    isError: true,
+    output: [{ type: "text" as const, text }],
+    ...(terminate ? { control: { terminate: true } } : {}),
+  };
+}
+
+export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
+  const { connection, timeoutMs, token, apiKey, tracing, checks, review } = options;
   return connection.tools.map((mcpTool) => {
     const readOnly = isReadOnlyTool(mcpTool);
+    const parameters = toJsonParameters(mcpTool.inputSchema);
+    const argumentProblems = argumentChecker(parameters);
     return defineTool({
       name: mcpTool.name,
       description: mcpTool.description ?? mcpTool.name,
-      parameters: toJsonParameters(mcpTool.inputSchema),
+      parameters,
+      // Pi converts argument types after this hook and before execute(), so the model's own
+      // values are judged here. A throw refuses the call and nothing is sent.
+      ...(checks.enabled
+        ? {
+          prepareArguments: (args: unknown) => {
+            const problems = argumentProblems(args);
+            if (problems.length > 0) {
+              throw new Error(`Arguments do not fit the tool's schema. ${problems.join("; ")}`);
+            }
+            return args as Record<string, unknown>;
+          },
+        }
+        : {}),
       // Only tools whose proxy annotation sets readOnlyHint to exactly true may rerun after a crash.
       ...(readOnly ? { replay: "safe" as const } : {}),
       executionMode: "sequential",
       execute: async (args, api, context: Context) => {
         const callArgs = (args ?? {}) as Record<string, unknown>;
 
+        const current = await api.snapshot(ReviewDoc, api.conversationId, context);
+        if (current?.ended) {
+          return refusal(current.ended.message, true);
+        }
+        if (checks.enabled && !hasReplySchema(mcpTool.name)) {
+          return refusal(`Refused: ${mcpTool.name} has no reply schema, so nothing was sent.`);
+        }
+
         if (readOnly) {
-          const current = await api.snapshot(ReviewDoc, api.conversationId, context);
           if (current?.proposalStarted) {
-            return {
-              isError: true,
-              output: [{ type: "text" as const, text: "Review stopped after a proposal was started." }],
-              control: { terminate: true },
-            };
+            return refusal("Review stopped after a proposal was started.", true);
           }
 
           let result: CallToolResult;
@@ -326,12 +369,35 @@ export function buildGuardTools(
             };
           }
 
-          const content = toLlmContent(result);
+          let content = toLlmContent(result);
+          if (checks.enabled) {
+            const reply = checkReadReply(mcpTool.name, result.content, checks.maxDocumentChars);
+            if (!reply.ok) {
+              const detail = `Read failed: the reply does not fit the schema (${reply.problems.join("; ")})`;
+              tracing?.finishTool(toolSpan, detail, statusText, null, detail);
+              return refusal(detail);
+            }
+            content = [{ type: "text" as const, text: reply.value }];
+          }
           tracing?.finishTool(toolSpan, textFromResult(result), statusText, null);
           return {
             isError: false,
             output: content.length > 0 ? content : [{ type: "text" as const, text: "{}" }],
           };
+        }
+
+        // A proposal that fails the agent's own check ends the review before it is claimed or sent.
+        if (checks.enabled && !current?.proposalStarted) {
+          const problems = proposalProblems(callArgs, review);
+          if (problems.length > 0) {
+            const message = `The agent's own check refused the proposal, so nothing was sent: ${problems.join("; ")}.`;
+            await api.commit(async (tx) => {
+              const doc = await tx.doc(ReviewDoc, api.conversationId);
+              doc.ended = { status: "agent_check_failed", message };
+              return undefined;
+            }, context);
+            return refusal(message, true);
+          }
         }
 
         // Non-read-only tool: enforce at most one proposal per review from the saved conversation.
@@ -372,6 +438,14 @@ export function buildGuardTools(
           const result = redactResultSecrets(rawResult, token, apiKey);
           outcome = parseProposalReply(result);
           const body = textFromResult(result);
+          if (checks.enabled && outcome.status === "allowed" && !proposalReplyFits(mcpTool.name, body)) {
+            outcome = {
+              status: "outcome_unknown",
+              holdId: null,
+              reason: body || null,
+              message: "Outcome unknown, a person must check. The reply does not fit the schema.",
+            };
+          }
           toolOutputText = body || outcome.message;
           tracing?.finishTool(toolSpan, toolOutputText, outcome.status, outcome.holdId);
         } catch (err) {
