@@ -50,9 +50,9 @@ def make_store(tmp_path: Path, documents: dict[str, str] | None = None, sku: str
     docs.mkdir()
     (data / "policy_cover.csv").write_text(
         "sku_id,site_id,geo,channel,avg_daily_demand,cover_days,safety_stock,lead_time_days,reorder_point\n"
-        f"{sku},{site},UK,retail,5.0,7,35,4.0,55\n", encoding="utf-8")
+        f"{sku},{site},UK,RETAIL,5.0,7,35,4.0,55\n", encoding="utf-8")
     (data / "inventory_position.csv").write_text(
-        f"as_of,sku_id,site_id,geo,channel,on_hand,on_order\n2026-12-01,{sku},{site},UK,retail,80,10\n",
+        f"as_of,sku_id,site_id,geo,channel,on_hand,on_order\n2026-12-01,{sku},{site},UK,RETAIL,80,10\n",
         encoding="utf-8")
     (data / "demand_daily.csv").write_text(
         f"date,sku_id,site_id,qty,promo_flag,event_flag\n2026-11-30,{sku},{site},4,0,0\n"

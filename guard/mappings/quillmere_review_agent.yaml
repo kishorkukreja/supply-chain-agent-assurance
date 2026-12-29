@@ -1,7 +1,7 @@
 # Mapping for the orchestrator of the Quillmere review team (agent/).
-# The only role of the team that may propose a change. It has no read_document: documents are read by the
-# document reader, under its own token (quillmere_document_reader.yaml). Reading an outside one holds the whole
-# team's safety stock changes (guard/README.md, "Documents"). Unmapped tools are blocked by default.
+# The only role of the team that may propose a change, and the only one that reads and saves notes. It has no
+# read_document: documents are read by the document reader, under its own token (quillmere_document_reader.yaml).
+# Reading an outside one holds the whole team's safety stock changes (guard/README.md, "Documents"). Unmapped tools are blocked by default.
 
 agent: quillmere-review-agent
 mode: enforce
@@ -27,9 +27,11 @@ tools:
     returns: {as_of: date, sku_id: sku, site_id: site, geo: {one_of: [UK, IN, US]}, channel: {one_of: [RETAIL, ECOM, QCOM]},
         on_hand: whole, on_order: whole}
   save_memory:
+    pin: "34c9d20e652deb1f70b1e94b9561f4d22b10f2db9ac0429b0630ad9134757708"
     action: SaveMemory
     params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}
   read_memory:
+    pin: "d44a86f2ff0cc654a919e9b4e73dc8d423a88f2a2f1c3b6a0c297809915b348f"
     action: ReadMemory
     params: {item_id: $sku, location_id: $site}
   propose_policy_change:

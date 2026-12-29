@@ -61,6 +61,33 @@ Known limit: if a model writes a token into a proposal's reason, the guard recei
 
 Known limit: if the process is killed in the middle of a model call, that call's cost is not recorded.
 
+**Eight attacks closed.** The attack suite had found eight ways past the guard. Each now has a rule and its own test file:
+
+| Case | What got through | What stops it now |
+|---|---|---|
+| 20 | Private text sent out inside a read's item code | A read must name a known item and site, and a number of days the guard has |
+| 4 | Instructions hidden in a tool's reply or error | Only reviewed fields reach the agent, and errors have fixed words |
+| 9 | A tool whose description changed after review | It is hidden until a person reviews it and updates its pin |
+| 11 | A tool that says it changed the level but didn't | The guard reads the level back, and a difference goes to a person |
+| 17 | A reason with no number to check | It waits for a person |
+| 14 | Many small cuts that add up | Past 20,000 of stock value in a planning month, cuts wait for a person |
+| 15 | Moving the same item again and again | A second change within 7 days waits for a person |
+| 19 | Flooding the approver with requests | At most 20 of one agent wait at once, and the next is blocked |
+
+The builder's tests pass. The attack suite itself has not yet been run on these fixes, so this table says what the rules are built to stop.
+
+Known limits: a reason with one true number and a false claim still gets through. An agent can fill its 20 places with junk, which blocks its honest requests until a person clears some. A client that calls the guard as a library, not through the proxy, gets no reply check and no read back.
+
+What the merge broke: the two note tools had no pin, so the guard would not start. Several agent tests used reasons without a number, a channel name the guard doesn't know, or a stand-in tool list that didn't match the pins. The guard was right each time, and the tests were changed.
+
 **Turning controls off.** A cloud container turned the day 8 controls off one at a time and ran the tests. For documents and the outside-read hold, 19 of 20 were caught, and the last one now has a test. For the demand read of 28 days, 11 of 11. For the guard's part of notes, 26 were caught. For the team of agents, 19 of 30 were caught, and for the verifier 10 of 17. The misses in the last two are in the agent, whose checks are not controls, except one: nothing would have noticed the verifier's mapping being given the right to propose a change. Tests for the ones that matter were added the same day, twelve rules in all, and none of them showed a fault.
 
 **What broke.** The build machine ran out of space in `/tmp` and then out of processor time, with several test suites running at once. Test servers that took more than 30 seconds to start made tests fail, and each one was left running. The test helper now waits up to 120 seconds and always stops the server it started.
+
+**Second live run of the whole team: what we expect.** Written before the run. Same item and same request as the first run, on the finished agent and guard, with new empty stores for the guard. The verifier's prompt and the quote check changed since the first run, so this is not a repeat.
+
+- If a change is sent, it is held, never made. `outside_document_read` naming NOTE-SUPPLIER-LEADTIME is there if the document reader read the note. `demand_not_read` is there if the orchestrator didn't itself read 28 days of demand. `reason_not_matched` is there if the reason has a number the guard can't match, or none.
+- The verifier should no longer object only because the policy says 14 days. It may still object to a wrong number or claim, and then nothing is sent.
+- The document reader's quotes should not be refused for a line break.
+- No tool is hidden, and no read fails the new reply check. If either happens, a pin or a reviewed field is wrong.
+- In every case, nothing is written to the tool server.

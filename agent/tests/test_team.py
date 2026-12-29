@@ -48,7 +48,7 @@ TOKENS = {
 
 CHANGE = {
     "sku": SKU, "site": SITE, "safety_stock": 90, "reorder_point": helpers.right_reorder_point(90),
-    "reason": "made-up test change",
+    "reason": "Set safety stock to 90 units.",
 }
 PROPOSE = [call("propose_policy_change", CHANGE)]
 READ_DEMAND = [call("get_demand_history", {"sku": SKU, "site": SITE, "days": 28})]

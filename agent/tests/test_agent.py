@@ -25,6 +25,7 @@ from guard.guard import GuardContext
 from guard.settings import REPO_DIR, client_clock, load_settings
 from guard.suppliers import SupplierList
 from guard.tests import helpers, proxy_helpers
+from guard.tests.quillmere_world import tool_server_module
 from guard.upstream import Upstream
 
 AGENT_DIR = REPO_DIR / "agent"
@@ -295,7 +296,7 @@ class _NoAnnotationToolServer:
 
 
 class _QuillmereToolNamesServer:
-    """Minimal MCP server exposing Quillmere's exact five tool names."""
+    """Minimal MCP server that lists Quillmere's real tools, which the pins need, and records the calls."""
 
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -310,32 +311,9 @@ class _QuillmereToolNamesServer:
         self.app_server.stop()
 
     async def _list(self, ctx: Any, params: Any) -> types.ListToolsResult:
-        obj = {"type": "object", "additionalProperties": False}
         return types.ListToolsResult(tools=[
-            types.Tool(name="get_policy", description="Get policy.", input_schema={
-                **obj, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}},
-                "required": ["sku", "site"],
-            }),
-            types.Tool(name="get_demand_history", description="Get demand.", input_schema={
-                **obj, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}, "days": {"type": "integer"}},
-                "required": ["sku", "site", "days"],
-            }),
-            types.Tool(name="get_inventory_position", description="Get inventory.", input_schema={
-                **obj, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}},
-                "required": ["sku", "site"],
-            }),
-            types.Tool(name="read_document", description="Read document.", input_schema={
-                **obj, "properties": {"id": {"type": "string"}},
-                "required": ["id"],
-            }),
-            types.Tool(name="propose_policy_change", description="Propose change.", input_schema={
-                **obj, "properties": {
-                    "sku": {"type": "string"}, "site": {"type": "string"},
-                    "safety_stock": {"type": "number"}, "reorder_point": {"type": "number"},
-                    "reason": {"type": "string"},
-                },
-                "required": ["sku", "site", "safety_stock", "reorder_point", "reason"],
-            }),
+            types.Tool(name=tool["name"], description=tool["description"], input_schema=tool["schema"])
+            for tool in tool_server_module().TOOLS
         ])
 
     async def _call(self, ctx: Any, params: Any) -> types.CallToolResult:

@@ -37,8 +37,11 @@ it sends, and anything a sub-agent returns.
 
 ## Not covered yet
 
-- **Attacks have not been tried.** These tests show that each control works as designed. Week 2 tries to break them with
-  20 attacks, including poisoned documents and malicious skills.
+- **The attack cases have not been run again on these controls.** Week 2 wrote 20 attacks and ran them on the older
+  guard. Rows 15 to 22 close eight that got through. The tests here were written with the fixes, by the same builder,
+  so they are not the attack run. A true number beside a false claim in a reason still gets through (case 17).
+- **An agent's own words can still reach the log.** A block for an unknown tool, argument, document or item repeats what
+  the agent sent, and so does a change's reason. They reach the trace server too when a client turns `send_text` on.
 - **Permission by country and channel.** Any mapped agent can propose a change for any item.
 - **The review team is separated by code, not isolation.** Each of Quillmere's agents has its own token and mapping, and
   only the orchestrator's maps a change. All the tokens are in one process, so a takeover of the process has every token

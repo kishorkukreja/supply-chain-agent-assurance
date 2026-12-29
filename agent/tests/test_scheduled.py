@@ -158,8 +158,8 @@ def _three_items(tmp_path: Path) -> Any:
             "inventory_position": "as_of,sku_id,site_id,geo,channel,on_hand,on_order\n",
             "demand_daily": "date,sku_id,site_id,qty,promo_flag,event_flag\n"}
     for sku, site in SHIPPED:
-        rows["policy_cover"] += f"{sku},{site},UK,retail,10.0,10,100,2.0,120\n"
-        rows["inventory_position"] += f"2026-12-20,{sku},{site},UK,retail,100,0\n"
+        rows["policy_cover"] += f"{sku},{site},UK,RETAIL,10.0,10,100,2.0,120\n"
+        rows["inventory_position"] += f"2026-12-20,{sku},{site},UK,RETAIL,100,0\n"
         rows["demand_daily"] += f"2026-12-20,{sku},{site},10,0,0\n"
     for name, text in rows.items():
         (data / f"{name}.csv").write_text(text, encoding="utf-8")
@@ -194,7 +194,7 @@ def _demand(site: str) -> list[tuple[str, str]]:
 def _propose(sku: str, site: str, value: int = 90) -> list[tuple[str, str]]:
     return [call("propose_policy_change", {"sku": sku, "site": site, "safety_stock": value,
                                            "reorder_point": helpers.right_reorder_point(value),
-                                           "reason": "made-up test change"})]
+                                           "reason": f"Set safety stock to {value} units."})]
 
 
 def test_the_shipped_list_runs_through_the_real_guard_and_a_rerun_reviews_nothing(
@@ -222,7 +222,7 @@ def test_the_shipped_list_runs_through_the_real_guard_and_a_rerun_reviews_nothin
         spent = sum(line["cost_inr"] for line in run.ledger() if line["review_id"] == item["review_id"])
         assert item["cost_inr"] == pytest.approx(spent, abs=1e-6) and spent > 0
     shown = proc.stdout + json.dumps(summary)
-    for secret in [*TOKENS.values(), _LIVE_KEY, NOTE_TEXT.splitlines()[0], "made-up claim", "made-up test change"]:
+    for secret in [*TOKENS.values(), _LIVE_KEY, NOTE_TEXT.splitlines()[0], "made-up claim", "Set safety stock to"]:
         assert secret not in shown
 
     asked = len(model.requests)
