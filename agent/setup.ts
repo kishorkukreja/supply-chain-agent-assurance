@@ -96,7 +96,10 @@ export function loadAgent(scriptDir: string, settings: Settings, scriptPath?: st
   ledger: SpendLedger;
   reviewConfig: (target: Target) => ReviewConfig;
 } {
-  const skills = byRole((role) => loadSkill(scriptDir, settings.roles[role].skill));
+  const skills = byRole((role) => {
+    const { skill, skillSha256 } = settings.roles[role];
+    return loadSkill(scriptDir, skill, skillSha256);
+  });
   const ledger = new SpendLedger(resolve(scriptDir, settings.spendLedger));
   ledger.ensureWritable();
 

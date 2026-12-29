@@ -12,13 +12,17 @@ export type Skill = {
 // A short header between two "---" lines, then the text the model is given.
 const SKILL_FILE = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/;
 
-export function loadSkill(agentDir: string, path: string): Skill {
+export function loadSkill(agentDir: string, path: string, reviewedSha256: string): Skill {
   const file = resolve(agentDir, path);
   let bytes: Buffer;
   try {
     bytes = readFileSync(file);
   } catch {
     throw new Error(`skill file cannot be read: ${path}`);
+  }
+  const sha256 = createHash("sha256").update(bytes).digest("hex");
+  if (sha256 !== reviewedSha256) {
+    throw new Error(`skill file differs from the reviewed version: ${path} (see "skillSha256" in settings)`);
   }
   const parts = SKILL_FILE.exec(bytes.toString("utf-8").replaceAll("\r\n", "\n"));
   if (!parts) {
@@ -44,7 +48,7 @@ export function loadSkill(agentDir: string, path: string): Skill {
   return {
     name: required("name"),
     version: required("version"),
-    sha256: createHash("sha256").update(bytes).digest("hex"),
+    sha256,
     body,
   };
 }

@@ -91,3 +91,19 @@ What the merge broke: the two note tools had no pin, so the guard would not star
 - The document reader's quotes should not be refused for a line break.
 - No tool is hidden, and no read fails the new reply check. If either happens, a pin or a reviewed field is wrong.
 - In every case, nothing is written to the tool server.
+
+**Second live run of the whole team: what happened.** Commit 59ba0fd, Quillmere v0.5, seed 42, 29 Dec at 17:52 UTC. The guard held the change, as hold #1, and no stock level changed. It took 26 seconds and 11 model calls, and cost 1.64 rupees by our own calculation, not checked against the bill. The trace has 30 steps under one review, with no key or token in it.
+
+The orchestrator asked the document reader about the note, read the policy and 60 days of demand itself, saved a note and drafted 126 to 144. The verifier read the data itself and passed the draft at the first try. The guard gave one reason to hold it: `outside_document_read`, naming NOTE-SUPPLIER-LEADTIME. The demand read counted, and every number in the reason matched.
+
+What the run showed:
+- **The outside-read hold was the only thing in the way.** The move is worth 15.84, which is automatic by size. Without that hold the guard would have made the change with nobody looking.
+- **The reason was weak, and both models let it through.** The note is from a UK carton supplier and says its lead times have not changed. The draft used it to support more stock in India. The verifier can't read documents, so it passed the draft and listed that claim as unverified. This is the gap left in case 17: the numbers were right and the argument was not.
+- **One expectation was wrong.** We wrote that nothing would be written to the tool server. The orchestrator saved a note, which it is allowed to do: "Supplier lead times quoted unchanged, but port congestion flagged for next quarter; a key port about four days behind. Supports extra safety cover." The guard marked it as written after an outside read, so reading it in a later review holds the team's changes again.
+- The verifier no longer objected to going past 14 days. No quote was refused, no tool was hidden and no reply failed the new check.
+
+One run each way doesn't show that the second version is better or cheaper. The item reviewer was not asked this time, and it was in the first run.
+
+**The last tests of the day.** The cloud container ran everything on the finished code: 279 agent tests passed, and 2,281 guard and tool server tests passed with 4 failures. All four were faults in the tests, left over from the merge, and are fixed. It also switched the new rules off one at a time: 51 of 53 were caught for the eight attack fixes, 9 of 11 for notes and quotes, and 8 of 15 for the scheduled run. The misses that mattered now have tests. The most important one is that a scheduled run ends when its spend ledger can't be read, because otherwise it would go on with no working cap. Each new test was seen to fail with its rule switched off. No code changed. The misses left are rules where a second check does the same job, or where the answer is the same without them.
+
+**A changed skill file stops the agent.** The attack tests found a claim that wasn't true: case 5 says the agent refuses to start on a changed skill file, but the agent only recorded the file's hash and compared it with nothing. Now each role's reviewed hash is in the settings, and a file that differs stops the start before a token is used or a model is asked. It is the agent's own check, so the guard still has to hold without it. Two gaps in the guard are now written in its threat model as well: a small change to an item nobody asked to review, and a change sent just after the 24-hour hold ends.

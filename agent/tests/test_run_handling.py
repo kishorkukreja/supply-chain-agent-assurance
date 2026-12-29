@@ -26,6 +26,7 @@ from test_checks import (
     SKU,
     PROMPT_BEFORE_THE_SKILL_FILE,
     Review,
+    approve_skill,
     call,
     review,  # noqa: F401  (fixture)
     skill_sha,
@@ -479,6 +480,7 @@ def test_the_version_record_is_saved_at_the_start_and_unchanged_after_a_restart(
         assert root["attributes"]["versions.settings_sha256"] == versions["settings_sha256"]
 
         write_skill(tmp_path, "4", "second rule")
+        approve_skill(one.settings, skill)
         settings = json.loads(one.settings.read_text())
         settings["roles"]["orchestrator"]["model"]["modelId"] = "another-model"
         one.settings.write_text(json.dumps(settings))

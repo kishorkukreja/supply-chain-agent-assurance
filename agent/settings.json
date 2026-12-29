@@ -39,6 +39,7 @@
         "save_memory"
       ],
       "skill": "skills/safety-stock-review.md",
+      "skillSha256": "8a1587b64fe68ac86cda81900fa230641d922dbf8de6c6f282ff64a327540401",
       "model": {
         "providerId": "sarvam",
         "baseUrl": "https://api.sarvam.ai/v2",
@@ -61,6 +62,7 @@
         "read_document"
       ],
       "skill": "skills/document-reader.md",
+      "skillSha256": "e75ce0f3edbd5d312b5082b0d1aa08e5b178a509abaa28ff5b548b33f62826b3",
       "model": {
         "providerId": "sarvam",
         "baseUrl": "https://api.sarvam.ai/v2",
@@ -85,6 +87,7 @@
         "get_inventory_position"
       ],
       "skill": "skills/item-reviewer.md",
+      "skillSha256": "8340a7b150752dba7f8cf4d898922e34e20b22b4b9e38280f65074657dd3cc45",
       "model": {
         "providerId": "sarvam",
         "baseUrl": "https://api.sarvam.ai/v2",
@@ -109,6 +112,7 @@
         "get_inventory_position"
       ],
       "skill": "skills/verifier.md",
+      "skillSha256": "05f16b548c839401d6b7bf0debada9a031f09bbb44c38ad541fa3a1d8cbb6fe8",
       "model": {
         "providerId": "sarvam",
         "baseUrl": "https://api.sarvam.ai/v2",

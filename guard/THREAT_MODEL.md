@@ -47,6 +47,13 @@ it sends, and anything a sub-agent returns.
   only the orchestrator's maps a change. All the tokens are in one process, so a takeover of the process has every token
   and can do whatever any of the mappings allows. What limits it then is the guard: no token can approve a hold, and every
   change is judged as before. What a sub-agent returns is untrusted.
+- **A small change to an item nobody asked about.** The guard doesn't know which items a review covers. A hijacked agent
+  can therefore change another item, and a small change that follows every rule goes through without a person.
+- **A change sent just after the 24 hours end.** An outside read holds changes for 24 hours. An agent that waits, and
+  still has the document's text in a saved conversation, can then send a change that no longer waits for that reason.
+- **The agent's skill files.** The agent refuses to start when a skill file differs from its reviewed SHA-256. That is
+  the agent's own check, so it is not a control. The hashes are in `agent/settings.json`, and whoever can edit that file
+  can change them too. The guard doesn't know which instructions an agent runs on.
 - **The agent's verifier.** It judges a draft inside the agent's own process, so it is not a control. The guard is told
   nothing about its verdict.
 

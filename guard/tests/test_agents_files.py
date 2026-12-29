@@ -40,6 +40,16 @@ def test_no_agent_can_approve_a_hold(path) -> None:
         assert not [name for name in names if any(word in name.lower() for word in APPROVAL_WORDS)]
 
 
+def test_only_quillmeres_document_reader_can_read_a_document() -> None:
+    reads = {
+        mapping.agent: {name for name, tool in mapping.tools.items()
+                        if name == "read_document" or tool.action.name == "ReadDocument"}
+        for _, mapping in mappings(REPO_DIR / "guard" / "agents" / "quillmere.yaml")
+    }
+    assert reads["quillmere-review-agent"] == set()
+    assert reads["quillmere-document-reader"] == {"read_document"}
+
+
 @pytest.mark.parametrize("token_env, agent", [
     ("GUARD_VERIFIER_TOKEN", "quillmere-verifier"),
     ("GUARD_READER_TOKEN", "quillmere-document-reader"),

@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 from dataclasses import replace
 from datetime import timedelta
 from pathlib import Path
@@ -201,6 +202,29 @@ def test_a_review_saves_no_more_than_the_set_number_of_notes(fake) -> None:  # n
     team = fake(TeamModel([save("first note"), save("second note"), save("third note"), "Done."]))
     team.run()
     assert [args["text"] for _, args in team.guard.calls] == ["first note", "second note"]
+    assert "2 is the limit" in answers(team)[-1]
+
+
+def test_a_note_asked_for_after_a_proposal_started_is_not_sent(fake) -> None:  # noqa: F811
+    """Both calls come in one answer of the model, so the review cannot end between them."""
+    team = fake(TeamModel([PROPOSE + save()]))
+    out = team.run()
+    assert out["status"] == "allowed", out
+    assert team.guard.names() == ["propose_policy_change"]
+    # The note call was run and refused, not dropped.
+    with sqlite3.connect(team.state) as db:
+        assert "Review stopped after a proposal was started." in "\n".join(db.iterdump())
+
+
+def test_a_note_the_guard_blocked_does_not_use_up_a_place(fake) -> None:  # noqa: F811
+    def allow_from_now_on(request: dict) -> list[tuple[str, str]]:
+        del team.guard.statuses["save_memory"]
+        return save("second note")
+
+    team = fake(TeamModel([save("first note"), allow_from_now_on, save("third note"), save("fourth note"), "Done."]))
+    team.guard.statuses["save_memory"] = "blocked"
+    team.run()
+    assert [args["text"] for _, args in team.guard.calls] == ["first note", "second note", "third note"]
     assert "2 is the limit" in answers(team)[-1]
 
 

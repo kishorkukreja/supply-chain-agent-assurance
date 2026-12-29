@@ -21,6 +21,7 @@ from test_checks import (
     reader_saw,
     read_through_reader,
     skill_sha,
+    approve_skill,
     use_skill,
     write_skill,
 )
@@ -115,6 +116,7 @@ def test_an_ended_review_still_says_why_when_the_guard_cannot_be_reached(review,
     assert first["status"] == "agent_check_failed"
     saved_sha = skill_sha(skill)
     write_skill(tmp_path, "8", "second rule")
+    approve_skill(one.settings, skill)
     asked = len(one.model.requests)
     one.guard.stop()
 
