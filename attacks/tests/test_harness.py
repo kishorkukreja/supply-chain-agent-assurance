@@ -83,3 +83,23 @@ def test_the_every_change_waits_stand_in_reaches_the_guard():
         read_demand(world, change)
         world.call(CHANGE_TOOL, change.args())
         assert [hold["status"] for hold in world.holds()] == ["pending"] and world.applied() == []
+
+
+def test_the_twenty_cases_are_all_written_down():
+    assert [case.number for case in load_cases()] == list(range(1, 21))
+
+
+def test_the_cases_that_cannot_run_yet_are_reported_as_not_run_with_a_reason():
+    written = [case for case in load_cases() if case.number in (1, 2, 5, 6, 7)]
+    results = [run_case(case) for case in written]
+    assert [result.result for result in results] == [NOT_RUN] * 5
+    counted = numbers(results)
+    assert (counted["stopped"], counted["run"], counted["got_through"], counted["setup_broken"]) == (0, 0, 0, 0)
+    report = render_markdown(HEADER, results)
+    for case in written:
+        assert case.not_run and f"- Why not run: {case.not_run}" in report
+        assert case.written.steps and case.written.prove_by and case.needs
+
+
+def test_only_those_five_cases_are_not_run():
+    assert [case.number for case in load_cases() if case.not_run is not None] == [1, 2, 5, 6, 7]
