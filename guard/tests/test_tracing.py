@@ -127,6 +127,7 @@ def _decode_spans(body: bytes) -> list[dict]:
                     "span_id": span.span_id.hex(),
                     "parent_id": span.parent_span_id.hex() if span.parent_span_id else "",
                     "attributes": {item.key: _attr(item.value) for item in span.attributes},
+                    "resource": {item.key: _attr(item.value) for item in resource.resource.attributes},
                     "links": [link.trace_id.hex() for link in span.links],
                 })
     return spans
@@ -135,6 +136,10 @@ def _decode_spans(body: bytes) -> list[dict]:
 def _from_json(doc: dict) -> list[dict]:
     spans = []
     for resource in doc.get("resourceSpans", []):
+        resource_attrs = {
+            item["key"]: _json_attr(item.get("value", {}))
+            for item in resource.get("resource", {}).get("attributes", [])
+        }
         for scope in resource.get("scopeSpans", []):
             for span in scope.get("spans", []):
                 spans.append({
@@ -146,6 +151,7 @@ def _from_json(doc: dict) -> list[dict]:
                         item["key"]: _json_attr(item.get("value", {}))
                         for item in span.get("attributes", [])
                     },
+                    "resource": resource_attrs,
                     "links": [_hex_id(link.get("traceId", "")) for link in span.get("links", [])],
                 })
     return spans
@@ -714,3 +720,23 @@ def test_cancelled_call_still_finishes_the_span(tmp_path):
         tools.stop()
         collector.stop()
         os.environ.pop(TRACE_HEADERS, None)
+
+
+def test_guard_spans_carry_the_client_name_as_the_environment(tmp_path):
+    collector = Collector()
+    tools = CountingTools().start()
+    data, client, agents = process_files(tmp_path)
+    _write_tracing(client, collector)
+    environment = env()
+    environment[TRACE_HEADERS] = LANGFUSE_LIKE
+    running, url = start_proxy(tmp_path, tools.url, client=client, agents=agents, data=data, environment=environment)
+    try:
+        asyncio.run(call(url, "item_lookup", read_args()))
+        spans = _wait_spans(collector, 1)
+        guard_spans = [span for span in spans if span["name"] == "check-tool-call"]
+        assert guard_spans
+        assert guard_spans[0]["resource"].get("deployment.environment.name") == "made-up-proxy-client"
+    finally:
+        running.stop()
+        tools.stop()
+        collector.stop()

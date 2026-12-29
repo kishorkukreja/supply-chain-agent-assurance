@@ -272,7 +272,8 @@ class GuardTracing:
         self.secrets = secret_values(headers, secrets)
         self.send_text = bool(tracing.send_text)
         _quiet_sdk_logs()
-        self._provider, self._tracer = _build_provider(tracing.endpoint, headers)
+        environment = getattr(settings, "client", None)
+        self._provider, self._tracer = _build_provider(tracing.endpoint, headers, environment)
         self.enabled = True
 
     def _start_span(self, name: str, parent: tuple[str, str, str] | None) -> Any:
@@ -371,7 +372,7 @@ def _span_trace_id(span: Any) -> str | None:
         return None
 
 
-def _build_provider(endpoint: str, headers: dict[str, str]) -> tuple[Any, Any]:
+def _build_provider(endpoint: str, headers: dict[str, str], environment: object = None) -> tuple[Any, Any]:
     import requests
     from opentelemetry.exporter.otlp.proto.http import Compression
     from opentelemetry.exporter.otlp.proto.http.trace_exporter import OTLPSpanExporter
@@ -416,9 +417,12 @@ def _build_provider(endpoint: str, headers: dict[str, str]) -> tuple[Any, Any]:
         max_attribute_length=TEXT_LIMIT,
         max_span_attribute_length=TEXT_LIMIT,
     )
+    attributes = {"service.name": "supply-chain-guard"}
+    if isinstance(environment, str) and environment:
+        attributes["deployment.environment.name"] = environment
     provider = TracerProvider(
         sampler=ALWAYS_ON,
-        resource=Resource({"service.name": "supply-chain-guard"}),
+        resource=Resource(attributes),
         shutdown_on_exit=False,
         span_limits=limits,
         meter_provider=MeterProvider(),

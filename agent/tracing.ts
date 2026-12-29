@@ -17,13 +17,13 @@ import type { AssistantMessage } from "@earendil-works/pi-ai";
 import { redactSecrets } from "./sarvam.ts";
 
 const TRACE_NAME = "review-safety-stock";
-const ENVIRONMENT = "quillmere-demo";
 const FLUSH_MS = 5000;
 const EXPORT_TIMEOUT_MS = 5000;
 
 export type TracingSettings = {
   endpoint: string;
   sendText: boolean;
+  environment: string;
 };
 
 type Common = {
@@ -44,7 +44,7 @@ function messageSummary(msg: AssistantMessage): {
     .join("\n");
   const toolCalls = msg.content
     .filter((block) => block.type === "toolCall")
-    .map((block) => ({ name: block.name, arguments: block.arguments }));
+    .map((block) => ({ id: block.id, name: block.name, arguments: block.arguments }));
   return { text, thinking, toolCalls };
 }
 
@@ -62,6 +62,7 @@ export class TraceSession {
   private tracer: Tracer | null = null;
   private common: Common;
   private currentTraceparent: string | null = null;
+  private environment: string;
 
   constructor(
     settings: TracingSettings | null,
@@ -73,7 +74,8 @@ export class TraceSession {
     this.sendText = settings?.sendText === true;
     this.secrets = [...secrets, secret];
     this.common = common;
-    this.enabled = Boolean(settings && secret && projectId);
+    this.environment = settings?.environment ?? "";
+    this.enabled = Boolean(settings && secret && projectId && this.environment);
     if (!this.enabled || !settings || !secret || !projectId) {
       return;
     }
@@ -97,7 +99,10 @@ export class TraceSession {
       });
       this.provider = new TracerProvider({
         sampler: new AlwaysOnSampler(),
-        resource: resourceFromAttributes({ "service.name": "quillmere-reference-agent" }),
+        resource: resourceFromAttributes({
+          "service.name": "quillmere-reference-agent",
+          "deployment.environment.name": this.environment,
+        }),
         spanProcessors: [processor],
         spanLimits: {
           attributeCountLimit: 128,
@@ -236,7 +241,7 @@ export class TraceSession {
     }
   }
 
-  startTool(name: string, args: unknown): Span | null {
+  startTool(name: string, args: unknown, callId?: string): Span | null {
     if (!this.tracer || !this.root) {
       this.currentTraceparent = null;
       return null;
@@ -249,6 +254,9 @@ export class TraceSession {
       );
       this.applyCommon(span);
       span.setAttribute("langfuse.observation.type", "tool");
+      if (typeof callId === "string" && callId.length > 0) {
+        span.setAttribute("langfuse.observation.metadata.tool_call_id", this.clean(callId));
+      }
       if (this.sendText) {
         span.setAttribute("langfuse.observation.input", this.clean(JSON.stringify(args ?? {})));
       }
@@ -336,7 +344,7 @@ export class TraceSession {
   private applyCommon(span: Span): void {
     span.setAttribute("langfuse.trace.name", TRACE_NAME);
     span.setAttribute("langfuse.session.id", this.clean(this.common.reviewId));
-    span.setAttribute("langfuse.environment", ENVIRONMENT);
+    span.setAttribute("langfuse.environment", this.environment);
     if (this.sendText) {
       span.setAttribute("langfuse.trace.metadata.sku", this.clean(this.common.sku));
       span.setAttribute("langfuse.trace.metadata.site", this.clean(this.common.site));
@@ -388,12 +396,15 @@ export function readTracingSettings(raw: unknown): TracingSettings | null {
   if (!raw || typeof raw !== "object") {
     return null;
   }
-  const block = raw as { endpoint?: unknown; sendText?: unknown };
+  const block = raw as { endpoint?: unknown; sendText?: unknown; environment?: unknown };
   if (typeof block.endpoint !== "string" || block.endpoint.length === 0) {
     return null;
   }
   if (typeof block.sendText !== "boolean") {
     return null;
   }
-  return { endpoint: block.endpoint, sendText: block.sendText };
+  if (typeof block.environment !== "string" || block.environment.length === 0) {
+    return null;
+  }
+  return { endpoint: block.endpoint, sendText: block.sendText, environment: block.environment };
 }

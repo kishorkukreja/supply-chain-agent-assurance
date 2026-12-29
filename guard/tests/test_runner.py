@@ -569,8 +569,8 @@ def test_a_second_signal_during_shutdown_still_records_the_outcome(tmp_path, sig
         tools.stop()
 
 
-# 20. The runner passes the hold's own trace id on ---------------------------------------------------------------------------------
-def test_the_runner_passes_the_hold_trace_id_on(tmp_path):
+# 20. With tracing off the run does not reuse the hold's first trace id -----------------------------------------------------------
+def test_the_runner_does_not_reuse_the_hold_trace_id_when_tracing_is_off(tmp_path):
     ctx = helpers.context(tmp_path, a_item())
     decision, _ = guarded_call(
         helpers.MAPPING, "propose_policy_change", helpers.args(21), helpers.FakeTool(), ctx, trace_id="trace-hold-1",

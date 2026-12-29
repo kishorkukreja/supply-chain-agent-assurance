@@ -283,7 +283,7 @@ export function buildGuardTools(
           }
 
           let result: CallToolResult;
-          const toolSpan = tracing?.startTool(mcpTool.name, callArgs) ?? null;
+          const toolSpan = tracing?.startTool(mcpTool.name, callArgs, api.callId) ?? null;
           try {
             const rawResult = await connection.client.callTool(mcpTool.name, callArgs, {
               timeoutMs,
@@ -363,7 +363,7 @@ export function buildGuardTools(
 
         let outcome: ReturnType<typeof parseProposalReply>;
         let toolOutputText: string;
-        const toolSpan = tracing?.startTool(mcpTool.name, callArgs) ?? null;
+        const toolSpan = tracing?.startTool(mcpTool.name, callArgs, api.callId) ?? null;
         try {
           const rawResult = await connection.client.callTool(mcpTool.name, callArgs, {
             timeoutMs,

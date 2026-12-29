@@ -1152,7 +1152,8 @@ LANGFUSE_PROJECT = "made-up-project-id"
 
 def _agent_tracing_settings(tmp_path: Path, endpoint: str, send_text: bool = True) -> Path:
     settings = json.loads((AGENT_DIR / "settings.json").read_text(encoding="utf-8"))
-    settings["tracing"] = {"endpoint": endpoint, "sendText": send_text}
+    environment = settings.get("tracing", {}).get("environment", "quillmere-brands")
+    settings["tracing"] = {"endpoint": endpoint, "sendText": send_text, "environment": environment}
     path = tmp_path / "trace-settings.json"
     path.write_text(json.dumps(settings), encoding="utf-8")
     return path
@@ -1542,6 +1543,87 @@ def test_json_escaped_secret_is_redacted(tmp_path: Path) -> None:
         body = collector.captured().decode("utf-8", errors="replace")
         assert secret not in body
         assert json.dumps(secret)[1:-1] not in body
+    finally:
+        proxy.running.stop()
+        tools.stop()
+        collector.stop()
+
+
+def test_agent_and_guard_send_the_same_environment(tmp_path: Path) -> None:
+    from guard.tests.test_tracing import TRACE_HEADERS, Collector, _wait_spans, _write_tracing
+
+    collector = Collector()
+    tools = proxy_helpers.CountingTools().start()
+    data, client, agents = proxy_helpers.process_files(tmp_path)
+    doc = yaml.safe_load(client.read_text())
+    doc["client"] = "quillmere-brands"
+    client.write_text(yaml.safe_dump(doc))
+    _write_tracing(client, collector, send_text=True, synthetic=True)
+    environment = proxy_helpers.env()
+    environment[TRACE_HEADERS] = (
+        "Authorization=Bearer made-up-trace-header-value-0123456789,x-test=1"
+    )
+    running, url = proxy_helpers.start_proxy(
+        tmp_path, tools.url, client=client, agents=agents, data=data, environment=environment,
+    )
+    try:
+        env_file = _write_env_file(tmp_path, extra={
+            "LANGFUSE_SECRET_KEY": LANGFUSE_SECRET,
+            "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"id": "call-env-1", "name": "item_lookup", "arguments": proxy_helpers.read_args()}]},
+            {"text": "No change needed."},
+        ])
+        _parse_output(_run_agent(
+            env_file, url, tmp_path / "s.sqlite", "rev-env", script,
+            settings_path=_agent_tracing_settings(tmp_path, collector.url),
+        ))
+        deadline = time.monotonic() + 10
+        spans = []
+        while time.monotonic() < deadline:
+            spans = collector.spans()
+            if any(span["name"] == "check-tool-call" for span in spans) and any(
+                    span["name"] == "item_lookup" for span in spans):
+                break
+            time.sleep(0.05)
+        guard = next(span for span in spans if span["name"] == "check-tool-call")
+        agent = next(span for span in spans if span["name"] == "item_lookup")
+        assert guard["resource"].get("deployment.environment.name") == "quillmere-brands"
+        assert agent["resource"].get("deployment.environment.name") == "quillmere-brands"
+        assert agent["attributes"].get("langfuse.environment") == "quillmere-brands"
+    finally:
+        running.stop()
+        tools.stop()
+        collector.stop()
+
+
+def test_tool_call_ids_are_traced(tmp_path: Path) -> None:
+    from guard.tests.test_tracing import Collector, _wait_spans
+
+    collector = Collector()
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path, extra={
+            "LANGFUSE_SECRET_KEY": LANGFUSE_SECRET,
+            "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
+        call_id = "call-trace-id-1"
+        script = _write_script(tmp_path, [
+            {"toolCalls": [{"id": call_id, "name": "item_lookup", "arguments": proxy_helpers.read_args()}]},
+            {"text": "No change needed."},
+        ])
+        _parse_output(_run_agent(
+            env_file, proxy.url, tmp_path / "s.sqlite", "rev-call-id", script,
+            settings_path=_agent_tracing_settings(tmp_path, collector.url),
+        ))
+        spans = _wait_spans(collector, 2, timeout=10)
+        model = next(span for span in spans if span["name"] == "call-model" and call_id in str(
+            span["attributes"].get("langfuse.observation.output", "")))
+        output = str(model["attributes"].get("langfuse.observation.output", ""))
+        assert call_id in output
+        tool = next(span for span in spans if span["name"] == "item_lookup")
+        assert tool["attributes"].get("langfuse.observation.metadata.tool_call_id") == call_id
     finally:
         proxy.running.stop()
         tools.stop()

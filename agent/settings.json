@@ -18,6 +18,7 @@
   },
   "tracing": {
     "endpoint": "https://cloud.langfuse.com/api/public/otel/v1/traces",
-    "sendText": true
+    "sendText": true,
+    "environment": "quillmere-brands"
   }
 }
