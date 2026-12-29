@@ -78,6 +78,11 @@ class ThreadApp:
         self.sock.close()
 
 
+def _no_param_schema(tool_name: str) -> None:
+    # Same as the guard: the library must not run the list handler before a call, so only real list requests count.
+    return None
+
+
 class CountingTools:
     """An MCP tool server with no names or behaviour from the reference agent."""
 
@@ -88,7 +93,8 @@ class CountingTools:
         self.levels: dict[tuple, dict] = {}  # what the last set_buffer of each item and site wrote
         self.lock = threading.Lock()
         self.app_server: ThreadApp | None = None
-        server = Server("counting-tools", on_list_tools=self._list, on_call_tool=self._call)
+        server = Server("counting-tools", get_tool_input_schema=_no_param_schema,
+                        on_list_tools=self._list, on_call_tool=self._call)
         self.app = server.streamable_http_app(stateless_http=True)
 
     def start(self) -> "CountingTools":

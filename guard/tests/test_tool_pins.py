@@ -278,6 +278,8 @@ def test_an_unmapped_tool_makes_no_list_request_and_a_mapped_one_makes_one(tmp_p
     try:
         unmapped = asyncio.run(proxy_helpers.call(proxy.url, "hidden_lookup", {}))
         assert proxy_helpers.status(unmapped) == "blocked" and tools.listings == 0
+        with_arguments = asyncio.run(proxy_helpers.call(proxy.url, "hidden_lookup", {"sku": "x"}))
+        assert proxy_helpers.status(with_arguments) == "blocked" and tools.listings == 0
         read = asyncio.run(proxy_helpers.call(proxy.url, "item_lookup", proxy_helpers.read_args()))
         assert proxy_helpers.status(read) == "allowed" and tools.listings == 1
     finally:

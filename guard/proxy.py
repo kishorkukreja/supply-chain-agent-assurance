@@ -68,6 +68,13 @@ class Agent:
     mapping: Any = None
 
 
+# Without this, the library runs our tools/list handler (so asks the tool server) before every call that has
+# arguments, to check Mcp-Param-* headers, even for a tool the agent may not use. The guard judges the arguments only,
+# and it neither reads nor forwards Mcp-Param-* headers.
+def _no_param_schema(tool_name: str) -> None:
+    return None
+
+
 class GuardProxy:
     def __init__(self, context: GuardContext, agents: list[Agent], upstream: Upstream,
                  tracing: GuardTracing | None = None):
@@ -81,7 +88,7 @@ class GuardProxy:
 
     def app(self) -> Any:
         server = Server(
-            "supply-chain-guard", version="0.1",
+            "supply-chain-guard", version="0.1", get_tool_input_schema=_no_param_schema,
             on_list_tools=self._list_tools, on_call_tool=self._call_tool,
         )
         return _auth_wrapper(server.streamable_http_app(stateless_http=True), self.agents)

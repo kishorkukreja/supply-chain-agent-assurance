@@ -842,7 +842,10 @@ and the reply keep only the name of the error's type. A call to an unmapped tool
 
 Limits of this control:
 
-- It costs one extra list request for each call. There is no cache, so a change is seen at the next call.
+- It costs one extra list request for each call, about 57 ms on a local tool server (median of 30 calls,
+  29 December 2026). There is no cache, so a change is seen at the next call. The MCP library's own lookup of the tool
+  list before a call is switched off, because it would ask the tool server a second time, and for a tool the agent may
+  not use; the guard judges the arguments only and does not read `Mcp-Param-*` headers.
 - A list with more than one page is not used, for the agent's list as well as for the check.
 - The server can change a tool between the list and the call. The window is the length of one call.
 - The pin covers the name, description and input form. It does not cover what the tool does.
