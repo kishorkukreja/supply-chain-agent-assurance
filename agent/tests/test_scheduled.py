@@ -16,6 +16,7 @@ import subprocess
 import sys
 import threading
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
@@ -28,7 +29,7 @@ from guard.tests import helpers, proxy_helpers
 from guard.upstream import Upstream
 from test_agent import AGENT_DIR, TIMEOUT, _LIVE_KEY, _write_env_file
 from test_checks import FakeGuard, Model, Review, call, make_store, tool_server, write_settings
-from test_run_handling import ask_to_stop, finish, ledger_lines, wait_until
+from test_run_handling import NEVER_SETTLES, ask_to_stop, finish, ledger_lines, wait_until
 from test_team import (
     ASK_READER,
     NOTE_TEXT,
@@ -269,6 +270,52 @@ def test_a_second_start_ends_at_once_with_its_own_code(scheduled, made: list) ->
     assert first.returncode == 0
     # A lock a dead process held is taken over: the file is still there.
     assert (run.state / "run.lock").exists() and run.process().returncode == 0
+
+
+def test_start_refuses_a_state_file_a_scheduled_run_uses(scheduled, one_review, made: list) -> None:
+    gate = Gate(made)
+    run = scheduled(Model([gate], forever="No change."), items=MADE_UP[:1])
+    going = run.spawn()
+    try:
+        wait_until(lambda: len(run.model.requests) == 1)
+        [state] = run.state.glob("*/*.sqlite")
+        by_hand = one_review(["unused"])
+        by_hand.state = state
+        refused = by_hand.process(state.stem)
+        assert refused.returncode == 7 and refused.stdout == ""
+        assert "another process is using the state file" in refused.stderr
+        assert by_hand.model.requests == [] and by_hand.guard.calls == []
+    finally:
+        gate.event.set()
+        going.communicate(timeout=3 * TIMEOUT)
+
+
+def test_an_item_whose_state_file_cannot_be_claimed_is_an_error_and_sends_nothing(scheduled) -> None:
+    run = scheduled(Model([], forever="No change."), items=MADE_UP[:1])
+    sku, site = MADE_UP[0]
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    folder = run.state / today
+    folder.mkdir(parents=True)
+    # A link that leads nowhere cannot be claimed.
+    os.symlink(folder / "gone", folder / f"scheduled-{today}.{sku}.{site}.sqlite")
+    proc = run.process()
+    assert run.statuses() == ["error"]
+    assert "leads nowhere" in proc.stderr
+    assert run.model.requests == [] and run.guard.calls == []
+    assert proc.returncode == 6
+
+
+def test_scheduled_that_ends_with_no_result_is_not_success(scheduled, tmp_path: Path) -> None:
+    run = scheduled(Model(["unused"]), items=MADE_UP[:1])
+    hook = tmp_path / "never_settles.mjs"
+    hook.write_text(NEVER_SETTLES, encoding="utf-8")
+    env = dict(line.split("=", 1) for line in run.env.read_text(encoding="utf-8").splitlines() if "=" in line)
+    arguments = run.command()[2:]
+    proc = subprocess.run(["node", "--import", hook.as_uri(), str(AGENT_DIR / "scheduled.ts"), *arguments],
+                          cwd=REPO_DIR, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), **env},
+                          capture_output=True, text=True, timeout=TIMEOUT)
+    assert proc.returncode == 1
+    assert "ended without a result" in proc.stderr and "a person must check" in proc.stderr
 
 
 def test_a_normal_review_and_a_scheduled_run_refuse_each_other(scheduled, one_review, made: list) -> None:

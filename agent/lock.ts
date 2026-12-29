@@ -1,7 +1,7 @@
 // File locks through flock(1). The kernel drops a lock when its process dies, so there is no file to clean up.
 import { spawnSync } from "node:child_process";
-import { closeSync, mkdirSync, openSync } from "node:fs";
-import { dirname } from "node:path";
+import { closeSync, lstatSync, mkdirSync, openSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, join } from "node:path";
 
 /** Many may hold a lock "shared" at once. "alone" means no one else holds it in either way. */
 export type LockMode = "shared" | "alone";
@@ -31,4 +31,47 @@ export function takeLock(path: string, mode: LockMode): boolean {
     return false;
   }
   throw new Error(`the lock at ${path} cannot be taken: flock failed`);
+}
+
+/**
+ * The name a state file goes by, whatever link it was reached through: the real path of the file, or, when there is
+ * none yet, the real path of its folder plus its name. The database, its -wal file, its lock and its stop file all
+ * belong to this one name. Throws when the file is a link that leads nowhere.
+ */
+export function realStatePath(statePath: string): string {
+  try {
+    lstatSync(statePath);
+  } catch {
+    return join(realpathSync(dirname(statePath)), basename(statePath));
+  }
+  try {
+    return realpathSync(statePath);
+  } catch {
+    throw new Error(`${statePath} is a link that leads nowhere`);
+  }
+}
+
+/** What taking a state file came to. "refused" means the file cannot be used, "in use" that another process has it. */
+export type StateClaim =
+  | { kind: "taken"; path: string }
+  | { kind: "refused"; why: string }
+  | { kind: "in_use"; path: string };
+
+/**
+ * Takes a state file for this process until it ends. Two processes can reach one file by two names, and a lock on
+ * each name would not stop them, so the lock is on the real path, and a file with a second hard link is refused.
+ */
+export function claimStateFile(statePath: string): StateClaim {
+  let path: string;
+  try {
+    mkdirSync(dirname(statePath), { recursive: true });
+    path = realStatePath(statePath);
+    const links = statSync(path, { throwIfNoEntry: false })?.nlink ?? 1;
+    if (links > 1) {
+      return { kind: "refused", why: `${path} has more than one hard link, so another name could reach it` };
+    }
+  } catch (err) {
+    return { kind: "refused", why: err instanceof Error ? err.message : String(err) };
+  }
+  return takeLock(`${path}.lock`, "alone") ? { kind: "taken", path } : { kind: "in_use", path };
 }

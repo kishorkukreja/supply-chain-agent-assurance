@@ -5,7 +5,8 @@ import { existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync 
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { SpendLedger } from "./ledger.ts";
-import { ledgerLockPath, takeLock } from "./lock.ts";
+import { watchForSilentEnd } from "./ending.ts";
+import { claimStateFile, ledgerLockPath, takeLock } from "./lock.ts";
 import { runReview } from "./review.ts";
 import type { ReviewConfig, ReviewResult } from "./review.ts";
 import { RunControl, stopFilePath } from "./run_control.ts";
@@ -170,13 +171,20 @@ async function reviewItem(run: Run, record: ItemRecord, attempt: number): Promis
   let status: Status = "error";
   let holdId: number | null = null;
   try {
+    // Held until the process ends, so a review started by hand cannot open this file meanwhile.
+    const claim = claimStateFile(join(run.folder, `${id}.sqlite`));
+    if (claim.kind !== "taken") {
+      throw new Error(
+        claim.kind === "refused" ? `the state file cannot be used: ${claim.why}` : `another process is using the state file ${claim.path}`,
+      );
+    }
     const config: ReviewConfig = {
       ...run.reviewConfig({
         guardUrl: run.guardUrl,
         sku: record.sku,
         site: record.site,
         requestText: run.request,
-        statePath: join(run.folder, `${id}.sqlite`),
+        statePath: claim.path,
         reviewId: id,
       }),
       stop: run.stop,
@@ -257,6 +265,8 @@ function refuse(code: number, why: string): never {
   process.exit(code);
 }
 
+const reported = watchForSilentEnd("the scheduled run");
+
 async function main(): Promise<void> {
   checkEnvironment();
 
@@ -317,11 +327,13 @@ async function main(): Promise<void> {
   if (!clean) {
     process.exitCode = EXIT.notAllReviewed;
   }
+  reported();
 }
 
 main().catch(async (err) => {
   const message = err instanceof Error ? err.message : String(err);
   process.stderr.write(`${redactSecrets(message, ...knownSecrets())}\n`);
+  reported();
   await flushActiveTracing();
   process.exit(EXIT.error);
 });

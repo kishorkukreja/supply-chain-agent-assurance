@@ -297,6 +297,47 @@ def test_a_resume_after_a_kill_gets_the_lock(review) -> None:
     assert one.run()["status"] == "no_change_proposed"
 
 
+@pytest.mark.parametrize("kind", ["symlink", "hardlink"])
+def test_second_process_through_a_link_is_refused(review, kind: str) -> None:
+    one = review([READ, "Done."])
+    one.guard.delays["get_policy"] = [15]
+    proc = spawn(one)
+    try:
+        wait_until(lambda: one.guard.calls != [])
+        link = one.state.with_name("link.sqlite")
+        (os.symlink if kind == "symlink" else os.link)(one.state, link)
+        one.state = link
+        refused = one.process("rev-1")
+        assert refused.returncode == 7
+        assert refused.stdout == ""
+        assert one.guard.names() == ["get_policy"]
+    finally:
+        proc.kill()
+        proc.wait(timeout=TIMEOUT)
+
+
+def test_a_link_that_leads_nowhere_is_refused_before_anything_is_created(review) -> None:
+    one = review(["unused"])
+    target = one.state.with_name("nowhere.sqlite")
+    os.symlink(target, one.state)
+    proc = one.process()
+    assert proc.returncode == 7
+    assert "cannot be used" in proc.stderr and "leads nowhere" in proc.stderr
+    assert not target.exists()
+    assert one.model.requests == [] and one.guard.calls == []
+
+
+def test_a_stop_through_a_symlink_reaches_the_run(review) -> None:
+    one = review([READ, "unused"])
+    one.guard.delays["get_policy"] = [60]
+    proc = spawn(one)
+    wait_until(lambda: one.guard.calls != [])
+    link = one.state.with_name("link.sqlite")
+    os.symlink(one.state, link)
+    assert ask_to_stop(link).returncode == 0
+    assert finish(proc)["status"] == "stopped"
+
+
 NEVER_SETTLES = """import { registerHooks } from "node:module";
 registerHooks({
   load(url, context, next) {

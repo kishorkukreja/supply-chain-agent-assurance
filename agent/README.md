@@ -180,7 +180,7 @@ By hand, with the guard proxy running:
 Also `--settings`, `--items`, `--state-dir` (default `agent/state/scheduled`) and `--script`.
 
 - Each item gets its own review ID (`scheduled-<date>.<sku>.<site>`) and state file, under the UTC day the run started.
-- **One at a time.** A second start while one runs ends at once. Every normal review holds a shared `flock` on `<spendLedger>.lock` and the scheduled run needs it alone, so the run refuses to start beside a normal review, and a normal review refuses to start during a run. Normal reviews still run beside each other. The kernel drops a lock when its process dies.
+- **One at a time.** A second start while one runs ends at once. Each item's state file is locked for the rest of the process, so `start.ts` refuses it too. Every normal review holds a shared `flock` on `<spendLedger>.lock` and the scheduled run needs it alone, so the run refuses to start beside a normal review, and a normal review refuses to start during a run. Normal reviews still run beside each other. The kernel drops a lock when its process dies.
 - **It takes no new item** when the daily cap is reached, when a stop is asked for, or after `maxFailuresInARow` (2) reviews in a row fail.
 - **Stop** the whole run, with the review that is running: `node agent/stop.ts --state agent/state/scheduled/run.lock`, SIGTERM or SIGINT.
 - **Rerun** on the same UTC day: a finished item is not reviewed again. A review that was killed is resumed from its state file, so it never sends a second proposal. An item that sent nothing and ended as `stopped`, `daily_cost_limit`, `time_limit` or `provider_error` gets a new review, with `.2` and so on at the end of its ID. So does a resumed review that can only report that it was cut off.
@@ -189,12 +189,12 @@ Also `--settings`, `--items`, `--state-dir` (default `agent/state/scheduled`) an
 | Exit code | Meaning |
 |---|---|
 | 0 | Every item was reviewed, none failed |
-| 1 | It could not run: bad settings, list or summary file, a missing token, or a crash |
+| 1 | It could not run: bad settings, list or summary file, a missing token, or a crash. Also when the run ends with no result written |
 | 3 | No daily cost cap |
 | 4 | A scheduled run is already running |
 | 5 | Another review is using the spend ledger (a normal review ends with this code during a scheduled run) |
 | 6 | The run ended early, or an item failed or is unfinished |
-| 7 | (`start.ts` only) Another process is using the state file |
+| 7 | (`start.ts` only) Another process is using the state file, or the state file cannot be used (a link that leads nowhere, or a second hard link) |
 
 ### Through a review
 
@@ -236,7 +236,9 @@ Run the exact same command again with the same `--state` SQLite file and `--revi
 - Any non-read-only tool (including proposals and tools without `readOnlyHint === true`) is never marked `replay: "safe"` and is never rerun after a crash. An interrupted proposal ends as `outcome_unknown`.
 - Saved turn count, saved usage (cost), the start time, the version record, the reason a review ended and the proposal-started flag all survive restarts.
 
-Only one process may use a state file. `start.ts` takes an exclusive `flock` on `<state>.lock` before it opens the state file. If another process holds it, the second one writes a line to stderr, prints nothing on stdout and exits with code 7, without creating or opening the state file. The kernel drops the lock when a process dies, so a killed review leaves no stale lock and the same command resumes it. If a review ends with nothing printed and nothing running, `start.ts` says on stderr that a person must check whether a change was sent, and exits 1.
+Only one process may use a state file, whatever name it is reached by. `start.ts` and `scheduled.ts` turn the state path into its real path (through symlinks), refuse a link that leads nowhere and a state file with more than one hard link, and take an exclusive `flock` on `<real path>.lock` before the state file is opened. The review then works on the real path, so the database, its `-wal` file and its stop file all go by one name, and `stop.ts --state <path>` through a link reaches the run. If the file cannot be used, or another process holds the lock, `start.ts` writes a line to stderr (the two cases say different things), prints nothing on stdout and exits with code 7, without creating or opening the state file. In a scheduled run an item whose state file cannot be taken ends as `error`, and nothing is sent for it. The kernel drops the lock when a process dies, so a killed review leaves no stale lock and the same command resumes it.
+
+A run that ends with no result written, nothing printed and nothing running, is not a success. `start.ts` says on stderr that a person must check whether a change was sent, and exits 1. `scheduled.ts` does the same for the whole run. A normal end and an end through an error stay quiet and keep their exit codes.
 
 ## What it cannot do
 
