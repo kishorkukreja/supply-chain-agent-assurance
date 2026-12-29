@@ -398,6 +398,10 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   verifier, notes between reviews and a scheduled run.
 - **Claude Sonnet builds, as subagents of the thread that plans.** This replaces the 28 Dec rule of no Claude subagents.
   Opus plans and checks, and whoever wrote the code still doesn't check it.
+- **Three more limits on safety stock changes.** Once the cuts in a planning month pass 20,000 of stock value, further
+  cuts wait for a person (case 14). A second change to the same item and site within 7 days waits for a person, also
+  across a month end (case 15). An agent may have at most 20 requests waiting for a person (case 19). Kish chose to add
+  all three (relayed by Command Centre, own words not seen); the numbers 20,000, 7 and 20 are Claude's suggestion.
 - **The day 8 branches may be pushed to GitHub before their tests have run,** so that the tests can run in a cloud
   container while the build machine is overloaded. Never to `main` without a yes. Kish first said to push only after
   the tests pass, and changed it later the same day.
@@ -422,13 +426,19 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   and its kind is supplier, demand, stock or decision.
 - **A demand read must cover at least 28 days to count.** Any number of days counted before. The number 28 is Claude's
   choice and Kish has not confirmed it. It is one setting, `demand_read.min_days`.
+- The verifier is told what the planner asked for, marked as the request and not as evidence. It must still object when
+  the data or the reason is wrong. This answers the question the first live run left open. Kish has not confirmed it.
+- **How the guard closes five of the attacks that got through.** A read is blocked unless its item and site are in the
+  guard's planning data (case 20). Only reviewed fields of a tool's reply reach the agent, and errors have fixed words
+  (case 4). A tool whose description or input form changed after review is hidden (case 9). After a change, the guard
+  reads the level back, and a mismatch goes to a person (case 11). A reason with no number that matches the guard's
+  data waits for a person (case 17).
 - A review may take 15 minutes. 3 broken tool calls in a row end it. A model call or a read is retried at most twice.
 - With no daily cap set, a cost that can't be written to the ledger only gives a warning. With a cap set, it ends the
   review.
 
 **Open**
 
-- Should the verifier be told what the planner asked for? Without it, it can object to any requested change of cover days.
 - Should an item reviewer's demand read count for the orchestrator? Kish decided no on day 8. In the first live run this
   means every change that rests on the reviewer's reading waits for a person.
 - Is 28 days the right minimum for a demand read?

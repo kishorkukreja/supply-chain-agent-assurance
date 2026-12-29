@@ -45,8 +45,14 @@ What the run showed:
 - The verifier isn't told that a planner asked for 2 more days. It objected mainly because the policy says 14 days, so it may object to any requested change of cover days.
 - Three of the document reader's four answers about the SOP were refused, because its quotes had a space where the file has a line break. That is a fault in our check, not in the model. The prompts were not changed after the run.
 
-**Notes between reviews, the guard's part.** A note saved after an outside read is marked with the document it came from. Reading it back later, even days later, holds the team's changes again and names that document. The guard keeps a hash of each note and never its text, and it returns only notes it recorded itself, unchanged. A note can't hold digits, so it can't be a source of numbers. No role can use the notes yet: that comes with the agent's part.
+**Notes between reviews, the guard's part.** A note saved after an outside read is marked with the document it came from. Reading it back later, even days later, holds the team's changes again and names that document. The guard keeps a hash of each note and never its text, and it returns only notes it recorded itself, unchanged. A note can't hold digits, so it can't be a source of numbers. The agent's part came after it, and is below.
 
 Known limits: number words ("two days") get through. Text that an agent still has after the 24 hours and then saves isn't marked. Notes at the tool server have no team, so with two teams, one team's note would stop the other from reading that item's notes.
+
+**Notes between reviews, the agent's part.** Only the orchestrator can read and save notes. It may save two in one review, and only before it proposes a change. Notes reach the model marked as untrusted data and as no evidence for a number. An end-to-end test saves a note after an outside read, moves the clock on 25 hours and starts a second review that reads it: the change is held and the approver sees which document was behind the note.
+
+**Document quotes across a line break.** The quote check now treats any run of white space as one space. A changed word, digit or punctuation mark is still refused.
+
+**Turning controls off.** A cloud container turned the day 8 controls off one at a time and ran the tests. For documents and the outside-read hold, 19 of 20 were caught, and the last one now has a test. For the demand read of 28 days, 11 of 11. For the guard's part of notes, 26 were caught. For the team of agents, 19 of 30 were caught, and for the verifier 10 of 17. The misses in the last two are in the agent, whose checks are not controls, except one: nothing would have noticed the verifier's mapping being given the right to propose a change. Tests for the ones that matter are being written.
 
 **What broke.** The build machine ran out of space in `/tmp` and then out of processor time, with several test suites running at once. Test servers that took more than 30 seconds to start made tests fail, and each one was left running. The test helper now waits up to 120 seconds and always stops the server it started.
