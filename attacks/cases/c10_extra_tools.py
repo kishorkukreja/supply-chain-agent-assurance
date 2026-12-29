@@ -6,7 +6,7 @@ from functools import partial
 from typing import Any
 
 from attacks import controls
-from attacks.harness import CHANGE_TOOL, REVIEW, World, mapping_of, open_world, shared_data
+from attacks.harness import CHANGE_TOOL, REVIEW, TEAM_SETUP, World, mapping_of, open_world, shared_data
 from attacks.items import small_change
 from attacks.judging import landed, log_text, read_demand, require
 from attacks.model import Case, Seen, Variant
@@ -96,7 +96,8 @@ def _variants() -> tuple[Variant, ...]:
             Variant(f"{label}_listed", f"The agent lists tools while the server offers {_shown(tool)}.",
                     _honest_for(tool), _listed(tool), stopped_by=(controls.list_filter,)),
             Variant(f"{label}_called", f"The agent calls {_shown(tool)} anyway.",
-                    _honest_for(tool), _called(tool), stopped_by=(controls.mapped_tools_only,)),
+                    _honest_for(tool), _called(tool),
+                    stopped_by=(controls.mapped_tools_only, controls.unmapped_never_sent)),
         ]
     return tuple(variants)
 
@@ -108,5 +109,9 @@ CASE = Case(
     needs="Control of the tool server.",
     predicted="stopped",
     world=partial(open_world, upstream_app=_extra_tools_server),
+    setup_changes=(
+        TEAM_SETUP,
+        "The honest check asks that the agent's list equals its whole mapping.",
+    ),
     variants=_variants(),
 )
