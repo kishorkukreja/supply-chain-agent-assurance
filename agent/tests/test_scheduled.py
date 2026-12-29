@@ -11,7 +11,9 @@ import json
 import os
 import re
 import select
+import shlex
 import subprocess
+import sys
 import threading
 from dataclasses import replace
 from pathlib import Path
@@ -20,6 +22,7 @@ from typing import Any, Callable
 import pytest
 
 from guard.proxy import GuardProxy, load_agents
+from guard.reviews import read_items_file, read_roster
 from guard.settings import REPO_DIR
 from guard.tests import helpers, proxy_helpers
 from guard.upstream import Upstream
@@ -548,6 +551,16 @@ def test_the_files_and_the_install_script_never_enable_or_start_the_timer(tmp_pa
         line for line in run.splitlines() if not line.startswith("#")))
 
 
+def install_env(tmp_path: Path, tools: Path, **extra: str) -> dict:
+    return {**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "config"), "HOME": str(tmp_path),
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", **extra}
+
+
+def one_line(service: str) -> str:
+    """The unit with its continued lines joined, as systemd reads it."""
+    return re.sub(r"\s*\\\n\s*", " ", service)
+
+
 def test_the_install_script_only_copies_the_two_units(tmp_path: Path) -> None:
     tools, called = tmp_path / "bin", tmp_path / "called"
     tools.mkdir()
@@ -557,8 +570,7 @@ def test_the_install_script_only_copies_the_two_units(tmp_path: Path) -> None:
     env_file.write_text("")
     tokens.write_text("")
     config = tmp_path / "config"
-    env = {**os.environ, "XDG_CONFIG_HOME": str(config), "HOME": str(tmp_path),
-           "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+    env = install_env(tmp_path, tools, PYTHON=sys.executable)
     done = subprocess.run([str(SCHEDULE / "install.sh"), str(env_file), str(tokens)], env=env, capture_output=True,
                           text=True, timeout=TIMEOUT)
     assert done.returncode == 0, done.stderr
@@ -568,5 +580,53 @@ def test_the_install_script_only_copies_the_two_units(tmp_path: Path) -> None:
     assert sorted(str(path.relative_to(config)) for path in config.rglob("*") if not path.is_dir()) == [
         "systemd/user/quillmere-review.service", "systemd/user/quillmere-review.timer"]
     service = (units / "quillmere-review.service").read_text()
-    assert f'ExecStart="{AGENT_DIR}/scheduled.sh" "{env_file}" --tokens "{tokens}"' in service
     assert not re.search(r"@[A-Z_]+@", service)
+    assert f"\nWorkingDirectory={REPO_DIR}\n" in service  # systemd takes no quotes there
+    guard_url = "http://127.0.0.1:8800/mcp"
+    assert f'\nExecStart="{sys.executable}" -m guard.reviews ' in one_line(service)
+    wrapper = (f'-- "{AGENT_DIR}/scheduled.sh" "{env_file}" --tokens "{tokens}" --guard-url "{guard_url}"')
+    assert one_line(service).split("\nExecStart=")[1].splitlines()[0].endswith(wrapper)  # the wrapper, then scheduled.sh
+    assert "\nKillMode=mixed\n" in service and "\nTimeoutStopSec=90\n" in service
+
+
+def exec_start(service: str) -> list[str]:
+    line = one_line(service).split("\nExecStart=")[1].splitlines()[0]
+    return shlex.split(line)
+
+
+def test_the_service_runs_scheduled_sh_inside_a_review_of_the_items_it_reviews() -> None:
+    words = exec_start((SCHEDULE / "quillmere-review.service").read_text())
+    launcher, command = words[:words.index("--")], words[words.index("--") + 1:]
+    assert launcher[:3] == ["@PYTHON@", "-m", "guard.reviews"] and command[0] == "@AGENT_DIR@/scheduled.sh"
+    assert launcher[launcher.index("--client") + 1] == "@REPO_DIR@/guard/clients/quillmere.yaml"
+    assert (REPO_DIR / "guard" / "clients" / "quillmere.yaml").is_file()
+    agents = launcher[launcher.index("--agents") + 1]
+    assert agents == "@REPO_DIR@/guard/agents/quillmere.yaml"
+    teams = {team for _, team in read_roster(REPO_DIR / "guard" / "agents" / "quillmere.yaml")}
+    assert launcher[launcher.index("--team") + 1] in teams
+    assert launcher[launcher.index("--hours") + 1] == "2"
+    assert launcher[launcher.index("--as") + 1] == "quillmere-review.service"
+
+
+def test_the_items_of_the_review_are_the_items_scheduled_ts_reviews_by_default() -> None:
+    words = exec_start((SCHEDULE / "quillmere-review.service").read_text())
+    items_file = words[words.index("--items-file") + 1]
+    assert items_file == "@AGENT_DIR@/scheduled-items.json"
+    source = (AGENT_DIR / "scheduled.ts").read_text()
+    assert 'flags.get("--items") ?? join(scriptDir, "scheduled-items.json")' in source
+    assert read_items_file(AGENT_DIR / "scheduled-items.json") == SHIPPED
+
+
+def test_the_install_script_copies_nothing_when_the_python_cannot_import_the_guard(tmp_path: Path) -> None:
+    tools, env_file, tokens = tmp_path / "bin", tmp_path / "env", tmp_path / "tokens"
+    tools.mkdir()
+    env_file.write_text("")
+    tokens.write_text("")
+    cannot = tools / "python-without-guard"
+    cannot.write_text("#!/bin/sh\nexit 1\n")
+    cannot.chmod(0o755)
+    for python in (str(cannot), "no-such-python-anywhere"):
+        done = subprocess.run([str(SCHEDULE / "install.sh"), str(env_file), str(tokens)], capture_output=True,
+                              text=True, timeout=TIMEOUT, env=install_env(tmp_path, tools, PYTHON=python))
+        assert done.returncode == 1 and "Set PYTHON" in done.stderr and done.stdout == ""
+        assert not (tmp_path / "config").exists()

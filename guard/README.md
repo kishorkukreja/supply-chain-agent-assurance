@@ -418,6 +418,29 @@ A person or a launcher opens and closes a review with a command. No mapped tool 
 - `close` also works on a review past its time. Closing one that is already closed changes nothing, writes nothing and
   says so, because a launcher may close twice.
 - `list` shows the reviews that are not closed, and says which are past their time but not closed.
+- `run` opens a review, runs a command and closes that review when the command ends, whatever way it ends. It is for a
+  person at a terminal and for a timer:
+
+      python -m guard.reviews --client ... run --agents guard/agents/quillmere.yaml --team quillmere-review \
+          (--item SKU SITE ... | --items-file items.json) [--hours N] --as NAME -- <command> [args...]
+
+  Exactly one of `--item` and `--items-file` is needed. The file is JSON: an object with a non-empty `items` list of
+  objects that each have a text `sku` and `site`; other keys are ignored. It is read once, before the review opens. The
+  first `--` ends the options: everything after it is the command, and a missing command, or a `--` with any other
+  command, is an error. The order is: read everything, open the review, start the command, wait, close that review (and
+  no other), with the clock read again. If the review cannot be opened, the command never starts and the code is 1.
+  - The command is a child in its own process group, with the launcher's input, output and environment, and nothing
+    about the review. Every line the launcher prints goes to stderr, so the command's output can be parsed.
+  - SIGTERM, SIGINT and SIGHUP are passed on to the command once, and the launcher keeps waiting. It never kills the
+    command. A signal that comes before the command starts means the command is not started: the review is closed and
+    the code is 128 plus the signal.
+  - The code is the command's own, or 128 plus the signal that ended it. A command that is not found gives 127, one that
+    cannot be started gives 126. If the review cannot be closed, the launcher says which review stays open until when
+    and how to close it, and keeps the command's code unless that is 0, then it gives 1. A review that someone else
+    closed meanwhile is fine: the code is kept.
+  - When a review stays open: if the launcher itself is killed with SIGKILL, or the machine stops, nothing closes the
+    review. It stays open until it expires, at most 24 hours, or until `close`. Starting the run again needs a new
+    review. A run that lasts longer than `--hours` finds its later changes held, because the review has run out.
 - Each change is one transaction, and its audit line (`review_opened`, `review_closed`) is written before the commit.
   If the line cannot be written, nothing is committed. Times come from the client's clock, as in `approvals`.
 - A row that cannot be read exactly (wrong type, no pairs, a time without a zone, a review longer than 24 hours, a

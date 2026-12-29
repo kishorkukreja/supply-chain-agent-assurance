@@ -6,11 +6,14 @@
     open --agents FILE --team T --item SKU SITE [--item SKU SITE ...] [--hours N] --as NAME
     close ID --as NAME
     list                                       the reviews that are not closed, and the ones past their time
+    run --agents FILE --team T (--item SKU SITE ... | --items-file FILE) [--hours N] --as NAME -- COMMAND [ARGS...]
+                                               open a review, run COMMAND, close that review when it ends
 
 A person or a launcher opens and closes a review with this command. No mapped tool reaches it, so the agent cannot.
 The name given with --as is written down, not proven: whoever deploys the guard keeps the agent's account away from
-this command and from the files it uses. The rule review_scope reads the record: a safety stock change outside the
-open reviews of the agent's team waits for a person, and an unreadable record blocks it.
+this command and from the files it uses. `run` is for a person or a timer: it closes its own review whatever way the
+command ends, and passes the command's exit code on (guard/review_run.py). The rule review_scope reads the record: a
+safety stock change outside the open reviews of the agent's team waits for a person, and an unreadable record blocks it.
 
 A review lasts at most MAX_HOURS. Rows are never deleted or changed except to close them, so a past moment can be asked
 about. Every operation is one transaction, and its audit line is written before the commit: if the line cannot be
@@ -20,6 +23,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import sqlite3
 import sys
 from dataclasses import dataclass, replace
@@ -33,6 +37,7 @@ from guard.approvals import shown
 from guard.audit import AuditLog, entry
 from guard.change_record import ChangeRecord, Connection, RecordError, transaction, utc
 from guard.holds import same_name
+from guard.review_run import run_in_review
 from guard.settings import REPO_DIR, client_clock, load_settings
 
 VERSION_KEY = "reviews_schema_version"
@@ -269,6 +274,26 @@ def read_roster(path: Path) -> list[tuple[str, str]]:
     return roster
 
 
+def read_items_file(path: Path) -> list[tuple[str, str]]:
+    """(sku, site) of every item in a JSON file: an object with a non-empty "items" list. Other keys are ignored."""
+    name = shown(str(path))
+    try:
+        doc = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError) as err:
+        raise ReviewError(f"{name} cannot be read as JSON: {err}") from err
+    items = doc.get("items") if type(doc) is dict else None
+    if type(items) is not list or not items:
+        raise ReviewError(f"{name}: expected an object with a non-empty 'items' list")
+    pairs = []
+    for item in items:
+        if type(item) is not dict or not _text(item.get("sku")) or not _text(item.get("site")):
+            raise ReviewError(f"{name}: every item needs a sku and a site, each as non-blank text")
+        pairs.append((item["sku"], item["site"]))
+    if len(set(pairs)) != len(pairs):
+        raise ReviewError(f"{name}: the same item is listed twice")
+    return pairs
+
+
 # --- The command ----------------------------------------------------------------------------------------------------
 
 
@@ -298,9 +323,30 @@ def _parser() -> argparse.ArgumentParser:
     opening.add_argument("--hours", type=int, default=1, help=f"1 to {MAX_HOURS}")
     closing = commands.add_parser("close", help="close a review")
     closing.add_argument("id", type=int)
-    for command in (opening, closing):
+    running = commands.add_parser("run", help="open a review, run the command after --, close the review")
+    running.add_argument("--agents", required=True, help="the agents file: it names the teams and the agents")
+    running.add_argument("--team", required=True)
+    which = running.add_mutually_exclusive_group(required=True)
+    which.add_argument("--item", nargs=2, action="append", metavar=("SKU", "SITE"))
+    which.add_argument("--items-file", help='a JSON file with an "items" list of objects with "sku" and "site"')
+    running.add_argument("--hours", type=int, default=1, help=f"1 to {MAX_HOURS}")
+    for command in (opening, closing, running):
         command.add_argument("--as", dest="person", required=True, help="your name; it is written down, not proven")
     return parser
+
+
+def _parse(argv: Sequence[str]) -> argparse.Namespace:
+    """The options. For `run` only, everything after the first "--" is the command and is never read as options."""
+    argv = list(argv)
+    command = argv[argv.index("--") + 1:] if "--" in argv else None
+    options = _parser().parse_args(argv[:argv.index("--")] if "--" in argv else argv)
+    if options.command == "run":
+        if not command:
+            raise ValueError("run needs a command after -- (see --help)")
+        options.child = command
+    elif command is not None:
+        raise ValueError("-- is only for the run command (see --help)")
+    return options
 
 
 def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> list[str]:
@@ -330,9 +376,34 @@ def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> l
     return [f"review {review.id} was already closed at {when} by {who}; nothing changed"]
 
 
+def _launch(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> int:
+    """Everything is read first, then the review is opened, the command runs and the same review is closed."""
+    settings = load_settings(options.client)
+    path, now = settings.record_path, (client_clock(settings) if clock is None else clock)
+    roster = read_roster(options.agents)
+    pairs = read_items_file(options.items_file) if options.items_file else [tuple(pair) for pair in options.item]
+    audit = AuditLog.open(settings.audit_path, clock_offset_days=settings.clock_offset_days)
+
+    def open_it() -> Review:
+        return open_review(path, audit, roster, client=settings.client, team=options.team, pairs=pairs,
+                           hours=options.hours, person=options.person, now=now())
+
+    def close_it(review: Review) -> tuple[Review, bool]:
+        return close_review(path, audit, client=settings.client, review_id=review.id, person=options.person, now=now())
+
+    def how_to_close(review: Review) -> str:
+        return shlex.join(["python", "-m", "guard.reviews", "--client", str(options.client), "close", str(review.id),
+                           "--as", options.person])
+
+    return run_in_review(options.child, open_it, close_it, how_to_close)
+
+
 def main(argv: list[str] | None = None, clock: Callable[[], datetime] | None = None) -> int:
     try:
-        for line in _run(_parser().parse_args(argv), clock):
+        options = _parse(sys.argv[1:] if argv is None else argv)
+        if options.command == "run":
+            return _launch(options, clock)
+        for line in _run(options, clock):
             print(line)
     except Exception as err:  # a message, never a traceback
         print(f"error: {shown(str(err) or type(err).__name__)}", file=sys.stderr)

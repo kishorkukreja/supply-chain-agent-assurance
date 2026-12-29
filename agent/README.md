@@ -196,15 +196,29 @@ Also `--settings`, `--items`, `--state-dir` (default `agent/state/scheduled`) an
 | 6 | The run ended early, or an item failed or is unfinished |
 | 7 | (`start.ts` only) Another process is using the state file |
 
+### Through a review
+
+The guard holds a safety stock change that is outside an open review of the agent's team (see the guard's "Open reviews"). So a run needs a review first. The guard's launcher opens one, runs a command and closes that review when the command ends:
+
+```bash
+python -m guard.reviews --client guard/clients/quillmere.yaml run --agents guard/agents/quillmere.yaml \
+  --team quillmere-review --items-file agent/scheduled-items.json --hours 2 --as your-name \
+  -- ./agent/scheduled.sh path/to/env --tokens path/to/tokens.env --guard-url http://127.0.0.1:8800/mcp
+```
+
+For one review of chosen items, use `--item SKU SITE` (as often as needed) instead of `--items-file`, and any command after `--`, for example `./agent/run.sh`. The command's exit code is the launcher's. The launcher needs the guard's change record, so it runs on the same machine as the guard. If it is killed with SIGKILL, its review stays open until it expires; the guard's README says what to do.
+
+Guard, launcher and agent run as one OS user here. So this does not stop an agent process that has a shell from opening a review itself. Running the agent as a separate user, who cannot read the guard's files, does.
+
 ### The timer is off
 
 `schedule/` has a systemd user service and timer. The install script copies them and does not enable or start anything:
 
 ```bash
-./agent/schedule/install.sh path/to/env path/to/tokens.env [guard-url]
+PYTHON=path/to/python ./agent/schedule/install.sh path/to/env path/to/tokens.env [guard-url]
 ```
 
-It prints how to switch the timer on and off. Before switching it on, set `dailyCostInr` and pick the time: the one in the timer file is a placeholder. The guard proxy and tool server must be running; the service does not start them.
+The unit's `ExecStart` is the launcher above, from the repo folder, with `--hours 2` and `scheduled.sh` after the `--`. `PYTHON` is the python the guard runs with (default `python3`, made absolute but not resolved through symlinks, so a venv's python stays the venv's). The script checks that it can `import guard.reviews` from the repo folder, and copies nothing if it cannot. A stop signals the launcher, which passes it on to the agent, and then closes the guard's review. It prints how to switch the timer on and off. Before switching it on, set `dailyCostInr` and pick the time: the one in the timer file is a placeholder. The guard proxy and tool server must be running; the service does not start them.
 
 ## Compaction
 
