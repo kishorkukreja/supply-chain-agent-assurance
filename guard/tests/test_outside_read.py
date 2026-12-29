@@ -110,6 +110,14 @@ def test_the_label_names_the_documents_once_each_and_the_hours(tmp_path):
     assert [label["name"] for label in decision.labels] == [RULE, "small_value"]
 
 
+def test_no_group_appears_next_to_outside_document_read(tmp_path):
+    ctx = context(tmp_path, item(sku="SKU1", daily=[10.0] * 365, cost=10.0, level=10), clock=Clock(), documents=LIST)
+    read(ctx)
+    decision, tool = propose(ctx, 21)  # class B, move of 110, not to the floor, demand unchanged
+    assert_held(decision, tool)
+    assert [label["name"] for label in decision.labels] == [RULE, "no_group"]
+
+
 def test_a_change_that_breaks_a_limit_is_still_blocked(tmp_path):
     ctx = ctx_of(tmp_path)
     read(ctx)

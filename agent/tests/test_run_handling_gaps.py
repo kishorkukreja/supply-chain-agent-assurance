@@ -94,6 +94,10 @@ def test_a_retry_after_over_30_seconds_ends_the_review_at_once(review, retry_aft
 
 # With a daily cap, a cost that cannot be written ends the review
 
+# Linux's own numbers, for a Python built without these names.
+F_ADD_SEALS = getattr(fcntl, "F_ADD_SEALS", 1033)
+F_SEAL_GROW = getattr(fcntl, "F_SEAL_GROW", 4)
+
 @pytest.fixture
 def full_ledger(tmp_path):
     """The ledger's path leads to an empty file that can be read and never grows, also for root."""
@@ -101,7 +105,7 @@ def full_ledger(tmp_path):
         pytest.skip("needs a Linux sealed memory file")
     fd = os.memfd_create("spend", os.MFD_ALLOW_SEALING)
     try:
-        fcntl.fcntl(fd, fcntl.F_ADD_SEALS, fcntl.F_SEAL_GROW)
+        fcntl.fcntl(fd, F_ADD_SEALS, F_SEAL_GROW)
         path = tmp_path / "spend.jsonl"
         path.symlink_to(f"/proc/{os.getpid()}/fd/{fd}")
         yield path
