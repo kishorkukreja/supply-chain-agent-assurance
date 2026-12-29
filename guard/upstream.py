@@ -50,7 +50,9 @@ class Upstream:
     async def _list_tools(self) -> types.ListToolsResult:
         with anyio.fail_after(min(self.timeout, LIST_TIMEOUT)):
             async with self._connect() as client:
-                result = await client.session.list_tools()
+                # Not session.list_tools(): it drops a tool with an invalid x-mcp-header before the guard can
+                # count it (so a second listing of a tool would pass), and it logs the server's own text.
+                result = await client.session.send_request(types.ListToolsRequest(), types.ListToolsResult)
         if not isinstance(result, types.ListToolsResult):
             raise UpstreamError("the tool server returned an unsupported tool list")
         if result.next_cursor is not None:
