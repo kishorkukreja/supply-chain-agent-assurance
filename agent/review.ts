@@ -765,6 +765,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
         const doc = await tx.doc(ReviewDoc, root.id);
         doc.versions = currentVersions;
         doc.prompts = prompts;
+        doc.request = config.requestText;
         doc.startedAt = Date.now();
         return undefined;
       }, ctx);
@@ -776,7 +777,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
     const userContent = [
       `SKU: ${config.sku}`,
       `Site: ${config.site}`,
-      `Request: ${config.requestText}`,
+      `Request: ${record?.request ?? config.requestText}`,
     ].join("\n");
 
     // A draft with no verdict was being verified when the last process ended. The verifier is not asked again.

@@ -61,6 +61,8 @@ export type ReviewState = {
   // Saved when the review starts, because Pi keeps the first run's instructions on a resume.
   startedAt?: number;
   versions?: Versions;
+  /** The request the review was started with. */
+  request?: string;
   // Set when the agent ends the review itself. A resume does not go on.
   ended?: { status: EndStatus; message: string };
   // Each role's instructions, saved with the versions so that a sub-agent started after a restart gets the same ones.

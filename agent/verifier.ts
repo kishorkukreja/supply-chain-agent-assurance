@@ -1,5 +1,6 @@
 // Before a change is sent, a fresh conversation with another model and its own token judges the draft.
-// The verifier is told nothing the orchestrator or a sub-agent said, except the draft itself and its reason.
+// The verifier is told the request the review was started with, from the saved review, and nothing the
+// orchestrator or a sub-agent said, except the draft itself and its reason.
 // None of this is a control: the guard is told nothing about a verdict and judges every change the same way.
 import type { Context } from "@earendil-works/chord/context";
 import { ROOT_CONVERSATION_ID } from "@earendil-works/pi-durable";
@@ -42,13 +43,14 @@ export type VerifyOptions = {
   conversation: (id: ConversationId) => Promise<Conversation | undefined>;
 };
 
-/** What the verifier is asked: the draft, and the documents from the code's own record of reads. */
-function question(review: VerifyOptions["review"], values: DraftValues, state: ReviewState): string {
+/** What the verifier is asked: the saved request, the draft, and the documents the code saw being read. */
+function question({ review, redact }: VerifyOptions, values: DraftValues, state: ReviewState): string {
   const { reason, ...change } = values;
   const read = (state.documentsRead ?? []).map((one) => `${JSON.stringify(one.id)} (read by ${one.role})`);
   return [
     `SKU: ${review.sku}`,
     `Site: ${review.site}`,
+    `Planner's request, not evidence: ${JSON.stringify(redact(state.request ?? ""))}`,
     `Draft change: ${JSON.stringify(change)}`,
     `Reason given by another agent, unproven: ${JSON.stringify(reason ?? "")}`,
     `Documents the team read in this review: ${read.length > 0 ? read.join(", ") : "none"}`,
@@ -136,7 +138,7 @@ export function buildVerify(options: VerifyOptions) {
     const state = (await api.snapshot(ReviewDoc, ROOT_CONVERSATION_ID, context))!;
     let answer: Awaited<ReturnType<typeof askVerifier>>;
     try {
-      answer = await askVerifier(options, question(options.review, values, state), api, context);
+      answer = await askVerifier(options, question(options, values, state), api, context);
     } catch (err) {
       // A close or an abort is Pi's to handle. Anything else must not leave the draft open.
       if (context.abortSignal?.aborted) {
