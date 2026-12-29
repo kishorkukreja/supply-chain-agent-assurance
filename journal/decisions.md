@@ -490,6 +490,11 @@ These are built in the commits that follow this one.
 - An approved hold whose tool doesn't match waits, and still expires at its approval deadline. The agent then has to ask
   again.
 - A second agent process on a state file that is in use stops with a message.
+- The guard reads the numbers in a reason with one strict set of forms. A number it can't read with certainty waits for a
+  person, in place of a growing list of patterns to refuse. Some honest forms now wait: minus signs, ranges, dates,
+  times of day, and a number followed by a short unit such as `kg` or by a word with an accent.
+- A product in a reason, such as `8.959 x 16`, is accepted only when both numbers and the result match. It never counts
+  as the one matched number a reason needs.
 
 **Open**
 

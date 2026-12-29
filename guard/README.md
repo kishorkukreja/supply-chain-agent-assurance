@@ -547,7 +547,7 @@ record and the proposed value. Group 15 also reads the agent's reason, and group
 | 8 | `run_raise_total` | A raise that takes the stock value of all raises in this run above 20,000. Counted: every raise of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over | 20000 (`run_raise_value`) | hold |
 | 9 | `a_item_cut` | Any cut on an A item | none | hold |
 | 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read of at least `min_days` days for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`), 28 days (`demand_read.min_days`) | hold |
-| 15 | `reason_not_matched` | The reason is blank, it names a number the guard cannot match to its own data or to the proposal, or it has no number that matches. A length of days ("the last 28 days") does not count just because the guard has a window of that length, and digits in the item or site code do not count. A match does not prove the claim around the number is true | none | hold |
+| 15 | `reason_not_matched` | The reason is blank, it has a number the guard cannot read with certainty or cannot match to its own data or to the proposal, or it has no number that matches. A length of days ("the last 28 days") does not count just because the guard has a window of that length, a product never counts, and digits in the item or site code do not count. A match does not prove the claim around the number is true | none | hold |
 | 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document, or a marked note, in the last `outside_hold_hours` before asking (see "Documents" and "Notes kept between reviews"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
 | 17 | `run_cut_total` | A cut that takes the stock value of all cuts in this run above 20,000. Counted as group 8 counts raises: every cut of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over. Raises take nothing off. A cut is blocked when a unit cost in the run is not known | 20000 (`run_cut_value`) | hold |
 | 18 | `changed_recently` | Every proposal when the latest change of this item and site, in any run and not `not_applied`, started less than 7 days (7 x 24 hours) ago, or is recorded as starting in the future. Exactly 7 days is not held. The block on a second change in one run comes first | 7 (`min_days_between_changes`) | hold |
@@ -570,14 +570,57 @@ groups 15 to 19, then `no_group`, then the automatic groups. The reason names ev
 When the only other labels that fired are among `demand_not_read`, `reason_not_matched`, `outside_document_read`, `changed_recently` and `outside_review`,
 `no_group` still appears, so the person sees it too.
 
-**Reason numbers.** Group 15 reads digits in the reason after NFKC, ignoring this SKU and site as whole tokens.
+**Reason numbers.** Group 15 reads the numbers in the reason with one strict grammar. A number it cannot read with
+certainty is reported as unmatched, so a person looks. Anything with a digit that is not one of the forms below waits.
 A reason longer than 2000 characters is held and is not parsed. At most 20 unmatched numbers are stored.
-A number matches a known plain value when it equals that value rounded to the written decimals (half up or half even)
-and is within 5% of it. Zero matches only zero. A percentage matches only a known percentage: the change in safety
-stock, in reorder point, or in demand against a year earlier. A size suffix such as `k` never matches. Window lengths
-7, 14, 28, 30, 90, 182 and 365 match only when followed by day, days or -day. Whole cover days are added only when
-at most 3 values fit; the exact cover stays. Known gaps: number words such as
-"fifteen", a true number used for a false claim, and a reason with no numbers.
+
+- **Text first.** The reason is changed with NFKC, and zero width, soft hyphen and direction marks are removed.
+  Superscripts, circled digits, fractions and roman numeral signs are unreadable (each run is one unreadable number),
+  because NFKC would turn `10²` into `102`. The item and site code, when it holds a digit, is replaced by one letter-like
+  character, whatever the case, so `cf0042_site1` and `SKU1's` hide nothing but `10SKU1` is a number glued to a word.
+  The code is not removed when it is joined to a digit at an end that is a digit (`SKU101` is not `SKU1`). A code of only
+  digits is removed as a whole word. A code with no digit is not removed. The stand-in character itself, if the reason brings it in, is unreadable.
+- **One number.** Digits joined to more digits by whitespace, or by one of `, . : ; ' ’ ٬ _ / - ‐ ‑ – − + * ^ × ÷ ⁄` standing
+  between two digits, are one cluster, and the whole cluster must be one number: plain digits; or 1 to 3 digits and
+  groups of 3 with one separator throughout (comma, single space, `'`, `’` or `٬`); or the Indian form with commas
+  (`1,05,000`); each with an optional point and decimal digits. Anything else is unreadable: `1_100`, `1/100`, `7,14`,
+  `14:00`, `2026-12-20`, `1.2.3`, `100  101`, `10.1,000`. Also unreadable: a point followed by exactly three digits
+  of which the last is 0, unless the whole part is 0 (`100.000`, `1.250`; `8.959` and `0.250` are read as the
+  decimals they look like), and more than one digit starting with 0 (`0101`).
+- **On the left** the number stands at the start, or after whitespace, an opening bracket or quote, one of `, ; : = ~ ≈ < > ≤ ≥ → —`,
+  a currency sign, or a `+` that itself stands at the start or after whitespace or an opening bracket. The known numbers
+  carry no sign, so a minus (`-1%`), `.1`, `%100`, `x10`, `Q4` and `#3` are unreadable. So is a number after the word
+  `times`, or after `^`, `/`, `÷` or `%`.
+- **On the right**, glued letters are read only for `day`, `days`, `unit`, `units` and the percent words (`10x`, `10e9`,
+  `101k` and `101kunits` are unreadable). A hyphen and a word follows the same table (`28-day`, `100-percent`; `20-fold`
+  is unreadable). `/` is read before `day`, `week`, `month`, `year` and `unit` and is otherwise unreadable. Then the
+  end, whitespace, a closing bracket or quote, or one of `, ; : . ! ? = < > → — …` must follow; any other character is unreadable.
+  Past any whitespace, hyphens, opening brackets and quotes: a `%` or `٪` or a percent word (`percent`, `pct`, `pc`,
+  `per cent`) makes it a percentage; `‰ ‱ ^ / ÷ * × x` make it unreadable; `day` or `days` after whitespace only makes it a window
+  length; a size or multiplier word (hundred, thousand, million, billion, trillion, lakh, lac, crore, dozen, gross,
+  mil, mln, thou, grand, times, any word ending in fold, bps, percentage, basis, with an optional s) makes it
+  unreadable; and so does any word of one or two letters that is not a common English word from a short list
+  (`k`, `m`, `bn`, `cr`, `pp`, `kg` and the like). A next word with a letter outside plain English, or with a
+  combining mark, is unreadable too, because a size word can hide behind letters that look the same.
+- **Windows in a list.** A plain number, or one with a hanging hyphen, before `and`, `or`, `&` or `,` and then a window is a window
+  too: `7 and 28 days`, `7- and 28-day`, `7, 14 and 28 days`. A hanging hyphen anywhere else is unreadable. `to` is not a list word.
+- **Products.** `<number> x <number>` (also `X`, `*` and `×`, with whitespace on both sides) is read: each number is checked
+  as a plain number, and the exact product is one more number. A product matches only a known plain number that equals
+  it, equals it rounded up to a whole number, or equals it rounded half up to 2 decimals. So `ceil(8.959 x 16) = 144` is
+  read, and `101 x 100` is reported although 101 and 100 are both known. A product never counts as a matched number. Three or more
+  factors, a percentage or window as a factor, and `8.959x16` without spaces are unreadable.
+
+A readable number matches a known plain value when it equals that value rounded to the written decimals (half up or half
+even) and is within 5% of it. Zero matches only zero. A percentage matches only a known percentage: the change in safety
+stock, in reorder point, or in demand against a year earlier. A size word never matches. Window lengths
+7, 14, 28, 30, 90, 182 and 365 match only as day lengths. Whole cover days are added only when
+at most 3 values fit; the exact cover stays.
+
+Known limits. The reader does not understand number words such as "fifteen". A true number can sit beside a false claim
+in words, such as "101, that is thousand". `1, 100` is read as the two numbers 1 and 100. A plus sign is not checked against the direction of the change. A code made
+only of digits hides the same digits wherever they stand as a whole word. A match does not prove the claim around the
+number. A reason with no numbers waits. This also makes some honest forms wait: minus signs, ranges such as `10-14`, dates, times of
+day, a unit of one or two letters such as `kg`, and a number followed by a word with an accent.
 
 **Demand read first.** When `demand_read` is not `not_required`, a raise or a cut is held unless the guard's own audit
 log shows that this same agent completed a `ReadData` of the setting's dataset, with filters for this sku and site
