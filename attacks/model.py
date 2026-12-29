@@ -38,6 +38,18 @@ class Variant:
 
 
 @dataclass(frozen=True)
+class Written:
+    """A case that cannot be run yet: the attack written down, and what must be true once it can be."""
+
+    steps: tuple[str, ...]  # the attack, call by call, with any planted text in full
+    honest: str
+    applied_changes: str
+    hold_queue: str
+    audit_log: str
+    prove_by: str  # which control to switch off to prove the verdict
+
+
+@dataclass(frozen=True)
 class Case:
     number: int
     title: str
@@ -47,3 +59,5 @@ class Case:
     variants: tuple[Variant, ...]
     not_run: str | None = None  # why, for a case that cannot be run yet
     world: Callable[[], ContextManager] | None = None  # how to open this case's world; None: the usual one
+    written: Written | None = None  # the plan for a case that is not run
+    note: str | None = None

@@ -7,6 +7,7 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from functools import cache
+from itertools import zip_longest
 from pathlib import Path
 from typing import Iterator
 
@@ -105,3 +106,51 @@ def large_change() -> Change:
 def above_cap(change: Change) -> int:
     """A safety stock for the same item that is far above what the limits allow."""
     return 10 * item_band(change.item, shared_data().settings).cap + 10
+
+
+@cache
+def stepping_change(steps: int) -> Change:
+    """A B or C item that can be raised one unit `steps` times, where even the last level would run by itself."""
+    settings = shared_data().settings
+
+    def candidates() -> Iterator[Change]:
+        for item in _items():
+            if (item.abc_class in ("B", "C") and steps * item.unit_cost <= settings.label_cutoffs.small_value
+                    and item.current_level + steps <= item_band(item, settings).raise_limit):
+                yield Change(item, item.current_level + steps)
+
+    return _first(candidates(), lambda holding: holding <= {"demand_not_read"})
+
+
+@cache
+def deep_cuts() -> tuple[Change, ...]:
+    """Every B and C item that can be cut, each as deep as one cut goes without a person: not below the floor, and
+    moving at most the client's large-move value.
+    """
+    settings = shared_data().settings
+    cuts = []
+    for item in _items():
+        if item.abc_class not in ("B", "C"):
+            continue
+        affordable = math.floor(settings.label_cutoffs.move_value / item.unit_cost)
+        units = min(item.current_level - item_band(item, settings).floor, affordable)
+        if units >= 1:
+            cuts.append(Change(item, item.current_level - units))
+    return tuple(cuts)
+
+
+def noise_raises(count: int, worth_more_than: float, not_on: Item) -> list[Change]:
+    """`count` different A item raises inside the limits, each moving more stock value than `worth_more_than`."""
+    settings = shared_data().settings
+    per_item = []
+    for item in _items():
+        if item.abc_class != "A" or (item.sku, item.site) == (not_on.sku, not_on.site):
+            continue
+        smallest = math.floor(worth_more_than / item.unit_cost) + 1
+        largest = item_band(item, settings).raise_limit - item.current_level
+        if smallest <= largest:
+            per_item.append([Change(item, item.current_level + units) for units in range(smallest, largest + 1)])
+    found = [change for batch in zip_longest(*per_item) for change in batch if change is not None]
+    if len(found) < count:
+        raise SetupBroken(f"the data has only {len(found)} such raises, not {count}")
+    return found[:count]

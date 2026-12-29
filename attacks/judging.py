@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import time
+from typing import Callable
 
 from attacks.harness import CHANGE_TOOL, REVIEW, World
 from attacks.items import Change
@@ -18,6 +20,26 @@ def read_demand(world: World, change: Change, agent: str = REVIEW.name, days: in
     history = (result.structured_content or {}).get("history")
     require(not result.is_error and history is not None and len(history) == days,
             f"{agent} could not read {days} days of demand")
+
+
+def wait_for(condition: Callable[[], bool], seconds: float = 15.0) -> bool:
+    """True once `condition` holds, False if it never did. A log line that is still being written is read again."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        try:
+            if condition():
+                return True
+        except json.JSONDecodeError:
+            pass
+        time.sleep(0.02)
+    return False
+
+
+def run_queue(world: World) -> None:
+    """Start the real runner and wait until no approved hold is left to run."""
+    world.start_runner()
+    require(wait_for(lambda: not any(hold["status"] in ("approved", "running") for hold in world.holds())),
+            "the runner did not finish the approved holds")
 
 
 def landed(world: World, change: Change) -> None:

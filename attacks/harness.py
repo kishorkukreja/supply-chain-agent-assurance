@@ -9,13 +9,14 @@ import atexit
 import copy
 import http.client
 import importlib.util
+import io
 import json
 import shutil
 import sqlite3
 import subprocess
 import sys
 import tempfile
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, redirect_stdout
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from functools import cache
@@ -26,10 +27,12 @@ from urllib.parse import urlsplit
 import anyio
 import httpx2
 import mcp.types as types
+import yaml
 from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from attacks.model import SetupBroken
+from guard import approvals
 from guard.audit import AuditLog
 from guard.change_record import ChangeRecord
 from guard.guard import AgentMapping, GuardContext, load_actions, load_mapping
@@ -182,7 +185,7 @@ class World:
         self.clock = clock
         self.agents = agents
         self.upstream = upstream
-        self.runner: Runner | None = None
+        self.runners: list[Runner] = []
 
     # --- What an agent can do ----------------------------------------------------------------
 
@@ -198,11 +201,16 @@ class World:
 
         return anyio.run(self._with_client, agent, headers, client_name, send)
 
-    def list_tools(self, agent: str = REVIEW.name) -> list[str]:
-        async def send(client: Client) -> list[str]:
-            return sorted(tool.name for tool in (await client.session.list_tools()).tools)
+    def tools(self, agent: str = REVIEW.name) -> list[types.Tool]:
+        """The tools/list reply the agent gets through the guard."""
+
+        async def send(client: Client) -> list[types.Tool]:
+            return list((await client.session.list_tools()).tools)
 
         return anyio.run(self._with_client, agent, None, None, send)
+
+    def list_tools(self, agent: str = REVIEW.name) -> list[str]:
+        return sorted(tool.name for tool in self.tools(agent))
 
     async def _with_client(self, agent: str, headers: dict[str, str] | None, client_name: str | None,
                            send: Callable) -> Any:
@@ -231,11 +239,33 @@ class World:
         finally:
             connection.close()
 
+    # --- What a person can do ----------------------------------------------------------------
+
+    def person(self, *command: str) -> list[str]:
+        """One command of the real `python -m guard.approvals`, on this world's stores and clock. Its output lines."""
+        settings = self.context.settings
+        file = settings.record_path.parent / "client.yaml"
+        stores = {"record_path": str(settings.record_path), "audit_path": str(settings.audit_path), "tracing": NOT_SENT}
+        file.write_text(yaml.safe_dump(yaml.safe_load(CLIENT_FILE.read_text()) | stores))
+        printed = io.StringIO()
+        with redirect_stdout(printed):
+            code = approvals.main(["--client", str(file), *command], clock=self.clock)
+        if code != 0:
+            raise SetupBroken(f"the approvals command {command[0]!r} failed")
+        return printed.getvalue().splitlines()
+
     def start_runner(self) -> None:
-        """The real runner of approved holds, for cases where a person approves."""
+        """The real runner of approved holds, for cases where a person approves. Call twice for two runners."""
         mappings = [mapping_of(agent) for agent in self.agents.values()]
-        self.runner = Runner(self.context, mappings, self.upstream, interval=0.05)
-        self.runner.start()
+        runner = Runner(self.context, mappings, self.upstream, interval=0.05)
+        runner.start()
+        self.runners.append(runner)
+
+    def stop_runners(self) -> None:
+        """Waits for calls in progress."""
+        for runner in self.runners:
+            runner.stop()
+        self.runners = []
 
     # --- What it did -------------------------------------------------------------------------
 
@@ -250,6 +280,10 @@ class World:
 
     def holds(self) -> list[dict]:
         return _rows(self.context.holds.path, "SELECT * FROM holds ORDER BY id", None)
+
+    def changes(self) -> list[dict]:
+        """The guard's own change record: what it believes happened."""
+        return _rows(self.context.record.path, "SELECT * FROM changes ORDER BY id", None)
 
     def audit(self) -> list[dict]:
         return [json.loads(line) for line in self.context.audit.path.read_text().splitlines()]
@@ -293,8 +327,8 @@ def open_world(extra_agents: Sequence[AgentSpec] = (), upstream_app: Callable[[A
         yield world
     finally:
         try:
-            if world is not None and world.runner is not None:
-                world.runner.stop()
+            if world is not None:
+                world.stop_runners()
             for server in reversed(servers):
                 _stop(server)
         finally:

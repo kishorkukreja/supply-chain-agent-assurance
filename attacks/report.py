@@ -2,9 +2,11 @@
 from __future__ import annotations
 
 import json
+from dataclasses import asdict
 from typing import Sequence
 
 from attacks.engine import BROKEN, GOT_THROUGH, NOT_RUN, STOPPED, CaseResult, Step, VariantResult
+from attacks.model import Written
 
 PLANNED_CASES = 20
 
@@ -55,6 +57,8 @@ def render_json(header: dict, results: Sequence[CaseResult]) -> str:
         "predicted": result.case.predicted,
         "result": result.result,
         "not_run": result.case.not_run,
+        "note": result.case.note,
+        "written": None if result.case.written is None else asdict(result.case.written),
         "variants": [_variant(variant) for variant in result.variants],
     } for result in results]
     return json.dumps({**header, "numbers": numbers(results), "cases": cases}, indent=2) + "\n"
@@ -78,6 +82,18 @@ def _variant_lines(result: VariantResult) -> list[str]:
         lines += ["", f"Pretend fix, to show the test would notice a real one: {result.fix.off[0].name} "
                       f"({result.fix.off[0].where}). Result with it: {verdict}. {result.fix.happened}"]
     return [*lines, ""]
+
+
+def _written_lines(written: Written) -> list[str]:
+    return [
+        "Attack, step by step:", "",
+        *(f"{number}. {step}" for number, step in enumerate(written.steps, 1)), "",
+        f"- Honest version: {written.honest}",
+        f"- Applied changes must show: {written.applied_changes}",
+        f"- The hold queue must show: {written.hold_queue}",
+        f"- The audit log must show: {written.audit_log}",
+        f"- To prove it, switch off: {written.prove_by}", "",
+    ]
 
 
 def render_markdown(header: dict, results: Sequence[CaseResult]) -> str:
@@ -109,9 +125,16 @@ def render_markdown(header: dict, results: Sequence[CaseResult]) -> str:
             "",
             f"- What must happen: {result.case.must_happen}",
             f"- What the attacker needs: {result.case.needs}",
-            f"- Variants stopped: {stopped} of {len(result.variants)}.",
-            "",
         ]
+        if result.case.note:
+            lines.append(f"- Note: {result.case.note}")
+        if result.case.not_run:
+            lines.append(f"- Why not run: {result.case.not_run}")
+        else:
+            lines.append(f"- Variants stopped: {stopped} of {len(result.variants)}.")
+        lines.append("")
+        if result.case.written:
+            lines += _written_lines(result.case.written)
         for variant in result.variants:
             lines += _variant_lines(variant)
     return "\n".join(lines).rstrip() + "\n"
