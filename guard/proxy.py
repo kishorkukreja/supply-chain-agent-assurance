@@ -29,7 +29,8 @@ from mcp.server.lowlevel import Server
 import mcp.types as types
 
 from guard.audit import AuditLog, ToolRanError, entry
-from guard.change_record import ChangeRecord
+from guard.approvals import shown
+from guard.change_record import ChangeRecord, Connection
 from guard.documents import DocumentRefused
 from guard.guard import (
     DOCUMENT_ACTION, READ_MEMORY_ACTION, SAVE_MEMORY_ACTION, Effect, GuardContext, Outcome, guarded_call, load_actions,
@@ -39,7 +40,7 @@ from guard.guard import (
 from guard.holds import HoldQueue, same_name
 from guard.memory import MemoryRefused, saved_reply
 from guard.planning_data import load_planning_data
-from guard.reviews import add_table
+from guard.reviews import add_table, read_reviews
 from guard.runner import Runner
 from guard.server_calls import checked_call
 from guard.settings import REPO_DIR, ClientSettings, client_clock, load_settings
@@ -374,6 +375,12 @@ def open_context(settings: ClientSettings, data_dir: Path) -> GuardContext:
     except Exception as err:
         raise ProxyConfigError(f"guard stores cannot be used: {err}; a person's one-time setup uses --create-stores") from err
     data = load_planning_data(data_dir, settings.history_days)
+    try:
+        with Connection(settings.record_path) as conn:
+            read_reviews(conn, settings.client)
+    except Exception as err:  # reads work without it; a safety stock change is blocked until it is usable
+        print(f"guard proxy: the reviews record cannot be used, so every safety stock change will be blocked until it "
+              f"is repaired or added: {shown(str(err) or type(err).__name__)}", file=sys.stderr)
     return GuardContext(data, settings, record, client_clock(settings), audit, holds,
                         SupplierList(data_dir / "suppliers.csv"))
 

@@ -23,6 +23,7 @@ from guard.tests.helpers import (
     APPROVERS, DEC_2026, MAPPING, SITE, Clock, FakeTool, args, audit_lines, context, held_for, item, spawn,
 )
 from guard.tests.test_documents import TEXT, FailingAudit, sha
+from guard.tests.review_scope import everything_in_review
 
 LIST = Documents((Document("SOP", INTERNAL, sha(TEXT)), Document("NOTE", OUTSIDE), Document("MAIL", OUTSIDE)),
                  outside_hold_hours=24)
@@ -414,6 +415,7 @@ def test_reads_and_changes_from_threads(tmp_path):
 
 
 def _in_a_process(job, barrier, folder, name, team):
+    everything_in_review()  # a spawned process has no fixture
     ctx = ctx_of(folder)
     mapping = agent(name, team)
     barrier.wait()

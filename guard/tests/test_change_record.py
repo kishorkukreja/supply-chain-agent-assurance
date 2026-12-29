@@ -9,6 +9,7 @@ import pytest
 
 from guard.change_record import ChangeRecord, RecordError
 from guard.tests.helpers import DEC_2026, SITE, SKU, Clock, FakeTool, context, propose
+from guard.tests.review_scope import everything_in_review
 
 RUN = "2026-12"
 
@@ -228,6 +229,7 @@ def test_check_and_reservation_are_one_step(tmp_path, monkeypatch):
 
 
 def _child_propose(folder: str, barrier, out_file: str) -> None:
+    everything_in_review()  # a spawned process has no fixture
     ctx = context(Path(folder), record=ChangeRecord.open(Path(folder) / "changes.sqlite"))
 
     def tool(**kwargs):
@@ -258,6 +260,7 @@ def test_two_processes_at_once_run_the_tool_once(tmp_path):
 
 
 def _child_dies_inside_tool(folder: str) -> None:
+    everything_in_review()
     ctx = context(Path(folder), record=ChangeRecord.open(Path(folder) / "changes.sqlite"))
 
     def tool(**kwargs):

@@ -27,6 +27,7 @@ from guard.tests.message_helpers import LISTED, PINNED_TOOLS, PLANNER, Desk, mes
 from guard.tests.proxy_helpers import (
     AGENT_ENV, CountingTools, ProxyProcess, agents_file, env, load_test_mapping, mapping_file, settings_file,
 )
+from guard.tests.review_scope import open_real_reviews
 
 
 def a_item(level=10):
@@ -200,6 +201,7 @@ def approved_changes(tmp_path, skus):
     agents = agents_file(tmp_path, [{"token_env": AGENT_ENV, "mapping": str(mapping), "team": "made-up-team"}])
     settings = load_settings(client)
     create_stores(settings)
+    open_real_reviews(settings, ["made-up-team"], [(sku, "SITE1") for sku in skus])  # the proxy processes read it
     ctx = open_context(settings, data)
     writer = load_test_mapping(mapping)
     hold_ids = []

@@ -1,4 +1,5 @@
-"""Day 09: the record of open reviews. A person or a launcher opens and closes them; nothing reads the record yet."""
+"""Day 09: the record of open reviews. A person or a launcher opens and closes them. The rule that reads it is in
+test_outside_review.py."""
 import json
 import sqlite3
 from contextlib import closing
@@ -287,17 +288,13 @@ def test_open_at_needs_a_time_zone(world):
         open_at([], "team-a", datetime(2026, 12, 23))
 
 
-# --- Nothing uses the record yet -----------------------------------------------------------------------------------
+# --- Opening a review is not a read ---------------------------------------------------------------------------------
 
 
-def test_opening_a_review_changes_no_verdict_and_counts_as_no_read(tmp_path):
-    plain, with_review = context(tmp_path / "plain"), context(tmp_path / "with")
+def test_opening_a_review_counts_as_no_read(tmp_path):
+    with_review = context(tmp_path / "with")
     add_table(with_review.record.path)
-    review_world = SimpleNamespace(path=with_review.record.path, audit=with_review.audit)
-    opened(review_world, pairs=[(ITEM[0], ITEM[1])])
-    one, two = propose(plain, 101)[0], propose(with_review, 101)[0]
-    assert (one.outcome, one.reason, one.labels) == (two.outcome, two.reason, two.labels)
-
+    opened(SimpleNamespace(path=with_review.record.path, audit=with_review.audit), pairs=[(ITEM[0], ITEM[1])])
     line = json.loads(with_review.audit.path.read_text().splitlines()[0])
     assert line["event"] not in ("outcome", "decision", NOTE_READ_EVENT)
     assert _lines_reads(line, "test-client", "agent-one", "team-a") == set()

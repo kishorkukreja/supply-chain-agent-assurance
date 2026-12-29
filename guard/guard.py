@@ -25,6 +25,10 @@ or one that fits no group, is held in the same queue; the rest run. The change r
 the reserved run or the hold are read and written in one transaction. guarded_call never uses an approval: run_approved
 (guard/approved.py) does, once.
 
+Day 09: a safety stock change to an item and site that no open review of the agent's team covers waits for a person
+(`outside_review`, guard/reviews.py). The review record is read on the same connection, in the same transaction, as the
+change record.
+
 Day 08: a document is read only if it is on the client's reviewed list (guard/documents.py). The guard checks the
 text the tool returns before it passes it on, and an internal document must be exactly the reviewed text. After the
 agent or its team reads an outside one, every safety stock change waits for a person for the client's hours.
@@ -41,6 +45,7 @@ from __future__ import annotations
 
 import copy
 import re
+import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -52,7 +57,7 @@ import numpy as np
 import yaml
 
 from guard.audit import AuditError, AuditLog, ToolRanError, entry
-from guard.change_record import ChangeRecord, RecordError, RecordState, Verdict, read_state, start_change
+from guard.change_record import ChangeRecord, Connection, RecordError, RecordState, Verdict, read_state, start_change
 from guard.documents import INTERNAL, Document, DocumentRefused, check_text
 from guard.exact import exact_copy
 from guard.holds import Hold, HoldQueue, HoldRequest, QueueTransaction, same_name
@@ -74,6 +79,7 @@ from guard.memory import (
     MemoryRefused, NoteRecord, find, keep, kind_problem, note_hash, reply_records, text_problem as note_text_problem,
 )
 from guard.planning_data import Item, PlanningData
+from guard.reviews import Review, ReviewError, open_at, read_reviews
 from guard.replies import CheckedReply, ReadBackFailed, ReplyRefused, ShapeError, parse_shape
 from guard.reasons import (
     MAX_UNMATCHED, KnownNumbers, blank_reason, has_matched_number, known_for_change, too_long, unmatched_numbers, window_averages,
@@ -100,7 +106,7 @@ ACTIONS_WITH_LIMITS = ("ChangeSafetyStock",)
 SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "demand_cap", "formula_floor",
                       "shelf_life_cover_cap", "channel_space_cap", "data_age_limit", "one_change_per_run",
                       "linked_values_match", "approval_groups", "demand_read_first", "reason_numbers_match",
-                      "outside_document_read")
+                      "outside_document_read", "review_scope")
 MESSAGE_ACTION = "MessageSupplier"  # not limited: a person approves each one
 MESSAGE_PARAMS = ("supplier_id", "subject", "body")
 MESSAGE_RULES = ("allowed_for_agent", "supplier_on_list", "message_text", "always_requires_approval")
@@ -563,8 +569,9 @@ def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: Guard
     if not isinstance(proposal, Proposal):
         return decision
     try:
-        state = context.record.state(proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
-        return assess(context, proposal, state, decision, agent=mapping.agent, team=mapping.team)[0]
+        with Connection(context.record.path) as conn:  # one connection for the change record and the reviews
+            state = read_state(conn, proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
+            return assess(context, proposal, state, decision, agent=mapping.agent, team=mapping.team, conn=conn)[0]
     except Exception as err:
         return blocked(decision, _cannot_judge(err))
 
@@ -836,7 +843,7 @@ def _change(
         p = proposal
         replaced = queue.close_too_old(context.settings.client, trail.agent, decision.tool, trail.args)
         state = read_state(queue.conn, p.sku, p.site, p.run, context.data.level_as_of)
-        judged, current = assess(context, p, state, decision, agent=trail.agent, team=team)
+        judged, current = assess(context, p, state, decision, agent=trail.agent, team=team, conn=queue.conn)
         if judged.outcome is Outcome.HOLD:
             request = _request(context, judged, trail, {"current_level": current}, judged.measures["value_moved"])
             hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours,
@@ -853,6 +860,8 @@ def _change(
 
 
 def _cannot_judge(error: BaseException) -> str:
+    if isinstance(error, ReviewError):
+        return f"the reviews record cannot be read, so the change is blocked: {error}"
     if isinstance(error, RecordError):
         return f"the change record cannot be trusted, so the change is blocked: {error}"
     return f"the change could not be judged, so it is blocked: {type(error).__name__}: {error}"
@@ -1383,9 +1392,18 @@ def _linked_values_problem(
             f"({formulas})")
 
 
+def reviews_open_at(conn: sqlite3.Connection, client: str, team: str, at: datetime) -> list[Review]:
+    """The reviews of `team` that were open at `at`, read on `conn`, which is the change's own connection.
+
+    A missing table, a wrong version or any unreadable row raises ReviewError. The tests replace this one function
+    (guard/tests/review_scope.py).
+    """
+    return open_at(read_reviews(conn, client), team, at)
+
+
 def assess(
     context: GuardContext, p: Proposal, state: RecordState, decision: Decision, *, agent: str, team: str,
-    asked_at: datetime | None = None,
+    conn: sqlite3.Connection, asked_at: datetime | None = None,
 ) -> tuple[Decision, int | None]:
     """The verdict on a change against the change record, and the current level it was judged from.
 
@@ -1393,6 +1411,8 @@ def assess(
     every group it falls in. A hold label, or no group at all, holds it. The demand-read and outside-read lookups use the
     audit log, never anything the agent said. The reason check uses the stored reason text and the guard's own numbers.
     `asked_at` is None when the change is first judged, and the hold's created_at when an approval is checked again.
+    `conn` is the connection the change record was read on, in the same transaction: the reviews are read on it too, as
+    they stood at `asked_at`, so a review that closes at the same moment is either wholly before or wholly after.
     """
     verdict = _decide(p, state)
     if not verdict.allowed:
@@ -1417,6 +1437,7 @@ def assess(
         outside = _outside_documents_read(context, agent, team, asked_at, approved_at)
     except AuditError as err:
         return blocked(decision, f"the audit log cannot be read, so the change is blocked: {err}"), None
+    reviews = reviews_open_at(conn, context.settings.client, team, asked_at)
     facts = measure(
         abc_class=item.abc_class, unit_cost=item.unit_cost, current_level=current, new_value=p.new_value, floor=band.floor,
         protection_window=band.window, shelf_life_demand=band.shelf_life_demand,
@@ -1428,6 +1449,8 @@ def assess(
         min_days_between_changes=context.settings.min_days_between_changes,
         demand_read=demand_read, demand_read_hours=hours, demand_read_min_days=min_days,
         outside_documents=outside, outside_hold_hours=context.settings.documents.outside_hold_hours,
+        in_review=any((p.sku, p.site) in review.pairs for review in reviews),
+        open_reviews=tuple((review.id, tuple(review.pairs)) for review in reviews),
     )
     long_reason = too_long(p.reason)
     blank = False if long_reason else blank_reason(p.reason)

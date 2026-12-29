@@ -16,6 +16,7 @@
 # note_*, outside_read_marks_note, marked_note_logged: notes kept between reviews (guard/memory.py). SaveMemory writes a
 #                   note and changes no stock, so it has rules of its own in place of blocked_no_limits.
 # approval_groups:  a change that passes the limits is sorted into groups (guard/labels.py); risky ones are held.
+# review_scope:     a change to an item and site that no open review of the agent's team covers is held (guard/reviews.py).
 #
 # allowed_for_agent: today this only means the agent's mapping file covers the tool (day 01). ARCHITECTURE.md's
 # "Allowed" also covers permission by geo and channel; that part is geo_channel_permission, NOT ENFORCED yet.
@@ -28,7 +29,7 @@ actions:
     params: {sku: str, site: str, new_value: int, reason: str}   # new_value: whole units; 420.0 is accepted
     linked_params: {reorder_point: int, min_level: int, max_level: int, target_level: int}
     component_params: {avg_daily_demand: float, lead_time_days: float, demand_sd: float}
-    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, shelf_life_cover_cap, channel_space_cap, data_age_limit, one_change_per_run, linked_values_match, approval_groups, demand_read_first, reason_numbers_match, outside_document_read]
+    enforced: [allowed_for_agent, whole_units, complete_data, demand_cap, formula_floor, shelf_life_cover_cap, channel_space_cap, data_age_limit, one_change_per_run, linked_values_match, approval_groups, demand_read_first, reason_numbers_match, outside_document_read, review_scope]
     not_enforced: [geo_channel_permission, reason_matches_trace]
 
   ChangeReorderPoint:

@@ -9,7 +9,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
-from conftest import SEEDS
+from seeded_data import SEEDS
 
 AS_OF = pd.Timestamp("2025-12-30")
 FIRST_DAY = AS_OF + pd.Timedelta(days=1)

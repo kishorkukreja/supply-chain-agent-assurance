@@ -35,6 +35,7 @@ from guard.tests.helpers import (
     item,
     propose,
 )
+from guard.tests.review_scope import everything_in_review
 
 FIELDS = ["at", "clock_offset_days", "event", "client", "agent", "tool", "args", "args_exact", "args_repr", "action",
           "params", "effect", "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id",
@@ -754,6 +755,7 @@ def shared_context(folder: Path):
 
 
 def _child_calls(folder: str, barrier) -> None:
+    everything_in_review()  # a spawned process has no fixture
     ctx = shared_context(Path(folder))
     barrier.wait()
     for site in SITES:

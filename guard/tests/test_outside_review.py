@@ -1,0 +1,445 @@
+"""Day 09: a safety stock change to an item and site that no open review of the agent's team covers waits for a person.
+
+Every test here reads the real review record, through the real function (`real_reviews` below). What the other tests
+use instead is in review_scope.py.
+
+The default item is class B and cheap, and sold the same a year earlier, so a one unit raise to it is automatic.
+Whatever holds it here is `outside_review`.
+"""
+import inspect
+import re
+import sqlite3
+from dataclasses import replace
+from datetime import timedelta
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+import guard.guard
+from guard.approvals import approve, details
+from guard.approved import run_approved
+from guard.guard import Outcome, assess, check, guarded_call
+from guard.labels import measure
+from guard.proxy import create_stores, open_context
+from guard.reviews import add_table, close_review, open_review
+from guard.settings import load_settings
+from guard.tests import proxy_helpers
+from guard.tests.helpers import (
+    APPROVERS, DEC_2026, MAPPING, SITE, SKU, FakeTool, args, context, held_for, item, planning, propose,
+)
+from guard.tests.quillmere_world import REVIEW_MAPPING, open_world
+
+pytestmark = pytest.mark.real_reviews
+
+HOUR, MICRO = timedelta(hours=1), timedelta(microseconds=1)
+PLANNER = APPROVERS[0]
+TEAM = MAPPING.team
+ROSTER = [(MAPPING.agent, TEAM), ("other-agent", "team-b"), (REVIEW_MAPPING.agent, REVIEW_MAPPING.team)]
+ITEM = (SKU, SITE)
+FLAT = np.full(365, 10.0)
+NO_REVIEW = "no review is open for this team"
+OUTSIDE = "this item and site are outside the open reviews"
+
+
+@pytest.fixture
+def world(tmp_path):
+    """Three items: SKU1 and SKU2 at SITE1, and SKU1 at SITE2. The record has its reviews table and no review."""
+    ctx = context(tmp_path, item(), item(sku="SKU2"), item(site="SITE2"))
+    add_table(ctx.record.path)
+    return SimpleNamespace(ctx=ctx, path=ctx.record.path, folder=tmp_path)
+
+
+def opened(world, pairs, *, team=TEAM, hours=2, now=DEC_2026, client="test-client"):
+    return open_review(world.path, world.ctx.audit, ROSTER, client=client, team=team, pairs=pairs, hours=hours,
+                       person=PLANNER, now=now)
+
+
+def closed(world, review_id, now):
+    return close_review(world.path, world.ctx.audit, client="test-client", review_id=review_id, person=PLANNER, now=now)
+
+
+def count(world, table):
+    with sqlite3.connect(world.path) as conn:
+        return conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
+
+
+def status_of(world, hold_id=1):
+    with sqlite3.connect(world.path) as conn:
+        return conn.execute("SELECT status FROM holds WHERE id = ?", (hold_id,)).fetchone()[0]
+
+
+def label(decision, name="outside_review"):
+    [found] = [one for one in decision.labels if one["name"] == name]
+    return found
+
+
+def hold_of(ctx, hold_id=1):
+    with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
+        return queue.get(hold_id)
+
+
+# --- The rule -------------------------------------------------------------------------------------------------------
+
+
+def test_a_change_outside_the_review_is_held(world):
+    opened(world, [ITEM])
+    decision, tool = propose(world.ctx, 101, "SKU2")
+    assert decision.outcome is Outcome.HOLD and decision.hold_id == 1, decision.reason
+    assert held_for(decision) == ["outside_review"] and tool.calls == []
+    assert label(decision)["group"] == 19 and label(decision)["reason"] == OUTSIDE
+    assert label(decision)["numbers"] == {"in_review": False, "open_reviews": [[1, [["SKU1", "SITE1"]]]]}
+    assert decision.measures["in_review"] is False and decision.measures["open_reviews"] == [[1, [["SKU1", "SITE1"]]]]
+    assert (count(world, "holds"), count(world, "changes")) == (1, 0)
+    assert OUTSIDE in decision.reason and hold_of(world.ctx).labels == decision.labels
+
+
+def test_the_same_small_change_runs_by_itself_inside_the_review(world):
+    opened(world, [("SKU2", SITE)])
+    decision, tool = propose(world.ctx, 101, "SKU2")
+    assert decision.allowed, decision.reason
+    assert [one["name"] for one in decision.labels] == ["small_value"] and len(tool.calls) == 1
+    assert decision.measures["in_review"] is True
+    assert (count(world, "holds"), count(world, "changes")) == (0, 1)
+
+
+def _nothing(world):
+    return DEC_2026
+
+
+def _expired(world):
+    opened(world, [ITEM], hours=2)
+    return DEC_2026 + 2 * HOUR  # exactly expires_at
+
+
+def _closed(world):
+    opened(world, [ITEM])
+    closed(world, 1, DEC_2026 + HOUR)
+    return DEC_2026 + HOUR  # exactly closed_at
+
+
+def _opened_later(world):
+    opened(world, [ITEM], now=DEC_2026 + HOUR)
+    return DEC_2026
+
+
+def _another_team(world):
+    opened(world, [ITEM], team="team-b")
+    return DEC_2026
+
+
+def _another_client(world):
+    opened(world, [ITEM], client="other-client")
+    return DEC_2026
+
+
+def _another_site(world):
+    opened(world, [(SKU, "SITE2")])
+    return DEC_2026
+
+
+def _another_sku(world):
+    opened(world, [("SKU2", SITE)])
+    return DEC_2026
+
+
+HELD_WHEN = {
+    "no review is open": (_nothing, NO_REVIEW),
+    "it expired": (_expired, NO_REVIEW),
+    "it was closed": (_closed, NO_REVIEW),
+    "it opens later": (_opened_later, NO_REVIEW),
+    "it is another team's": (_another_team, NO_REVIEW),
+    "it is another client's": (_another_client, NO_REVIEW),
+    "the same SKU is at another site": (_another_site, OUTSIDE),
+    "another SKU is at the same site": (_another_sku, OUTSIDE),
+}
+
+
+@pytest.mark.parametrize("setup, reason", list(HELD_WHEN.values()), ids=list(HELD_WHEN))
+def test_a_change_to_the_item_is_held_when(world, setup, reason):
+    world.ctx.clock.now = setup(world)
+    decision, tool = propose(world.ctx, 101)
+    assert decision.outcome is Outcome.HOLD and held_for(decision) == ["outside_review"], decision.reason
+    assert label(decision)["reason"] == reason and tool.calls == []
+
+
+def test_the_last_moment_before_the_review_expires_is_still_inside(world):
+    opened(world, [ITEM], hours=2)
+    world.ctx.clock.now = DEC_2026 + 2 * HOUR - MICRO
+    decision, tool = propose(world.ctx, 101)
+    assert decision.allowed and len(tool.calls) == 1, decision.reason
+
+
+def test_two_open_reviews_of_one_team_count_together(world):
+    opened(world, [ITEM])
+    opened(world, [("SKU2", SITE)])
+    assert propose(world.ctx, 101, "SKU1")[0].allowed and propose(world.ctx, 101, "SKU2")[0].allowed
+    decision, tool = propose(world.ctx, 101, SKU, "SITE2")
+    assert held_for(decision) == ["outside_review"] and tool.calls == []
+    assert label(decision)["numbers"]["open_reviews"] == [[1, [["SKU1", "SITE1"]]], [2, [["SKU2", "SITE1"]]]]
+
+
+def test_a_change_that_leaves_the_level_as_it_is_is_held_too(world):
+    opened(world, [ITEM])
+    decision, tool = propose(world.ctx, 100, "SKU2")  # the item's level is 100
+    assert held_for(decision) == ["outside_review"] and tool.calls == []
+
+
+def test_check_previews_the_same_verdict(world):
+    opened(world, [ITEM])
+    inside = check(MAPPING, "propose_policy_change", args(101), world.ctx)
+    previewed = check(MAPPING, "propose_policy_change", args(101, "SKU2"), world.ctx)
+    assert inside.allowed and previewed.outcome is Outcome.HOLD
+    assert (count(world, "holds"), count(world, "changes")) == (0, 0)  # a preview reserves and holds nothing
+    real, _ = propose(world.ctx, 101, "SKU2")
+    assert (previewed.outcome, previewed.labels) == (real.outcome, real.labels)
+
+
+# --- A record the guard cannot read ---------------------------------------------------------------------------------
+
+BAD_ROW = ("INSERT INTO reviews (client, team, pairs, opened_at, expires_at, opened_by) VALUES "
+           f"('test-client', '{TEAM}', '[[\"SECRETSKU\", 1]]', '2026-12-23T09:00:00+00:00', "
+           f"'2026-12-23T10:00:00+00:00', '{PLANNER}')")
+DAMAGE = {
+    "an unreadable row": (BAD_ROW, "unreadable row"),
+    "no table": ("DROP TABLE reviews", "add-table"),
+    "never added": ("DROP TABLE reviews; DELETE FROM meta WHERE key = 'reviews_schema_version'", "add-table"),
+    "another version": ("UPDATE meta SET value = '2' WHERE key = 'reviews_schema_version'", "version 1"),
+}
+
+
+def damaged(world, how):
+    with sqlite3.connect(world.path) as conn:
+        conn.executescript(DAMAGE[how][0])
+    return DAMAGE[how][1]
+
+
+@pytest.mark.parametrize("how", DAMAGE)
+def test_a_record_that_cannot_be_read_blocks_every_change_and_sends_and_holds_nothing(world, how):
+    opened(world, [ITEM])
+    word = damaged(world, how)
+    for sku in ("SKU1", "SKU2"):  # even the item in the review: the guard cannot tell what is covered
+        decision, tool = propose(world.ctx, 101, sku)
+        assert decision.outcome is Outcome.BLOCK and decision.hold_id is None and decision.labels is None
+        assert "the reviews record cannot be read" in decision.reason and word in decision.reason
+        assert "SECRETSKU" not in decision.reason and tool.calls == []
+    assert (count(world, "holds"), count(world, "changes")) == (0, 0)
+    seen = check(MAPPING, "propose_policy_change", args(101), world.ctx)
+    assert seen.outcome is Outcome.BLOCK and word in seen.reason
+
+
+@pytest.mark.parametrize("how", DAMAGE)
+def test_reads_still_work_when_the_record_cannot_be_read(world, how):
+    damaged(world, how)
+    decision, _ = guarded_call(MAPPING, "get_policy", {"sku": SKU, "site": SITE}, FakeTool(), world.ctx)
+    assert decision.allowed, decision.reason
+
+
+def test_a_change_over_a_limit_is_blocked_and_not_held_with_no_review_open(world):
+    decision, tool = propose(world.ctx, 10_000)
+    assert decision.outcome is Outcome.BLOCK and decision.hold_id is None and tool.calls == []
+    assert decision.labels is None and "reviews" not in decision.reason and "outside_review" not in decision.reason
+    damaged(world, "no table")  # the limits come first: its reason stays the limit's
+    assert "reviews" not in propose(world.ctx, 10_000)[0].reason
+    assert (count(world, "holds"), count(world, "changes")) == (0, 0)
+
+
+# --- Approved after the review closed ---------------------------------------------------------------------------------
+
+
+def an_a_item(**more):
+    """A raise of more than 10 units on it moves more than 100, so group 1 holds it."""
+    return item(**{"daily": FLAT, "level": 10, "abc": "A", "cost": 10.0, **more})
+
+
+def held_and_approved(tmp_path, made, value=21):
+    """A raise of the A item, held while a review of SKU2 (made `outside`) or of SKU1 (made `inside`) is open. A
+    person approves it after that review closed."""
+    ctx = context(tmp_path, an_a_item(), item(daily=FLAT, level=10, abc="B", cost=1.0, sku="SKU2"))
+    add_table(ctx.record.path)
+    world = SimpleNamespace(ctx=ctx, path=ctx.record.path)
+    opened(world, [(SKU, SITE) if made == "inside" else ("SKU2", SITE)])
+    decision, tool = propose(ctx, value)
+    assert decision.outcome is Outcome.HOLD and tool.calls == []
+    assert ("outside_review" in held_for(decision)) is (made == "outside"), decision.reason
+    ctx.clock.now = DEC_2026 + HOUR
+    closed(world, 1, ctx.clock.now)
+    approve(ctx.settings, ctx.holds, ctx.audit, decision.hold_id, PLANNER, ctx.clock())
+    return world, decision.hold_id
+
+
+def run_held(ctx, hold_id=1):
+    tool = FakeTool()
+    sent = hold_of(ctx, hold_id).args
+    return run_approved(MAPPING, hold_id, "propose_policy_change", sent, tool, ctx)[0], tool
+
+
+@pytest.mark.parametrize("made", ["outside", "inside"])
+def test_a_hold_runs_after_its_review_closed_with_the_labels_it_was_made_with(tmp_path, made):
+    world, hold_id = held_and_approved(tmp_path, made)
+    ran, tool = run_held(world.ctx, hold_id)
+    assert ran.allowed and len(tool.calls) == 1, ran.reason
+    assert ("outside_review" in [one["name"] for one in ran.labels]) is (made == "outside")
+    assert status_of(world, hold_id) == "done"
+
+
+@pytest.mark.parametrize("made", ["outside", "inside"])
+@pytest.mark.parametrize("changed, value, words", [
+    ("limit", 80, ("above the cap of 45",)),
+    ("label", 21, ("a new reason for a person", "demand_falling")),
+])
+def test_the_other_rules_still_apply_when_the_review_has_closed(tmp_path, made, changed, value, words):
+    world, hold_id = held_and_approved(tmp_path, made, value)
+    if changed == "limit":
+        data = planning(an_a_item(daily=np.full(365, 5.0)))
+    else:
+        data = planning(an_a_item(older=FLAT[-182:] * 2))
+    ran, tool = run_held(replace(world.ctx, data=data), hold_id)
+    assert not ran.allowed and tool.calls == [] and "cancelled" in ran.reason, ran.reason
+    assert all(word in ran.reason for word in words) and status_of(world, hold_id) == "cancelled"
+
+
+@pytest.mark.parametrize("made", ["outside", "inside"])
+@pytest.mark.parametrize("how", DAMAGE)
+def test_a_record_that_cannot_be_read_at_run_time_runs_nothing_and_the_hold_stays_approved(tmp_path, made, how):
+    world, hold_id = held_and_approved(tmp_path, made)
+    word = damaged(world, how)
+    ran, tool = run_held(world.ctx, hold_id)
+    assert not ran.allowed and tool.calls == [], ran.reason
+    assert "the reviews table" in ran.reason and word in ran.reason
+    assert status_of(world, hold_id) == "approved" and count(world, "changes") == 0
+
+
+# --- The queue ------------------------------------------------------------------------------------------------------
+
+
+def test_outside_holds_count_towards_the_most_that_may_wait(tmp_path):
+    outside = [item(sku=f"OUT{number}") for number in range(20)]
+    ctx = context(tmp_path, *outside, an_a_item(sku="INA"), item(sku="INB"))
+    add_table(ctx.record.path)
+    world = SimpleNamespace(ctx=ctx, path=ctx.record.path)
+    opened(world, [("INA", SITE), ("INB", SITE)])
+    for one in outside:
+        decision, tool = propose(ctx, 101, one.sku)
+        assert held_for(decision) == ["outside_review"] and tool.calls == [], decision.reason
+    assert count(world, "holds") == 20
+    decision, tool = propose(ctx, 21, "INA")  # inside, and needs a person (group 1)
+    assert decision.outcome is Outcome.BLOCK and decision.hold_id is None and tool.calls == []
+    assert "max_waiting_holds: 20" in decision.reason and "INA" not in decision.reason and "INB" not in decision.reason
+    again, tool = propose(ctx, 101, "INB")  # inside, and needs nobody
+    assert again.allowed and len(tool.calls) == 1, again.reason
+    assert count(world, "holds") == 20
+
+
+# --- Closing at the same moment -------------------------------------------------------------------------------------
+
+
+def test_a_review_cannot_close_while_a_change_is_judged_so_the_change_comes_first(world, monkeypatch):
+    opened(world, [ITEM])
+    real, probes = guard.guard.reviews_open_at, []
+
+    def reads_then_tries_to_close(conn, client, team, at):
+        found = real(conn, client, team, at)
+        other = sqlite3.connect(f"file:{world.path}?mode=rw", uri=True, timeout=0.05)
+        try:
+            other.execute("BEGIN IMMEDIATE")  # what closing a review starts with
+            probes.append("it could start")
+        except sqlite3.OperationalError as err:
+            probes.append(str(err))
+        finally:
+            other.close()
+        return found
+
+    monkeypatch.setattr(guard.guard, "reviews_open_at", reads_then_tries_to_close)
+    decision, tool = propose(world.ctx, 101)
+    assert probes == ["database is locked"]
+    assert decision.allowed and len(tool.calls) == 1, decision.reason  # the close came after the change
+    monkeypatch.undo()
+    assert closed(world, 1, DEC_2026)[1] is True
+    assert held_for(propose(world.ctx, 101, "SKU2")[0]) == ["outside_review"]
+
+
+def test_a_review_closed_first_holds_the_change_made_at_the_same_moment(world):
+    opened(world, [ITEM])
+    closed(world, 1, DEC_2026)
+    decision, tool = propose(world.ctx, 101)
+    assert held_for(decision) == ["outside_review"] and label(decision)["reason"] == NO_REVIEW and tool.calls == []
+
+
+# --- What the approver sees -----------------------------------------------------------------------------------------
+
+
+def whole(lines):
+    """The lines as one text, with the line breaks the command adds inside a long line taken out."""
+    return re.sub(r"\n  \+ ", "", "\n".join(lines))
+
+
+def test_the_approver_is_told_no_review_was_open(world):
+    propose(world.ctx, 101)
+    text = whole(details(hold_of(world.ctx), world.ctx.clock()))
+    assert "Outside the review:" in text
+    assert "outside the review: no review was open for this team when it was asked" in text
+    assert "Label: outside_review (hold): no review is open for this team" in text
+
+
+def test_the_approver_is_told_what_each_open_review_covers_and_odd_characters_are_escaped(tmp_path):
+    odd = "SKU\x1b[2J\u202e9"
+    ctx = context(tmp_path, item())
+    add_table(ctx.record.path)
+    world = SimpleNamespace(ctx=ctx, path=ctx.record.path)
+    opened(world, [(odd, SITE), (SKU, "SITE9")])
+    opened(world, [("SKU7", SITE)])
+    decision, _ = propose(ctx, 101)
+    assert held_for(decision) == ["outside_review"]
+    lines = details(hold_of(ctx), ctx.clock())
+    text = whole(lines)
+    assert "this item and site are outside the review; the open reviews cover: review #1 covers " in text
+    assert "SKU7 at SITE1" in text and "review #2 covers" in text
+    assert "SKU\\u001b[2J\\u202e9 at SITE1" in text
+    assert not any(character in "\n".join(lines) for character in ("\x1b", "\u202e"))
+
+
+# --- Through the proxy, with the real Quillmere mapping -----------------------------------------------------------------
+
+
+def test_through_the_proxy_the_reply_says_held_and_names_no_reviewed_item(tmp_path):
+    with open_world(tmp_path, items=[{}, {"sku": "SKU2"}]) as made:
+        ctx = made.ctx
+        add_table(ctx.record.path)
+        open_review(ctx.record.path, ctx.audit, ROSTER, client=ctx.settings.client, team=REVIEW_MAPPING.team,
+                    pairs=[(SKU, SITE)], hours=2, person=PLANNER, now=made.clock())
+        made.read_demand("SKU2")
+        reply = made.change(101, "SKU2")
+        assert proxy_helpers.status(reply) == "held" and made.sent() == []
+        text = proxy_helpers.result_text(reply)
+        assert text.startswith("NOT DONE. Held as hold #1.") and "SKU1" not in text and "SITE1" not in text
+        assert "review" not in text.lower() and "SKU1" not in str(reply.meta)
+        assert "outside_review" in [one["name"] for one in made.lines()[-1]["labels"]]
+        made.read_demand()
+        assert proxy_helpers.status(made.change(101)) == "allowed" and len(made.sent()) == 1  # the reviewed item
+
+
+# --- A guard started with a record it cannot read ---------------------------------------------------------------------
+
+
+def test_the_proxy_starts_and_says_once_that_every_change_is_blocked_when_the_table_is_missing(tmp_path, capsys):
+    data, client, _ = proxy_helpers.process_files(tmp_path)
+    settings = load_settings(client)
+    create_stores(settings)
+    capsys.readouterr()
+    open_context(settings, data)
+    assert capsys.readouterr().err == ""
+    with sqlite3.connect(settings.record_path) as conn:
+        conn.executescript("DROP TABLE reviews; DELETE FROM meta WHERE key = 'reviews_schema_version'")
+    open_context(settings, data)
+    err = capsys.readouterr().err
+    assert err.count("\n") == 1 and "every safety stock change will be blocked" in err and "add-table" in err
+
+
+# --- It cannot be forgotten -------------------------------------------------------------------------------------------
+
+
+def test_the_review_facts_have_no_default():
+    for function, names in ((measure, ("in_review", "open_reviews")), (assess, ("conn",))):
+        for name in names:
+            assert inspect.signature(function).parameters[name].default is inspect.Parameter.empty, name

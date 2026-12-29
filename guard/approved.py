@@ -298,10 +298,11 @@ def _recheck_change(
 ) -> _Recheck:
     """The limits against the record as it is now, the level the person saw, and no new reason for a person.
 
-    A label that has gone, or a new automatic one, changes nothing.
+    A label that has gone, or a new automatic one, changes nothing. The reviews are read on the queue's own connection,
+    as they stood when the hold was made.
     """
     state = read_state(queue.conn, proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
-    judged, current = assess(context, proposal, state, decision, agent=hold.agent, team=team,
+    judged, current = assess(context, proposal, state, decision, agent=hold.agent, team=team, conn=queue.conn,
                              asked_at=hold.created_at)
     if judged.outcome is Outcome.BLOCK:
         return _Recheck(f"the guard's checks no longer pass: {judged.reason}", judged)

@@ -318,14 +318,28 @@ def process_files(tmp_path: Path, *, entries: list[dict] | None = None) -> tuple
     return data, client, agents
 
 
-def make_stores(client: Path) -> None:
+def make_stores(client: Path, agents: Path | None = None, data: Path | None = None) -> None:
+    """The change record, hold queue, reviews table and audit log.
+
+    With `agents` and `data` (a proxy that runs as a process, which the review stand-in does not reach) every team in
+    the agents file also gets one real open review of every item in the data (guard/tests/review_scope.py).
+    """
+    import pandas as pd
+
     from guard.settings import load_settings
     from guard.audit import AuditLog
+    from guard.reviews import add_table
+    from guard.tests.review_scope import open_real_reviews
 
     settings = load_settings(client)
     ChangeRecord.create(settings.record_path)
     HoldQueue.create(settings.record_path)
+    add_table(settings.record_path)
     AuditLog.create(settings.audit_path, clock_offset_days=settings.clock_offset_days)
+    if agents is not None and data is not None:
+        teams = sorted({spec["team"] for spec in yaml.safe_load(Path(agents).read_text())["agents"]})
+        policy = pd.read_csv(Path(data) / "policy_cover.csv")
+        open_real_reviews(settings, teams, list(zip(policy["sku_id"], policy["site_id"])))
 
 
 def env(tokens: dict[str, str] | None = None, key: str | None = KEY) -> dict[str, str]:
@@ -386,7 +400,7 @@ class ProxyProcess:
 def start_proxy(tmp_path: Path, upstream: str, *, client: Path | None = None, agents: Path | None = None,
                 data: Path | None = None, environment: dict[str, str] | None = None) -> tuple[ProxyProcess, str]:
     data, default_client, default_agents = process_files(tmp_path) if data is None else (data, client, agents)
-    make_stores(default_client)
+    make_stores(default_client, default_agents, data)
     proc = subprocess.Popen(
         [sys.executable, "-m", "guard.proxy", "--client", str(default_client), "--agents", str(default_agents),
          "--data", str(data), "--upstream", upstream, "--port", "0"],

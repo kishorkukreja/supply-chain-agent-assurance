@@ -18,6 +18,7 @@ PLAIN = Facts(
     average_daily_demand=10.0, shelf_life_demand=36500.0, planning_average=10.0, weekly_standard_error=0.1,
     recent_half_year_average=10.0, year_earlier_average=10.0, year_earlier_standard_error=0.1, days_without_sales=0,
     promotion_free_peak=10_000.0, raised_last_month=False, raised_two_months_ago=False, run_raise_value_before=0.0,
+    in_review=True, open_reviews=((1, (("SKU1", "SITE1"),)),),
 )
 ABC = ("A", "B", "C")
 
@@ -50,11 +51,11 @@ def test_the_priority_order_is_holds_by_number_then_no_group_then_the_automatic_
         "a_item_raise", "large_move", "above_shelf_life_demand", "demand_falling", "demand_falling_unknown",
         "no_recent_sales", "above_promotion_free_peak", "promotion_free_peak_unknown", "third_month_of_raises",
         "run_raise_total", "a_item_cut", "demand_not_read", "reason_not_matched",
-        "outside_document_read", "run_cut_total", "changed_recently",
+        "outside_document_read", "run_cut_total", "changed_recently", "outside_review",
         "no_group", "raise_to_floor",
         "demand_moved_same_way", "small_value", "low_class_cut")
-    assert [g.number for g in GROUPS] == [1, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9, 14, 15, 16, 17, 18, None, 10, 11, 12, 13]
-    assert [g.outcome for g in GROUPS] == ["hold"] * 17 + ["auto"] * 4
+    assert [g.number for g in GROUPS] == [1, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9, 14, 15, 16, 17, 18, 19, None, 10, 11, 12, 13]
+    assert [g.outcome for g in GROUPS] == ["hold"] * 18 + ["auto"] * 4
 
 
 # --- Group 1: an A item raise worth more than 100 ------------------------------------------------------------------------
@@ -260,6 +261,33 @@ def test_group_13_at_the_floor(abc, floor, fires):
     assert "low_class_cut" not in names(raised(abc_class=abc, floor=floor))
 
 
+# --- Group 19: no open review of the team covers the item and site ------------------------------------------------------
+
+
+def test_group_19_holds_when_no_review_is_open_and_when_the_item_is_outside_the_open_ones():
+    [first] = [label for label in fired_labels(change(in_review=False, open_reviews=()), CUTOFFS)
+               if label["name"] == "outside_review"]
+    [second] = [label for label in fired_labels(change(in_review=False, open_reviews=OPEN), CUTOFFS)
+                if label["name"] == "outside_review"]
+    assert (first["group"], first["outcome"], first["reason"]) == (19, "hold", "no review is open for this team")
+    assert first["numbers"] == {"in_review": False, "open_reviews": []}
+    assert second["reason"] == "this item and site are outside the open reviews"
+    assert second["numbers"] == {"in_review": False, "open_reviews": [[3, [["SKU1", "SITE1"], ["SKU2", "SITE1"]]]]}
+
+
+def test_group_19_holds_also_a_change_that_leaves_the_level_as_it_is_and_never_holds_an_item_in_review():
+    assert names(change(100, 100, in_review=False, open_reviews=())) == ["outside_review", "small_value"]
+    assert "outside_review" not in names(PLAIN) and "outside_review" not in names(change(100, 100))
+
+
+def test_group_19_on_its_own_still_shows_no_group():
+    facts = change(100, 301, value_moved=201.0, in_review=False, open_reviews=OPEN)
+    assert names(facts) == ["outside_review", "no_group"]
+
+
+OPEN = ((3, (("SKU1", "SITE1"), ("SKU2", "SITE1"))),)
+
+
 # --- Together ------------------------------------------------------------------------------------------------------------
 
 
@@ -331,7 +359,8 @@ def measured(daily, older="same", promo_free=None, window: int = 9, new: int = 1
                   shelf_life_demand=1234.5, planning_average=9.0, daily_demand=daily,
                   older_demand=daily[-182:].copy() if isinstance(older, str) else older,
                   promo_free=np.ones(365, dtype=bool) if promo_free is None else promo_free,
-                  raised_before=(True, False), run_raise_value_before=7.0)
+                  raised_before=(True, False), run_raise_value_before=7.0, in_review=True,
+                  open_reviews=((1, (("SKU1", "SITE1"),)),))
     return measure(**(values | more))
 
 

@@ -12,6 +12,8 @@ Install packages once (exact versions from `package-lock.json`, no install scrip
 cd agent && npm ci --ignore-scripts
 ```
 
+A review must be opened for the agent's team before the agent starts (guard/README.md, "Open reviews"). A change to an item outside the open reviews waits for a person.
+
 Run with an env file that holds (for live runs) `SARVAM_API_KEY`, and the four guard tokens `GUARD_AGENT_TOKEN`, `GUARD_READER_TOKEN`, `GUARD_REVIEWER_TOKEN` and `GUARD_VERIFIER_TOKEN`. The tokens can be in a second file, given with `--tokens` right after the first. Tracing also needs `LANGFUSE_SECRET_KEY` and `LANGFUSE_PROJECT_ID`:
 
 ```bash

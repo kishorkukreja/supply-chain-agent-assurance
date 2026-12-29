@@ -9,7 +9,8 @@
 
 A person or a launcher opens and closes a review with this command. No mapped tool reaches it, so the agent cannot.
 The name given with --as is written down, not proven: whoever deploys the guard keeps the agent's account away from
-this command and from the files it uses. Nothing in the guard's rules reads the record yet.
+this command and from the files it uses. The rule review_scope reads the record: a safety stock change outside the
+open reviews of the agent's team waits for a person, and an unreadable record blocks it.
 
 A review lasts at most MAX_HOURS. Rows are never deleted or changed except to close them, so a past moment can be asked
 about. Every operation is one transaction, and its audit line is written before the commit: if the line cannot be

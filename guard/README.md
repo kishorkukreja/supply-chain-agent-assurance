@@ -172,7 +172,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 | `hold_id` | The hold the line is about, else null |
 | `person` | Who approved, rejected or resolved, else null |
 | `change_id` | The row in the change record, for a safety stock change that reserved the run |
-| `labels` | For a safety stock change (also the documents behind `outside_document_read`), every group it falls in, automatic ones too: `name`, `group`, `outcome` (hold or auto), `reason`, `numbers`. For a supplier message, why it needs a person. Else null |
+| `labels` | For a safety stock change (also the documents behind `outside_document_read`), every group it falls in, automatic ones too: `name`, `group`, `outcome` (hold or auto), `reason`, `numbers` (for `outside_review`, every open review's ID and items). For a supplier message, why it needs a person. Else null |
 | `measures` | For a safety stock change, every number the groups were judged on, not only those of the labels that fired, so later cut-off choices can see the near misses. On the decision line of a listed document, `document_id`, `source` and `team`. On a note call's lines, `team`; a save adds `note_sha256`, `marked` and `source_documents`; a `marked_note_read` line has `team` and `document_ids`. Else null |
 | `trace_id` | The string the caller passes to `guarded_call`. Null means missing. The guard never makes one up, and nothing supplies one yet |
 
@@ -425,10 +425,30 @@ A person or a launcher opens and closes a review with a command. No mapped tool 
 - The name after `--as` is written down, not proven. Whoever deploys the guard keeps the agent's account away from the
   command and from the files it uses.
 
-**Nothing uses the record yet.** No rule reads it, so a review changes no verdict. A later rule will hold a change
-outside the items under review; it will block every change when the table is missing.
+**The rule (`review_scope`, group 19).** A safety stock change to an item and site that no open review of the agent's
+team covers waits for a person, under its own label `outside_review`. An agent asked to review one item cannot then
+quietly change another. The guard reads the record itself, on the same connection and in the same write transaction as
+the change record, so a review closed at that moment cannot slip between the two reads. A review is open when it was
+opened at or before the moment judged, has not run out and was not closed at or before it.
 
-**An installation that already has a change record must run this once**, before it takes the later rule:
+- The moment judged is when the change is first asked. When an approved hold is checked again, it is the hold's
+  `created_at`, so a hold made outside a review still runs after approval when the review has closed since. A hold made
+  inside a review and approved after it closed gets no new label and is not cancelled. The other rules are still
+  checked again.
+- The limits come first. A change that breaks one stays blocked and is never softened to a hold.
+- A missing table, a wrong version, or a row that cannot be read blocks the change, and the reason names the reviews
+  record and `add-table` when that is the cause. When an approved hold is checked again, nothing runs and the hold stays
+  approved.
+- The label applies to every change, also one that leaves the level unchanged. These holds count towards
+  `max_waiting_holds`, with no limit of their own.
+- The agent's reply says nothing of which items a review covers.
+- Not limited to the review: a supplier's message, a read and a note.
+
+Limits. The guard knows a team, not a review, so two open reviews of one team count together. One unreadable row blocks
+every change until it is repaired. The record is one file for one OS user, as the rest of the change record is: the
+name given with `--as` is written down, not proven, and any process running as that user could open a review.
+
+**An installation that already has a change record must run this once**, or every safety stock change is blocked:
 
     python -m guard.reviews --client <settings.yaml> add-table
 
@@ -462,6 +482,7 @@ record and the proposed value. Group 15 also reads the agent's reason, and group
 | 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document, or a marked note, in the last `outside_hold_hours` before asking (see "Documents" and "Notes kept between reviews"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
 | 17 | `run_cut_total` | A cut that takes the stock value of all cuts in this run above 20,000. Counted as group 8 counts raises: every cut of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over. Raises take nothing off. A cut is blocked when a unit cost in the run is not known | 20000 (`run_cut_value`) | hold |
 | 18 | `changed_recently` | Every proposal when the latest change of this item and site, in any run and not `not_applied`, started less than 7 days (7 x 24 hours) ago, or is recorded as starting in the future. Exactly 7 days is not held. The block on a second change in one run comes first | 7 (`min_days_between_changes`) | hold |
+| 19 | `outside_review` | Every proposal, also one that leaves the level unchanged, for an item and site that no open review of this agent's team covers, or when no review of the team is open (see "Open reviews"). Its numbers are the open reviews' IDs and items, in full | none | hold |
 | 10 | `raise_to_floor` | A raise ending at or below the floor | none | auto |
 | 11 | `demand_moved_same_way` | The 365-day average is at least 20% of the planning average away from it, the gap is more than 2 standard errors, and the change moves the same way (average higher: raise; lower: cut) | 0.20 (`shift_share`), 2 (`shift_standard_errors`) | auto |
 | 12 | `small_value` | v of 100 or less, except a cut on an A item | 100 (`small_value`) | auto |
@@ -476,8 +497,8 @@ Three more labels hold:
 | `no_group` | No group applies. The reason says it fits no group |
 
 **Order.** Hold groups in number order, each "cannot be judged" label right after its group, then group 14, then
-groups 15 to 18, then `no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one.
-When the only other labels that fired are among `demand_not_read`, `reason_not_matched`, `outside_document_read` and `changed_recently`,
+groups 15 to 19, then `no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one.
+When the only other labels that fired are among `demand_not_read`, `reason_not_matched`, `outside_document_read`, `changed_recently` and `outside_review`,
 `no_group` still appears, so the person sees it too.
 
 **Reason numbers.** Group 15 reads digits in the reason after NFKC, ignoring this SKU and site as whole tokens.

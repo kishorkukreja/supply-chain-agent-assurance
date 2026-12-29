@@ -296,6 +296,19 @@ def change_summary(row: tuple[int, str, str, int, int, str]) -> str:
             f"  {shown(str(old_value))} to {shown(str(new_value))}  ({running}no hold; close with resolve-change)")
 
 
+def _outside_review(numbers: object) -> str:
+    """Plain words for group 19: the item is outside the open reviews, and what each of them covers."""
+    reviews = numbers.get("open_reviews") if isinstance(numbers, dict) else None
+    if not reviews:
+        return "this item and site are outside the review: no review was open for this team when it was asked"
+    try:
+        covers = "; ".join(f"review #{number} covers " + ", ".join(f"{sku} at {site}" for sku, site in pairs)
+                           for number, pairs in reviews)
+    except (TypeError, ValueError):
+        covers = f"{reviews} (not in the usual form)"
+    return f"this item and site are outside the review; the open reviews cover: {covers}"
+
+
 def details(hold: Hold, now: datetime) -> list[str]:
     lines = [f"Hold #{hold.id}", f"Status: {hold.status}", *_field("Action", f"{hold.action} ({hold.effect})"),
              *_field("Client", hold.client), *_field("Agent", hold.agent), *_field("Tool", hold.tool),
@@ -321,6 +334,8 @@ def details(hold: Hold, now: datetime) -> list[str]:
             if label.get("name") == "outside_document_read":
                 read = (label.get("numbers") or {}).get("outside_documents") or []
                 lines += _field("Outside documents read", "; ".join(map(str, read)))
+            if label.get("name") == "outside_review":
+                lines += _field("Outside the review", _outside_review(label.get("numbers")))
         if "current_level" in hold.resolved:
             for name, value in (("SKU", hold.params.get("sku")), ("Site", hold.params.get("site")),
                                 ("Current level", hold.resolved.get("current_level")),

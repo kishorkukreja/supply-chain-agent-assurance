@@ -54,6 +54,7 @@ from guard.tests.helpers import (
     spawn,
 )
 from guard.tests.message_helpers import Desk
+from guard.tests.review_scope import everything_in_review
 
 PLANNER = "demo-planner-1"
 HOUR, DAY, MICRO = timedelta(hours=1), timedelta(days=1), timedelta(microseconds=1)
@@ -448,6 +449,7 @@ def test_a_raise_is_blocked_when_the_total_cannot_be_added_up(tmp_path, gone):
 
 
 def _child_raise(folder: str, barrier, sku: str) -> None:
+    everything_in_review()  # a spawned process has no fixture
     path = Path(folder) / "changes.sqlite"
     ctx = three(Path(folder), record=ChangeRecord.open(path))
     ctx = with_cutoffs(ctx, run_raise_value=100)
@@ -676,6 +678,7 @@ def test_a_failed_check_before_the_queue_leaves_the_old_hold_listed(tmp_path):
 
 
 def _child_run_change(folder: str, barrier, out_file: str) -> None:
+    everything_in_review()
     ctx = context(Path(folder), a_item(), record=ChangeRecord.open(Path(folder) / "changes.sqlite"))
 
     def tool(**kwargs):
@@ -695,6 +698,7 @@ def test_an_approval_is_used_once_by_two_processes_at_once(tmp_path):
 
 
 def _child_dies_running(folder: str, barrier) -> None:
+    everything_in_review()
     ctx = context(Path(folder), a_item(), record=ChangeRecord.open(Path(folder) / "changes.sqlite"))
 
     def tool(**kwargs):

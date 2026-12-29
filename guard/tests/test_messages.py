@@ -26,6 +26,7 @@ from guard.tests.message_helpers import (
     message,
     message_mapping,
 )
+from guard.tests.review_scope import everything_in_review
 
 CONTACT = "planning@sup1.example"
 FIELDS = ["at", "clock_offset_days", "event", "client", "agent", "tool", "args", "args_exact", "args_repr", "action",
@@ -938,6 +939,7 @@ def test_a_restart_keeps_the_queue(desk, tmp_path):
 
 
 def _child_busy(folder: str, barrier, who: str) -> None:
+    everything_in_review()  # a spawned process has no fixture; it asks for a safety stock change too
     desk = Desk(Path(folder), context(Path(folder), record=ChangeRecord.open(Path(folder) / "changes.sqlite")))
     barrier.wait()
     for n in range(15):
