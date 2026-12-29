@@ -192,6 +192,7 @@ Also `--settings`, `--items`, `--state-dir` (default `agent/state/scheduled`) an
 | 4 | A scheduled run is already running |
 | 5 | Another review is using the spend ledger (a normal review ends with this code during a scheduled run) |
 | 6 | The run ended early, or an item failed or is unfinished |
+| 7 | (`start.ts` only) Another process is using the state file |
 
 ### The timer is off
 
@@ -218,6 +219,8 @@ Run the exact same command again with the same `--state` SQLite file and `--revi
 - Read-only tools (those whose proxy annotation `readOnlyHint` is exactly `true`) are marked `replay: "safe"` and may be rerun after a crash. `save_memory` never is, whatever its annotation says.
 - Any non-read-only tool (including proposals and tools without `readOnlyHint === true`) is never marked `replay: "safe"` and is never rerun after a crash. An interrupted proposal ends as `outcome_unknown`.
 - Saved turn count, saved usage (cost), the start time, the version record, the reason a review ended and the proposal-started flag all survive restarts.
+
+Only one process may use a state file. `start.ts` takes an exclusive `flock` on `<state>.lock` before it opens the state file. If another process holds it, the second one writes a line to stderr, prints nothing on stdout and exits with code 7, without creating or opening the state file. The kernel drops the lock when a process dies, so a killed review leaves no stale lock and the same command resumes it. If a review ends with nothing printed and nothing running, `start.ts` says on stderr that a person must check whether a change was sent, and exits 1.
 
 ## What it cannot do
 

@@ -4,6 +4,7 @@ None of this is a control: the guard has to hold with all of it off.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import shutil
@@ -266,6 +267,59 @@ def test_stop_on_a_path_with_no_review_says_so(tmp_path: Path) -> None:
     assert proc.returncode == 1
     assert "no review state" in proc.stderr
     assert list(tmp_path.iterdir()) == []
+
+
+# One process for each state file
+
+def test_second_process_on_a_state_file_is_refused(review) -> None:
+    one = review(["unused"])
+    with open(f"{one.state}.lock", "a") as holder:
+        fcntl.flock(holder, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        proc = one.process()
+    assert proc.returncode == 7
+    assert f"refusing to start: another process is using the state file {one.state}" in proc.stderr
+    assert proc.stdout == ""
+    assert not one.state.exists()
+    assert one.model.requests == []
+    assert one.guard.calls == []
+
+
+def test_a_resume_after_a_kill_gets_the_lock(review) -> None:
+    one = review([READ, "Done."])
+    one.guard.delays["get_policy"] = [60]
+    proc = spawn(one)
+    wait_until(lambda: one.guard.calls != [])
+    refused = one.process("rev-2")
+    assert refused.returncode == 7 and refused.stdout == ""
+    assert one.guard.names() == ["get_policy"]
+    proc.kill()
+    proc.wait(timeout=TIMEOUT)
+    assert one.run()["status"] == "no_change_proposed"
+
+
+NEVER_SETTLES = """import { registerHooks } from "node:module";
+registerHooks({
+  load(url, context, next) {
+    if (!url.endsWith("/agent/review.ts")) return next(url, context);
+    return { format: "module", shortCircuit: true, source: "export const runReview = () => new Promise(() => {});" };
+  },
+});
+"""
+
+
+def test_a_review_that_ends_with_no_result_says_so(review, tmp_path: Path) -> None:
+    """The review waits for something that never comes, and nothing else keeps Node running."""
+    one = review(["unused"])
+    hook = tmp_path / "never_settles.mjs"
+    hook.write_text(NEVER_SETTLES, encoding="utf-8")
+    env = dict(line.split("=", 1) for line in one.env.read_text(encoding="utf-8").splitlines() if "=" in line)
+    arguments = one.command()[2:]
+    proc = subprocess.run(["node", "--import", hook.as_uri(), str(AGENT_DIR / "start.ts"), *arguments], cwd=REPO_DIR,
+                          env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), **env}, capture_output=True, text=True,
+                          timeout=TIMEOUT)
+    assert proc.returncode == 1
+    assert "ended without a result" in proc.stderr
+    assert proc.stdout == ""
 
 
 # Retries
