@@ -17,6 +17,7 @@ import os
 import signal
 import socket
 import sys
+import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -27,12 +28,12 @@ import yaml
 from mcp.server.lowlevel import Server
 import mcp.types as types
 
-from guard.audit import AuditLog, ToolRanError
+from guard.audit import AuditLog, ToolRanError, entry
 from guard.change_record import ChangeRecord
 from guard.documents import DocumentRefused
 from guard.guard import (
     DOCUMENT_ACTION, READ_MEMORY_ACTION, SAVE_MEMORY_ACTION, Effect, GuardContext, Outcome, guarded_call, load_actions,
-    load_mapping, needs_returns,
+    load_mapping, needs_returns, read_clock,
 )
 from guard.holds import HoldQueue, same_name
 from guard.memory import MemoryRefused, saved_reply
@@ -41,6 +42,7 @@ from guard.runner import Runner
 from guard.server_calls import checked_call
 from guard.settings import REPO_DIR, ClientSettings, client_clock, load_settings
 from guard.suppliers import SupplierList
+from guard.tool_pins import split_tools
 from guard.tracing import GuardTracing, parse_traceparent, request_traceparent
 from guard.upstream import Upstream
 
@@ -71,6 +73,8 @@ class GuardProxy:
         self.upstream = upstream
         self.tracing = tracing
         self.limiter = anyio.CapacityLimiter(8)
+        self.reported: set[tuple[str, str, str]] = set()  # hidden tools already on the log: agent, tool, seen hash
+        self.report_lock = threading.Lock()
 
     def app(self) -> Any:
         server = Server(
@@ -96,16 +100,34 @@ class GuardProxy:
         except Exception as err:
             print(f"guard proxy: the tool list failed: {type(err).__name__}", file=sys.stderr)
             raise RuntimeError("the tool list is unavailable") from None
+        shown, hidden = split_tools(listed.tools, {name: tool.pin for name, tool in agent.mapping.tools.items()})
+        if hidden:
+            await anyio.to_thread.run_sync(self._report_hidden, agent.mapping.agent, hidden, limiter=self.limiter)
         tools = []
-        for tool in listed.tools:
-            mapped = agent.mapping.tools.get(tool.name)
-            if mapped is None:
-                continue
+        for tool in shown:
+            mapped = agent.mapping.tools[tool.name]
             tools.append(types.Tool(
                 name=tool.name, description=tool.description, input_schema=tool.input_schema,
                 annotations=types.ToolAnnotations(read_only_hint=mapped.action.effect is Effect.READ),
             ))
         return types.ListToolsResult(tools=tools)
+
+    def _report_hidden(self, agent: str, hidden: list[tuple[str, str, str]]) -> None:
+        """One audit line for each hidden tool and version of it. The tool stays hidden if the line cannot be written."""
+        with self.report_lock:
+            for name, seen, reason in hidden:
+                if (agent, name, seen) in self.reported:
+                    continue
+                try:
+                    self.context.audit.write(entry(
+                        at=read_clock(self.context)[0], event="tool_hidden", client=self.context.settings.client,
+                        agent=agent, tool=name, outcome=Outcome.BLOCK.value, reason=reason,
+                        clock_offset_days=self.context.settings.clock_offset_days,
+                    ))
+                except Exception as err:
+                    print(f"guard proxy: a hidden tool could not be logged: {type(err).__name__}", file=sys.stderr)
+                    continue
+                self.reported.add((agent, name, seen))
 
     async def _call_tool(self, ctx: Any, params: Any) -> types.CallToolResult:
         agent = self._agent(ctx)
@@ -301,6 +323,8 @@ def load_agents(path: Path, approvers: tuple[str, ...], tool_key: str) -> list[A
         mapping_path = Path(mapping_name)
         mapping = load_mapping(mapping_path if mapping_path.is_absolute() else REPO_DIR / mapping_path, actions)
         for tool in mapping.tools.values():
+            if tool.pin is None:
+                raise ProxyConfigError(f"{mapping_name}: tool {tool.tool!r} has no 'pin', so it cannot be shown")
             if needs_returns(tool) and tool.returns is None:
                 raise ProxyConfigError(f"{mapping_name}: tool {tool.tool!r} has no 'returns', so its reply cannot be "
                                        "checked")

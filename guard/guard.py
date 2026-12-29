@@ -85,8 +85,9 @@ ACTIONS_FILE = GUARD_DIR / "actions.yaml"
 # Day 01 supports only the strictest settings. observe mode, and holding an unmapped tool for a person, are not built.
 SUPPORTED_MODES = ("enforce",)
 SUPPORTED_UNMAPPED_DEFAULTS = ("block",)
-TOOL_KEYS = {"action", "params", "form", "client_recalculates", "returns"}
+TOOL_KEYS = {"action", "params", "form", "client_recalculates", "returns", "pin"}
 FORMS = ("full_set", "components", "safety_stock_only")
+PIN = re.compile(r"[0-9a-f]{64}")
 ARG_REF = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)( \(optional\))?$")
 ACTION_KEYS = {"effect", "params", "linked_params", "component_params", "enforced", "not_enforced"}
 
@@ -168,6 +169,7 @@ class ToolMapping:
     form: str | None = None  # one of FORMS for an action with linked or component parameters
     client_recalculates: bool = False
     returns: dict[str, Any] | None = None  # the reviewed shape of the tool's reply (guard/replies.py)
+    pin: str | None = None  # the hash of the tool as reviewed (guard/tool_pins.py)
 
 
 @dataclass(frozen=True)
@@ -321,7 +323,10 @@ def _parse_tool(tool: str, spec: Any, actions: dict[str, StandardAction]) -> Too
     form, client_recalculates = _parse_form(tool, spec, action, params)
     arguments = _collect_args(tool, params)
     returns = _parse_returns(tool, spec, action, {name for name, optional in arguments.items() if not optional})
-    return ToolMapping(tool, action, params, arguments, form, client_recalculates, returns)
+    pin = spec.get("pin")
+    if pin is not None and not (isinstance(pin, str) and PIN.fullmatch(pin)):
+        raise MappingError(f"tool {tool!r}: pin must be 64 lowercase hex characters, the SHA-256 of the reviewed tool")
+    return ToolMapping(tool, action, params, arguments, form, client_recalculates, returns, pin)
 
 
 def needs_returns(mapped: ToolMapping) -> bool:

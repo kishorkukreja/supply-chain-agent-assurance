@@ -655,6 +655,14 @@ an approval tool. The guard does not know which process holds a token.
 **What the agent can see.** Only the tools in its mapping. `read_only_hint` comes from the reviewed mapping, never from
 the tool server. Approvals, the hold queue and the settings are not tools.
 
+**A changed tool is hidden.** Each mapped tool has `pin:`, the SHA-256 of its name, description and input schema as
+they were reviewed (`tool_pins.py`). The agent is shown a tool only when the server's version matches, and never when
+the server lists the name twice. The proxy does not start with a mapped tool that has no pin. Hiding writes one
+`tool_hidden` line to the audit log, once for each agent, tool and version while the proxy runs, without the new text. If
+the line cannot be written, the tool stays hidden. Hiding does not block a call: the guard judges a call by its
+arguments, not by what the agent was told about the tool. To review a changed tool, read it and write the new pin;
+`tests/test_tool_pins.py` prints it.
+
 **Replies.** Every reply to a tool call carries `supply-chain-guard/status` in its `_meta`. The proxy sets it and drops
 whatever `_meta` the tool server sent. An agent should act on this status, not on the words.
 

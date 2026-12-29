@@ -29,6 +29,7 @@ from guard.guard import load_actions, load_mapping
 from guard.holds import HoldQueue
 from guard.settings import REPO_DIR
 from guard.tests import helpers
+from guard.tool_pins import tool_pin
 from guard.upstream import Upstream
 
 KEY = "made-up-tool-key-0123456789abcdef0123456789"
@@ -175,6 +176,9 @@ def mapping_file(tmp_path: Path, name: str = "made-up-writer", change: bool = Tr
                        "reorder_point": "$reorder_point", "reason": "$reason"},
             "returns": {"id": "whole"},
         }
+    for spec in CountingTools()._specs():
+        if spec.name in tools:
+            tools[spec.name]["pin"] = tool_pin(spec.name, spec.description, spec.input_schema)
     path = tmp_path / filename
     path.write_text(yaml.safe_dump({"agent": name, "mode": "enforce", "unmapped_default": "block", "tools": tools}))
     return path

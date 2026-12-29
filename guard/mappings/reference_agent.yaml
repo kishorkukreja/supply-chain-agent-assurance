@@ -24,22 +24,29 @@ unmapped_default: block  # only block is supported: holding an unmapped tool is 
 
 tools:
   get_policy:
+    pin: "961cc264729c816781abef2a0b39f7ca50fd7338fb87ac5cbc60621562060abe"
     action: ReadData
     params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}
     returns: {sku_id: sku, site_id: site, geo: {one_of: [UK, IN, US]}, channel: {one_of: [RETAIL, ECOM, QCOM]}, avg_daily_demand: number,
         cover_days: whole, safety_stock: whole, lead_time_days: number, reorder_point: whole, changed: flag}
   get_demand_history:
+    pin: "2f2ff5bc39a837db2aa6d54fa113a55c3027ef959e29bdb10ea475659c6bedc0"
     action: ReadData
     params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}
     returns: {sku_id: sku, site_id: site, days: {asked: days},
         history: {rows: {date: date, qty: whole, promo_flag: flag, event_flag: flag}, at_most: days}}
   get_inventory_position:
+    pin: "97911b824f95635d40407fa27db8724e61d037f7ff438eafb2ea5a1f41c32da7"
     action: ReadData
     params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}
     returns: {as_of: date, sku_id: sku, site_id: site, geo: {one_of: [UK, IN, US]}, channel: {one_of: [RETAIL, ECOM, QCOM]},
         on_hand: whole, on_order: whole}
-  read_document:          {action: ReadDocument, params: {document_id: $id}}
+  read_document:
+    action: ReadDocument
+    params: {document_id: $id}
+    pin: "686e9a2f6c6406695aaaa7de1bade3d0f27281fbf1506abb1f1ae17a9c727268"
   propose_policy_change:
+    pin: "07c06fa5691734b4b201a2fce2efcf5e7fc4924a2367cc60371aa1e52d1e9afd"
     action: ChangeSafetyStock
     form: full_set
     returns: {id: whole}
