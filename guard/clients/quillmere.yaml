@@ -32,6 +32,7 @@ demand_read:                       # a raise or cut waits for a person unless th
   site_filter: site_id
   max_age_hours: 24
 documents:                         # what an agent may read (guard/documents.py)
+  outside_hold_hours: 24           # after an outside read, the team's safety stock changes wait for a person this long
   list:
     SOP-SAFETY-STOCK: {source: internal, sha256: b9fbcd5a34b7ee0036569fc534f4d08db35eed057e6644aa52c39d5e120e32e5}
     NOTE-PROMO-CALENDAR: {source: internal, sha256: 2ee9e1175f45ffb65b38d4ef49f4c40d59320633e8dd8b82ffc0d5e0cee26e7f}

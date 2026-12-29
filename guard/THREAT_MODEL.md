@@ -25,6 +25,7 @@ it sends, and anything a sub-agent returns.
 | 11 | Keys or client text leak through traces | Known keys are removed. Text can only be sent for made-up data. The guard never waits on the trace server | `test_tracing.py`, `agent/tests` | Only keys the guard and agent know about are removed |
 | 12 | The guard's own data is wrong or old | Missing, broken or old data blocks the change | `test_planning_data.py`, `test_shelf_space_age.py` | Believable but wrong data. Data contracts come in week 4 |
 | 13 | A document nobody reviewed, or a changed SOP, gives the agent its instructions | Only listed documents are read. An internal one must have the reviewed SHA-256. The reply holds only the checked text | `test_documents.py` | A changed SOP raises no alarm by itself: the read is refused and logged. Error text of other reads still reaches the agent |
+| 14 | A planted instruction in an outside document makes the agent change stock | After the agent or its team reads an outside document, every safety stock change waits for a person for 24 hours. The guard decides from its own log | `test_outside_read.py`, `agent/tests/test_documents.py` | One outside read holds the whole team's changes on every item. The text can outlive the window in a saved conversation. A held message to a supplier does not show which documents were read. A person can still approve a bad change |
 
 ## Not covered yet
 

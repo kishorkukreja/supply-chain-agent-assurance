@@ -183,7 +183,7 @@ def _recheck(
     ) if canonical(old) != canonical(new)]
     if changed or proposal is None:
         return _Recheck("; ".join(changed) or None)
-    return _recheck_change(queue, hold, proposal, decision, context)
+    return _recheck_change(queue, hold, proposal, decision, context, mapping.team)
 
 
 def _call_changed(hold: Hold, tool: str, args: Any, inexact: str | None, context: GuardContext) -> str | None:
@@ -200,14 +200,15 @@ def _call_changed(hold: Hold, tool: str, args: Any, inexact: str | None, context
 
 
 def _recheck_change(
-    queue: QueueTransaction, hold: Hold, proposal: Proposal, decision: Decision, context: GuardContext,
+    queue: QueueTransaction, hold: Hold, proposal: Proposal, decision: Decision, context: GuardContext, team: str,
 ) -> _Recheck:
     """The limits against the record as it is now, the level the person saw, and no new reason for a person.
 
     A label that has gone, or a new automatic one, changes nothing.
     """
     state = read_state(queue.conn, proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
-    judged, current = assess(context, proposal, state, decision, agent=hold.agent, asked_at=hold.created_at)
+    judged, current = assess(context, proposal, state, decision, agent=hold.agent, team=team,
+                             asked_at=hold.created_at)
     if judged.outcome is Outcome.BLOCK:
         return _Recheck(f"the guard's checks no longer pass: {judged.reason}", judged)
     approved_level = hold.resolved.get("current_level")

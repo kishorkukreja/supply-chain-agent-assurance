@@ -268,7 +268,7 @@ def process_files(tmp_path: Path, *, entries: list[dict] | None = None) -> tuple
     data = helpers.write_data(tmp_path / "data", [{}], history_end=date(2026, 12, 20))
     client = settings_file(tmp_path)
     mapping = mapping_file(tmp_path)
-    entries = entries or [{"token_env": AGENT_ENV, "mapping": str(mapping)}]
+    entries = entries or [{"token_env": AGENT_ENV, "mapping": str(mapping), "team": "made-up-team"}]
     agents = agents_file(tmp_path, entries)
     return data, client, agents
 

@@ -409,6 +409,10 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 - With its checks on, the agent refuses arguments and replies that don't fit a schema, and ends the review without
   sending when a proposal is for another item or has a blank reason. These checks are not a control.
 - A changed SOP is refused and logged. It raises no alarm, which is a known limit.
+- An allowed read of an outside document counts from the moment the guard allows it, even if the tool then fails.
+- The demand-read rule stays per agent, while the outside-read hold covers the whole team.
+- After an outside read, a proposal that leaves the level unchanged is held too.
+- A read made after a change was held doesn't cancel that change's approval.
 - A review may take 15 minutes. 3 broken tool calls in a row end it. A model call or a read is retried at most twice.
 - With no daily cap set, a cost that can't be written to the ledger only gives a warning. With a cap set, it ends the
   review.

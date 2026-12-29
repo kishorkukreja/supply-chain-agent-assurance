@@ -25,7 +25,8 @@ NO_LIMIT = "no_limit"
 NOT_REQUIRED = "not_required"
 DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours"}
 NO_DOCUMENTS = "none"
-DOCUMENTS_KEYS = {"list"}
+DOCUMENTS_KEYS = {"list", "outside_hold_hours"}
+MAX_OUTSIDE_HOLD_HOURS = 8760
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_HOLD_HOURS = 8760  # one year
 MAX_DEMAND_READ_HOURS = 8760
@@ -216,7 +217,9 @@ def _demand_read(path: Path, value: object) -> str | DemandRead:
 
 
 def _documents(path: Path, value: object) -> Documents:
-    """`none`, or a mapping with `list`: document ID to its source, and for an internal one its SHA-256."""
+    """`none`, or a mapping with outside_hold_hours and `list`: document ID to its source, and for an internal one
+    its SHA-256.
+    """
     if value == NO_DOCUMENTS:
         return Documents()
     if not isinstance(value, dict):
@@ -226,7 +229,11 @@ def _documents(path: Path, value: object) -> Documents:
         raise SettingsError(f"{path}: documents has unknown keys {unknown}, missing keys {missing}")
     if not isinstance(value["list"], dict):
         raise SettingsError(f"{path}: documents.list must be a mapping of document ID to its entry")
-    return Documents(tuple(_document(path, name, spec) for name, spec in value["list"].items()))
+    hours = value["outside_hold_hours"]
+    if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= MAX_OUTSIDE_HOLD_HOURS:
+        raise SettingsError(f"{path}: documents.outside_hold_hours must be a whole number from 1 to "
+                            f"{MAX_OUTSIDE_HOLD_HOURS}; got {hours!r}")
+    return Documents(tuple(_document(path, name, spec) for name, spec in value["list"].items()), hours)
 
 
 def _document(path: Path, document_id: object, spec: object) -> Document:

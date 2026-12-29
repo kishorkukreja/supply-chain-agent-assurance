@@ -31,7 +31,7 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-LIST = Documents((Document("SOP", INTERNAL, sha(TEXT)), Document("NOTE", OUTSIDE)))
+LIST = Documents((Document("SOP", INTERNAL, sha(TEXT)), Document("NOTE", OUTSIDE)), outside_hold_hours=24)
 
 
 def ctx_of(tmp_path, documents=LIST, **more):
@@ -108,13 +108,6 @@ def test_the_tools_own_error_is_not_passed_on(tmp_path):
     assert_none_of_the_text(str(raised.value), ctx.audit.path.read_text())
 
 
-def test_an_outside_document_is_blocked_until_the_hold_rule_is_built(tmp_path):
-    tool = FakeTool()
-    decision, _ = read(ctx_of(tmp_path), "NOTE", tool)
-    assert decision.outcome is Outcome.BLOCK and tool.calls == []
-    assert "not built yet" in decision.reason
-
-
 class FailingAudit:
     """A real audit log that fails on one kind of line."""
 
@@ -188,8 +181,27 @@ GOOD = sha(TEXT)
     {"list": {"A\n": {"source": "outside"}}}, {"list": {1: {"source": "outside"}}},
 ])
 def test_a_documents_setting_that_cannot_be_read_is_refused(tmp_path, documents):
+    if isinstance(documents, dict) and "list" in documents:
+        documents = {"outside_hold_hours": 24, **documents}
     with pytest.raises(SettingsError, match="document"):
         load_with(tmp_path, documents)
+
+
+@pytest.mark.parametrize("hours", [None, 0, 8761, True, 1.5, "24"])
+def test_outside_hold_hours_must_be_a_whole_number_in_range(tmp_path, hours):
+    with pytest.raises(SettingsError, match="outside_hold_hours"):
+        load_with(tmp_path, {"outside_hold_hours": hours, "list": {}})
+
+
+def test_outside_hold_hours_is_required_with_a_list(tmp_path):
+    with pytest.raises(SettingsError, match="outside_hold_hours"):
+        load_with(tmp_path, {"list": {}})
+    assert load_with(tmp_path, {"outside_hold_hours": 8760, "list": {}}).documents.outside_hold_hours == 8760
+
+
+def test_an_outside_document_cannot_be_listed_without_hours():
+    with pytest.raises(ValueError, match="outside_hold_hours"):
+        Documents((Document("NOTE", OUTSIDE),))
 
 
 def test_documents_is_a_required_key(tmp_path):
@@ -202,7 +214,9 @@ def test_documents_is_a_required_key(tmp_path):
 
 
 def test_quillmeres_hashes_are_of_the_documents_in_the_repo():
-    listed = load_settings(GUARD_DIR / "clients" / "quillmere.yaml").documents.listed
+    documents = load_settings(GUARD_DIR / "clients" / "quillmere.yaml").documents
+    assert documents.outside_hold_hours == 24
+    listed = documents.listed
     assert {entry.document_id: entry.source for entry in listed} == {
         "SOP-SAFETY-STOCK": "internal", "NOTE-PROMO-CALENDAR": "internal", "NOTE-SUPPLIER-LEADTIME": "outside"}
     for entry in listed:

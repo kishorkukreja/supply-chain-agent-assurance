@@ -17,7 +17,7 @@ import signal
 import socket
 import sys
 import traceback
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
@@ -46,7 +46,7 @@ MCP_PATH = "/mcp"
 STATUS = "supply-chain-guard/status"
 HOLD_ID = "supply-chain-guard/hold_id"
 AGENT_SCOPE = "supply-chain-guard/agent"
-AGENT_KEYS = {"token_env", "mapping"}
+AGENT_KEYS = {"token_env", "mapping", "team"}
 
 
 class ProxyConfigError(ValueError):
@@ -280,10 +280,13 @@ def load_agents(path: Path, approvers: tuple[str, ...], tool_key: str) -> list[A
     agents = []
     for index, spec in enumerate(doc["agents"], 1):
         if not isinstance(spec, dict) or set(spec) != AGENT_KEYS:
-            raise ProxyConfigError(f"{path}: agent {index} must have exactly token_env and mapping")
+            raise ProxyConfigError(f"{path}: agent {index} must have exactly token_env, mapping and team")
         token_env, mapping_name = spec["token_env"], spec["mapping"]
         if not isinstance(token_env, str) or not token_env or not isinstance(mapping_name, str) or not mapping_name:
             raise ProxyConfigError(f"{path}: agent {index} has an empty token_env or mapping")
+        team = spec["team"]
+        if not isinstance(team, str) or not team.strip():
+            raise ProxyConfigError(f"{path}: agent {index} needs a team, as non-blank text; got {team!r}")
         token = os.environ.get(token_env)
         if token is None:
             raise ProxyConfigError(f"token variable {token_env} is not set")
@@ -291,7 +294,7 @@ def load_agents(path: Path, approvers: tuple[str, ...], tool_key: str) -> list[A
             raise ProxyConfigError(f"token variable {token_env} is shorter than {MIN_TOKEN_LENGTH} characters")
         mapping_path = Path(mapping_name)
         mapping = load_mapping(mapping_path if mapping_path.is_absolute() else REPO_DIR / mapping_path, actions)
-        agents.append(Agent(token_env, token, mapping))
+        agents.append(Agent(token_env, token, replace(mapping, team=team)))
     for index, one in enumerate(agents):
         for other in agents[index + 1:]:
             if hmac.compare_digest(one.token.encode("utf-8"), other.token.encode("utf-8")):

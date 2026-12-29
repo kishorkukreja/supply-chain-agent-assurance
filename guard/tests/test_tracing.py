@@ -481,7 +481,7 @@ def test_approved_run_gets_its_own_trace_linked_to_the_first(tmp_path):
     _write_tracing(client, collector)
     mapping = __import__("guard.tests.proxy_helpers", fromlist=["mapping_file"]).mapping_file(tmp_path)
     agents = __import__("guard.tests.proxy_helpers", fromlist=["agents_file"]).agents_file(
-        tmp_path, [{"token_env": AGENT_ENV, "mapping": str(mapping)}],
+        tmp_path, [{"token_env": AGENT_ENV, "mapping": str(mapping), "team": "made-up-team"}],
     )
     from guard.proxy import open_context
     settings = load_settings(client)

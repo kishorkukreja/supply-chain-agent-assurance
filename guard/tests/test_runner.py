@@ -197,7 +197,7 @@ def approved_changes(tmp_path, skus):
     )
     client = settings_file(tmp_path)
     mapping = mapping_file(tmp_path)
-    agents = agents_file(tmp_path, [{"token_env": AGENT_ENV, "mapping": str(mapping)}])
+    agents = agents_file(tmp_path, [{"token_env": AGENT_ENV, "mapping": str(mapping), "team": "made-up-team"}])
     settings = load_settings(client)
     create_stores(settings)
     ctx = open_context(settings, data)

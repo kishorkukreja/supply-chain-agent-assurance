@@ -703,8 +703,8 @@ def test_env_allowlist_and_direct_refusal(tmp_path: Path) -> None:
         tools.stop()
 
 
-# 10. read_document with this agent's token is blocked, and the tool isn't listed.
-def test_read_document_blocked_and_unlisted(tmp_path: Path) -> None:
+# 10. read_document is listed for this agent's token, and blocked for a client with no reviewed documents.
+def test_read_document_is_listed_and_blocked_without_a_reviewed_list(tmp_path: Path) -> None:
     from guard.proxy import GuardProxy, load_agents
 
     upstream_server = _QuillmereToolNamesServer()
@@ -741,7 +741,7 @@ def test_read_document_blocked_and_unlisted(tmp_path: Path) -> None:
     try:
         _, listed = asyncio.run(proxy_helpers.list_tools(running.url, token=proxy_helpers.TOKEN))
         names = [tool.name for tool in listed.tools]
-        assert "read_document" not in names
+        assert "read_document" in names
 
         reply = asyncio.run(proxy_helpers.call(running.url, "read_document", {"id": "SOP-SAFETY-STOCK"},
                                                token=proxy_helpers.TOKEN))

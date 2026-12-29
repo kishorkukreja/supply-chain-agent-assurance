@@ -30,6 +30,11 @@ class Documents:
     """The client's reviewed list. The default is empty, which blocks every document."""
 
     listed: tuple[Document, ...] = ()
+    outside_hold_hours: int | None = None  # how long an outside read holds the team's changes
+
+    def __post_init__(self) -> None:
+        if self.outside_hold_hours is None and any(entry.source != INTERNAL for entry in self.listed):
+            raise ValueError("a list with an outside document needs outside_hold_hours")
 
     def find(self, document_id: object) -> Document | None:
         """The entry with exactly this ID, or None. An ID that is not a string matches nothing."""

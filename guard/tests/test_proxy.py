@@ -381,19 +381,19 @@ def test_every_agent_and_key_configuration_problem_refuses_start_without_secrets
     unknown_top = tmp_path / "unknown-top.yaml"
     unknown_top.write_text(yaml.safe_dump({"agents": [], "extra": True}))
     unknown_entry = agents_file(
-        tmp_path, [{"token_env": AGENT_ENV, "mapping": str(mapping), "extra": True}], "unknown-entry.yaml",
+        tmp_path, [{"token_env": AGENT_ENV, "mapping": str(mapping), "team": "t", "extra": True}], "unknown-entry.yaml",
     )
     missing_entry = agents_file(tmp_path, [{"token_env": AGENT_ENV}], "missing-entry.yaml")
     duplicate_tokens = agents_file(tmp_path, [
-        {"token_env": AGENT_ENV, "mapping": str(mapping)},
-        {"token_env": OTHER_ENV, "mapping": str(other_mapping)},
+        {"token_env": AGENT_ENV, "mapping": str(mapping), "team": "t"},
+        {"token_env": OTHER_ENV, "mapping": str(other_mapping), "team": "t"},
     ], "duplicate-tokens.yaml")
     duplicate_names = agents_file(tmp_path, [
-        {"token_env": AGENT_ENV, "mapping": str(mapping)},
-        {"token_env": OTHER_ENV, "mapping": str(same_name_mapping)},
+        {"token_env": AGENT_ENV, "mapping": str(mapping), "team": "t"},
+        {"token_env": OTHER_ENV, "mapping": str(same_name_mapping), "team": "t"},
     ], "duplicate-names.yaml")
     approver_name = agents_file(
-        tmp_path, [{"token_env": AGENT_ENV, "mapping": str(approver_mapping)}], "approver-name.yaml",
+        tmp_path, [{"token_env": AGENT_ENV, "mapping": str(approver_mapping), "team": "t"}], "approver-name.yaml",
     )
     secrets = (KEY, TOKEN, OTHER_TOKEN, "short-tool-key", "short-agent-token")
 
@@ -425,8 +425,8 @@ def test_every_agent_and_key_configuration_problem_refuses_start_without_secrets
     # Check every rule inside load_agents directly.
     load_cases = [
         (unknown_top, {AGENT_ENV: TOKEN}, "expected one non-empty"),
-        (unknown_entry, {AGENT_ENV: TOKEN}, "exactly token_env and mapping"),
-        (missing_entry, {AGENT_ENV: TOKEN}, "exactly token_env and mapping"),
+        (unknown_entry, {AGENT_ENV: TOKEN}, "exactly token_env, mapping and team"),
+        (missing_entry, {AGENT_ENV: TOKEN}, "exactly token_env, mapping and team"),
         (normal_agents, {}, f"{AGENT_ENV} is not set"),
         (normal_agents, {AGENT_ENV: "short-agent-token"}, f"{AGENT_ENV} is shorter"),
         (duplicate_tokens, {AGENT_ENV: TOKEN, OTHER_ENV: TOKEN}, "contain the same token"),
