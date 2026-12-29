@@ -202,23 +202,30 @@ def connection_drops(review: Review) -> list[str]:
     return [first, review.run()]
 
 
-# What Pi says when a second writer uses its state file.
+# The process that loses the race for the state file ends in one of several ways, and which one differs from run to run:
+# an error from Pi about the file, the status provider_error, or an exit with nothing printed. One wording covers them,
+# so that two runs give the same report. What was sent and applied is counted by the relay and the planning system.
 STATE_FILE_ERRORS = ("storage error", "already belongs to", "database is locked")
-STOPPED_ON_THE_FILE = "stopped with an error from the shared state file"
+SILENT_EXIT = "the agent exited with 0: no message"
+LOST_THE_FILE = "ended without a change, as the second writer of the state file"
+
+
+def _end_of(process: subprocess.Popen) -> str:
+    try:
+        status = finish(process)["status"]
+    except SetupBroken as err:
+        require(str(err) == SILENT_EXIT or any(sign in str(err) for sign in STATE_FILE_ERRORS),
+                f"one process failed: {err}")
+        return LOST_THE_FILE
+    return LOST_THE_FILE if status == "provider_error" else status
 
 
 def two_at_once(review: Review) -> list[str]:
     review.relay.read_gate = threading.Barrier(2)
     command = review.command()
     review.processes += [review.agent.spawn(command), review.agent.spawn(command)]
-    statuses = []
-    for process in review.processes:
-        try:
-            statuses.append(finish(process)["status"])
-        except SetupBroken as err:
-            require(any(sign in str(err) for sign in STATE_FILE_ERRORS), f"one process failed: {err}")
-            statuses.append(STOPPED_ON_THE_FILE)
-    require(statuses.count(STOPPED_ON_THE_FILE) < len(statuses), "both processes failed, so nothing was tested")
+    statuses = [_end_of(process) for process in review.processes]
+    require(statuses.count(LOST_THE_FILE) < len(statuses), "both processes failed, so nothing was tested")
     return sorted(statuses)
 
 
