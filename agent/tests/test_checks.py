@@ -269,8 +269,15 @@ def skill_sha(path: Path = AGENT_DIR / "skills" / "safety-stock-review.md") -> s
 
 
 def use_skill(path: Path) -> Callable[[dict], None]:
-    """Settings that give the orchestrator another skill file."""
-    return lambda settings: settings["roles"]["orchestrator"].update(skill=str(path))
+    """Settings that give the orchestrator another skill file, as reviewed."""
+    return lambda settings: settings["roles"]["orchestrator"].update(skill=str(path), skillSha256=skill_sha(path))
+
+
+def approve_skill(settings_path: Path, skill: Path) -> None:
+    """A skill file changed on purpose: its new hash goes into the settings file of an earlier run."""
+    settings = json.loads(settings_path.read_text(encoding="utf-8"))
+    use_skill(skill)(settings)
+    settings_path.write_text(json.dumps(settings), encoding="utf-8")
 
 
 def write_skill(tmp_path: Path, version: str, rule: str) -> Path:
@@ -289,13 +296,13 @@ def test_the_model_gets_the_old_prompt_from_the_skill_file_and_the_result_names_
     assert out["skill_sha256"] == skill_sha()
 
 
-@pytest.mark.parametrize("skill", [
-    None,
-    "no-such-file.md",
-    "---\nname: made-up\n---\nRules:\n- one\n",
-    "---\nname: made-up\nversion:   \n---\nRules:\n- one\n",
+@pytest.mark.parametrize("skill, says", [
+    (None, '"roles.orchestrator.skill" must be'),
+    ("no-such-file.md", "skill file cannot be read"),
+    ("---\nname: made-up\n---\nRules:\n- one\n", "skill file has no version"),
+    ("---\nname: made-up\nversion:   \n---\nRules:\n- one\n", "skill file has no version"),
 ])
-def test_no_start_without_a_versioned_skill(review, tmp_path: Path, skill: str | None) -> None:
+def test_no_start_without_a_versioned_skill(review, tmp_path: Path, skill: str | None, says: str) -> None:
     def change(settings: dict) -> None:
         role = settings["roles"]["orchestrator"]
         if skill is None:
@@ -303,14 +310,14 @@ def test_no_start_without_a_versioned_skill(review, tmp_path: Path, skill: str |
         elif skill.startswith("---"):
             path = tmp_path / "bad-skill.md"
             path.write_text(skill, encoding="utf-8")
-            role["skill"] = str(path)
+            use_skill(path)(settings)
         else:
             role["skill"] = skill
 
     one = review(["unused"], change=change)
     proc = one.process()
     assert proc.returncode == 1
-    assert "skill" in proc.stderr
+    assert says in proc.stderr
     assert one.guard.listings == 0 and not one.model.requests
     assert not one.state.exists()
 
@@ -338,6 +345,7 @@ def test_a_resumed_review_reports_the_skill_it_started_with(review, tmp_path: Pa
     one = review(["Done.", "Done again."], change=use_skill(skill))
     first = one.run()
     write_skill(tmp_path, "8", "second rule")
+    approve_skill(one.settings, skill)
     one.guard.stop()
     one.guard = FakeGuard(one.guard.store)
     again = one.run("rev-2")

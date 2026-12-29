@@ -35,6 +35,8 @@ export type RoleSettings = {
   /** The guard tools this role may be offered. */
   tools: string[];
   skill: string;
+  /** The SHA-256 of the reviewed version of the skill file. */
+  skillSha256: string;
   model: SarvamSettings;
 };
 
@@ -57,6 +59,7 @@ const positive = (value: unknown): value is number =>
 const positiveInt = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) > 0;
 const count = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0;
 const text = (value: unknown): value is string => typeof value === "string" && value.trim() !== "";
+const sha256Hex = (value: unknown): boolean => typeof value === "string" && /^[0-9a-f]{64}$/.test(value);
 const block = (value: unknown): Block => (value && typeof value === "object" ? value as Block : {});
 
 function need(ok: boolean, name: string, rule: string): void {
@@ -124,6 +127,7 @@ function checkRole(role: Role, settings: Block): void {
   const problem = toolListProblem(role, settings.tools as string[]);
   need(problem === null, `${name}.tools`, `changed: ${problem}`);
   need(text(settings.skill), `${name}.skill`, "the path of the skill file");
+  need(sha256Hex(settings.skillSha256), `${name}.skillSha256`, "64 lower-case hex characters, the SHA-256 of the skill file");
 
   const model = block(settings.model);
   for (const key of MODEL_TEXTS) {

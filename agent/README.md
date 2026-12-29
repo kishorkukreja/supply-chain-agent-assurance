@@ -85,7 +85,11 @@ The result's `drafts` holds every draft with its verdict, problems and unverifie
 
 The rules each role is given live in `skills/`, one file for each role: a short header with `name` and `version`, then the rules. The orchestrator's also names the documents that exist and the sub-agents. The code adds only the two opening lines that name the role, the item, the site and the guard. `settings.json` names each file in `roles.<role>.skill`, read relative to `agent/`. The agent refuses to start, before it connects to anything, if the setting or the file is missing, or the version is missing or blank.
 
-The result line and the trace's root span carry the orchestrator's `skill_version` and `skill_sha256` (of the whole file), also when text sending is off, and `versions.roles` has them for every role. A review keeps the skills it started with: the instructions are saved, so a resumed review uses and reports the saved ones even if a file has changed since. Change the version when you change the text.
+`roles.<role>.skillSha256` holds the SHA-256 of the reviewed version of that file, as 64 lower-case hex characters. A file whose bytes differ from it stops the start of a single review, a scheduled run and a resumed review. Nothing is sent, and a saved review is left as it was. If the change was not meant, restore the file and start again. To change a skill file on purpose: edit it, raise its `version`, have it reviewed by someone else, then put the hash from `sha256sum agent/skills/<file>` into `skillSha256` in the same commit.
+
+This is the agent's own check and not a control: whoever can edit `settings.json` can change the hash too.
+
+The result line and the trace's root span carry the orchestrator's `skill_version` and `skill_sha256` (of the whole file), also when text sending is off, and `versions.roles` has them for every role. A review keeps the skills it started with: the instructions are saved, so when a file and its `skillSha256` have both been changed since, a resumed review still uses and reports the saved ones. A file changed without its `skillSha256` refuses the resume.
 
 ## Checks on what goes in and out
 

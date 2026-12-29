@@ -437,6 +437,13 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   (case 4). A tool whose description or input form changed after review is hidden (case 9). After a change, the guard
   reads the level back, and a mismatch goes to a person (case 11). A reason with no number that matches the guard's
   data waits for a person (case 17).
+- **The agent refuses to start on a changed skill file.** `agent/settings.json` holds the reviewed SHA-256 of each role's
+  skill file, and a file that differs stops a single review, a scheduled run and a resumed review before anything is
+  connected to. This closes attack case 5 on the agent's side. It is the agent's own check and not a control. Kish has
+  not confirmed it.
+- A review that was cut off doesn't resume while a skill file differs from its reviewed version, even though it would use
+  its saved instructions. Its saved state is kept, and it resumes once the file is restored or approved. After an
+  approved change it goes on with the instructions it started with. Kish has not confirmed this either.
 - A review may take 15 minutes. 3 broken tool calls in a row end it. A model call or a read is retried at most twice.
 - With no daily cap set, a cost that can't be written to the ledger only gives a warning. With a cap set, it ends the
   review.
