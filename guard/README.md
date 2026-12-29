@@ -248,13 +248,15 @@ used or unresolved, is blocked and never held, so nobody can approve past a limi
 fired, the value moved and the current level.
 
 **Asked again with a new reason for a person.** An identical safety stock change that finds a pending or approved hold
-gets that hold, unless the change now has a reason for a person that the hold was made without: a hold label whose name
+gets that hold, unless the change now has a reason for a person that the hold was made without. The same call asked from
+another stock level has another fingerprint, so every pending or approved hold for it (the same arguments, whatever level
+it was judged from) is looked at, not only the one that is identical. The reason is a hold label whose name
 is not on the hold, or an `outside_document_read` that names an outside document the hold's label did not (one function,
 `guard.labels.new_hold_labels`, decides this here and when an approved hold is checked again). A label that has gone, or
 a new automatic one, is not a new reason. For a new reason, in the one transaction that judges the call:
 
-- The old hold moves to `cancelled` and its approval is gone. The `cancelled` line names the new labels and their
-  reasons. A new pending hold is added with the labels as judged now, so `list` and `show` show the approver the new
+- Each old hold that was made without a new reason moves to `cancelled` and its approval is gone, with a `cancelled`
+  line of its own that names the new labels and their reasons. One that already shows every reason is left as it is. A new pending hold is added with the labels as judged now, so `list` and `show` show the approver the new
   reason. The decision line that follows says it replaces the old hold, and why.
 - A hold that is running or raised is never closed this way. Its change row is still open, so the repeat is blocked
   and a person must check it.

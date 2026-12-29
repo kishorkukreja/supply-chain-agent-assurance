@@ -206,6 +206,61 @@ def test_a_repeat_that_breaks_a_limit_is_blocked_and_leaves_the_old_hold_as_it_i
     assert "cancelled" not in [line["event"] for line in audit_lines(ctx)]
 
 
+# --- Asked again from another stock level -------------------------------------------------------------------------------
+
+
+def at_level(ctx, level):
+    """The same files, but the guard now reads every item at this stock level, so a hold made earlier has another
+    fingerprint."""
+    return replace(ctx, data=helpers.planning(*(helpers.item(sku=sku, level=level) for sku in SKUS)))
+
+
+@pytest.mark.parametrize("is_approved", [False, True])
+def test_a_repeat_from_another_level_cancels_the_old_request_that_lacked_the_new_reason(tmp_path, is_approved):
+    ctx = required(tmp_path)
+    propose(ctx)
+    if is_approved:
+        approved(ctx, 1)
+    again, _ = read_then_ask_again(at_level(ctx, 99))
+    assert RULE in held_for(again) and again.hold_id == 2
+    assert rows(ctx) == [(1, "cancelled"), (2, "pending")]
+    assert "hold #1 is cancelled" in again.reason and ("approval is gone" in again.reason) is is_approved
+
+
+def test_the_old_approval_cannot_run_when_the_level_is_back(tmp_path):
+    ctx = required(tmp_path)
+    propose(ctx)
+    approved(ctx, 1)
+    again, _ = read_then_ask_again(at_level(ctx, 99))
+    assert RULE in held_for(again)
+    ran, tool = run_old(ctx)
+    assert not ran.allowed and tool.calls == [] and "hold #1 is cancelled, not approved" in ran.reason
+
+
+def test_a_repeat_from_another_level_with_nothing_new_cancels_nothing(tmp_path):
+    ctx = required(tmp_path)
+    propose(ctx)
+    again, _ = propose(at_level(ctx, 99))
+    assert held_for(again) == ["demand_not_read"] and again.hold_id == 2
+    assert rows(ctx) == [(1, "pending"), (2, "pending")]
+    assert "cancelled" not in [line["event"] for line in audit_lines(ctx)]
+
+
+def test_every_old_request_that_lacked_the_new_reason_is_cancelled_with_a_line_and_named(tmp_path):
+    ctx = required(tmp_path)
+    for level in (100, 99, 98):
+        propose(at_level(ctx, level))
+    approved(ctx, 2)
+    assert rows(ctx) == [(1, "pending"), (2, "approved"), (3, "pending")]
+    again, _ = read_then_ask_again(at_level(ctx, 97))
+    assert again.hold_id == 4 and rows(ctx) == [(1, "cancelled"), (2, "cancelled"), (3, "cancelled"), (4, "pending")]
+    for text in ("hold #1 is cancelled;", "hold #2 is cancelled and its approval is gone;", "hold #3 is cancelled,"):
+        assert text in again.reason, again.reason
+    assert f"they were made without {RULE}" in again.reason
+    [lines] = [[line for line in audit_lines(ctx) if line["event"] == "cancelled"]]
+    assert sorted(line["hold_id"] for line in lines) == [1, 2, 3] and all(RULE in line["reason"] for line in lines)
+
+
 # --- Running and raised holds -------------------------------------------------------------------------------------------
 
 

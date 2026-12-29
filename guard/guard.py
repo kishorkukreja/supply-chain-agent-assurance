@@ -884,27 +884,33 @@ def _hold_change(
 ) -> tuple[Decision, None, str | None]:
     """Hold a change, or find the hold it already has. Returns the decision, no change row, and what a failed commit loses.
 
-    A pending or approved hold for the same call that was made without a reason for a person the change has now is
-    cancelled first, in this transaction, and the change is held afresh. An approval never covers a reason it did not
-    show. A hold that is running or raised is left to `find_or_add`, which finds it.
+    Every pending or approved hold for the same call (the same arguments, from whatever stock level it was judged) that
+    was made without a reason for a person the change has now is cancelled first, in this transaction, and the change
+    is held afresh. An approval never covers a reason it did not show. A hold that is running or raised is left to
+    `find_or_add`, which finds it, and nothing is cancelled then.
     """
     settings = context.settings
-    old = queue.open_match(request)
-    news = [] if old is None or old.status not in ("pending", "approved") else new_hold_labels(old.labels, judged.labels)
-    if not news:
+    found = queue.open_match(request)
+    olds = [] if found is not None and found.status in ("running", "raised") else [
+        (old, news) for old in queue.unrun_holds(settings.client, request.agent, request.tool, request.args)
+        if (news := new_hold_labels(old.labels, judged.labels))]
+    if not olds:
         hold, new = queue.find_or_add(request, settings.max_hold_age_hours, settings.max_waiting_holds)
         if hold is None:
             return _queue_full(context, judged), None, None
         return _with_hold(judged, hold, new, replaced), None, _lost_hold(hold, new)
-    named = "; ".join(f"{label['name']}: {label['reason']}" for label in news)
-    queue.move(replace(old, trace_id=request.trace_id), "cancelled", (
-        f"{_cancelled(old)}: the same change is asked again with a new reason for a person ({named})"))
+    for old, news in olds:
+        named = "; ".join(f"{label['name']}: {label['reason']}" for label in news)
+        queue.move(replace(old, trace_id=request.trace_id), "cancelled", (
+            f"{_cancelled(old)}: the same change is asked again with a new reason for a person ({named})"))
+    gone = [old for old, _ in olds]
     hold, new = queue.find_or_add(request, settings.max_hold_age_hours, settings.max_waiting_holds)
-    stands = f"the cancellation of hold #{old.id} was not committed either, so it stays {old.status}"
+    stands = _cancellation_stands(gone)
     if hold is None:
-        return _queue_full(context, judged, old), None, stands
-    why = (f"{_cancelled(old)}, and this hold replaces it, because it was made without "
-           f"{', '.join(label['name'] for label in news)}")
+        return _queue_full(context, judged, gone), None, stands
+    names = list(dict.fromkeys(label["name"] for _, news in olds for label in news))
+    why = (f"{_cancelled_all(gone)}, and this hold replaces {'it' if len(gone) == 1 else 'them'}, because "
+           f"{'it was' if len(gone) == 1 else 'they were'} made without {', '.join(names)}")
     return _with_hold(judged, hold, new, replaced, why), None, f"{_lost_hold(hold, new)}; {stands}"
 
 
@@ -912,6 +918,18 @@ def _cancelled(old: Hold) -> str:
     """That the old hold is cancelled, and that an approval goes with it."""
     gone = " and its approval is gone" if old.status == "approved" else ""
     return f"hold #{old.id} is cancelled{gone}"
+
+
+def _cancelled_all(olds: list[Hold]) -> str:
+    return "; ".join(_cancelled(old) for old in olds)
+
+
+def _cancellation_stands(olds: list[Hold]) -> str:
+    """What stands when the commit that cancelled these holds fails."""
+    if len(olds) == 1:
+        return f"the cancellation of hold #{olds[0].id} was not committed either, so it stays {olds[0].status}"
+    each = ", ".join(f"#{old.id} ({old.status})" for old in olds)
+    return f"the cancellation of holds {each} was not committed either, so they stay as they were"
 
 
 def _cannot_judge(error: BaseException) -> str:
@@ -950,13 +968,13 @@ def _request(
     )
 
 
-def _queue_full(context: GuardContext, decision: Decision, cancelled: Hold | None = None) -> Decision:
+def _queue_full(context: GuardContext, decision: Decision, cancelled: list[Hold] | None = None) -> Decision:
     """A call that would wait for a person, from an agent whose waiting places are all taken.
 
-    `cancelled` is the hold that this call cancelled before it found no place. The words are the guard's own and name
+    `cancelled` are the holds that this call cancelled before it found no place. The words are the guard's own and name
     no label, because the agent reads them.
     """
-    before = "" if cancelled is None else f"{_cancelled(cancelled)}, because this call has a new reason for a person; "
+    before = "" if not cancelled else f"{_cancelled_all(cancelled)}, because this call has a new reason for a person; "
     return blocked(decision, f"{before}this agent already has the most requests that may wait for a person "
                              f"(max_waiting_holds: {context.settings.max_waiting_holds}), so this one is blocked and "
                              "not queued")

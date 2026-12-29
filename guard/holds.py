@@ -25,7 +25,8 @@ is one transaction, and the line for a state change is in the audit log before t
 is done and raised: they are committed first and the outcome line follows, as for a safety stock change.
 The fingerprint finds an identical call. It is not tamper protection: whoever can write to the file can change both.
 Asking again finds the same hold, unless a safety stock change now has a reason for a person that the hold was made
-without: the guard then cancels the old hold, pending or approved, and adds a new one with the labels as judged now.
+without: the guard then cancels every such old hold for the call, pending or approved, whatever stock level it was judged
+from, and adds a new one with the labels as judged now.
 Asking again can also be allowed (the group that held it no longer fires, for instance after a demand read). The change
 then runs by itself, and in the same transaction every pending or approved hold of that call is cancelled.
 """
