@@ -1476,7 +1476,8 @@ def assess(
     audit log, never anything the agent said. The reason check uses the stored reason text and the guard's own numbers.
     `asked_at` is None when the change is first judged, and the hold's created_at when an approval is checked again.
     `conn` is the connection the change record was read on, in the same transaction: the reviews are read on it too, as
-    they stood at `asked_at`, so a review that closes at the same moment is either wholly before or wholly after.
+    they stood at `asked_at`, so a review that closes at the same moment is either wholly before or wholly after. A
+    review that is closed does not count at first judging. When an approval is checked again, it counts as it stood.
     """
     verdict = _decide(p, state)
     if not verdict.allowed:
@@ -1502,6 +1503,8 @@ def assess(
     except AuditError as err:
         return blocked(decision, f"the audit log cannot be read, so the change is blocked: {err}"), None
     reviews = reviews_open_at(conn, context.settings.client, team, asked_at)
+    if approved_at is None:  # a review that was closed covers nothing at first judging, whatever the clock reads
+        reviews = [review for review in reviews if review.closed_at is None]
     facts = measure(
         abc_class=item.abc_class, unit_cost=item.unit_cost, current_level=current, new_value=p.new_value, floor=band.floor,
         protection_window=band.window, shelf_life_demand=band.shelf_life_demand,

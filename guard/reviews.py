@@ -29,13 +29,13 @@ import sys
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Callable, Sequence
+from typing import Sequence
 
 import yaml
 
 from guard.approvals import shown
 from guard.audit import AuditLog, entry
-from guard.change_record import ChangeRecord, Connection, RecordError, transaction, utc
+from guard.change_record import ChangeRecord, Clock, Connection, RecordError, read_time, transaction, utc
 from guard.holds import same_name
 from guard.review_run import run_in_review
 from guard.settings import REPO_DIR, client_clock, load_settings
@@ -184,16 +184,17 @@ def add_table(path: Path) -> bool:
 
 def open_review(
     path: Path, audit: AuditLog, roster: Sequence[tuple[str, str]], *, client: str, team: str,
-    pairs: Sequence[tuple[str, str]], hours: int, person: str, now: datetime,
+    pairs: Sequence[tuple[str, str]], hours: int, person: str, now: datetime | Clock,
 ) -> Review:
     """Open a review of these (sku, site) pairs for `team` and write its audit line, in one transaction.
 
     `roster` is (agent name, team) for every agent, from read_roster. The team must be in it, and the person must not
-    be one of the agents.
+    be one of the agents. `now` is a moment or the clock: a clock is read once the write lock is held.
     """
-    _check_new(roster, client, team, pairs, hours, person, now)
+    _check_new(roster, client, team, pairs, hours, person)
     stored = json.dumps([list(pair) for pair in pairs])
     with transaction(path) as conn:
+        now = _locked_time(now)
         read_reviews(conn, client)  # a damaged table is refused before anything is added to it
         opened = conn.execute(
             "INSERT INTO reviews (client, team, pairs, opened_at, expires_at, opened_by) VALUES (?, ?, ?, ?, ?, ?)",
@@ -207,10 +208,8 @@ def open_review(
 
 def _check_new(
     roster: Sequence[tuple[str, str]], client: str, team: str, pairs: Sequence[tuple[str, str]], hours: object,
-    person: str, now: datetime,
+    person: str,
 ) -> None:
-    if now.utcoffset() is None:
-        raise ReviewError("the clock gave a time without a time zone")
     if not all(_text(value) for value in (client, team, person)):
         raise ReviewError("a review needs a client, a team and a person, each as non-blank text")
     if type(hours) is not int or not 1 <= hours <= MAX_HOURS:
@@ -225,13 +224,25 @@ def _check_new(
         raise ReviewError("an agent never opens or closes a review: the name is an agent's")
 
 
+def _locked_time(now: datetime | Clock) -> datetime:
+    """The moment, read once the write lock is held. A change judged after the commit can then never be earlier than
+    the time written here."""
+    at = read_time(now)
+    if at.utcoffset() is None:
+        raise ReviewError("the clock gave a time without a time zone")
+    return at
+
+
 def close_review(
-    path: Path, audit: AuditLog, *, client: str, review_id: int, person: str, now: datetime,
+    path: Path, audit: AuditLog, *, client: str, review_id: int, person: str, now: datetime | Clock,
 ) -> tuple[Review, bool]:
-    """Close a review, also one past its time. Returns it and True; False, with nothing written, if it was closed."""
-    if now.utcoffset() is None or not _text(person):
-        raise ReviewError("closing a review needs a clock with a time zone and a person's name")
+    """Close a review, also one past its time. Returns it and True; False, with nothing written, if it was closed.
+
+    `now` is a moment or the clock: a clock is read once the write lock is held."""
+    if not _text(person):
+        raise ReviewError("closing a review needs a person's name")
     with transaction(path) as conn:
+        now = _locked_time(now)
         found = [review for review in read_reviews(conn, client) if type(review_id) is int and review.id == review_id]
         if not found:
             raise ReviewError(f"there is no review #{review_id} for client {client!r}")
@@ -349,15 +360,16 @@ def _parse(argv: Sequence[str]) -> argparse.Namespace:
     return options
 
 
-def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> list[str]:
+def _run(options: argparse.Namespace, clock: Clock | None) -> list[str]:
     settings = load_settings(options.client)
     path = settings.record_path
     if options.command == "add-table":
         added = add_table(path)
         where = shown(str(path))
         return [f"added the reviews table to {where}" if added else f"{where} already has it; nothing changed"]
-    now = (client_clock(settings) if clock is None else clock)()
+    clock = client_clock(settings) if clock is None else clock
     if options.command == "list":
+        now = clock()
         with Connection(path) as conn:
             reviews = [review for review in read_reviews(conn, settings.client) if review.closed_at is None]
         return [summary(review, now) for review in reviews] or ["no open reviews"]
@@ -365,18 +377,18 @@ def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> l
     if options.command == "open":
         review = open_review(path, audit, read_roster(options.agents), client=settings.client, team=options.team,
                              pairs=[tuple(pair) for pair in options.item], hours=options.hours, person=options.person,
-                             now=now)
+                             now=clock)
         return [f"review {review.id} opened for team {shown(review.team)} on {len(review.pairs)} item(s) until "
                 f"{review.expires_at.isoformat()}; close it with: close {review.id} --as NAME"]
     review, closed = close_review(path, audit, client=settings.client, review_id=options.id,
-                                  person=options.person, now=now)
+                                  person=options.person, now=clock)
     if closed:
         return [f"review {review.id} is closed"]
     when, who = review.closed_at.isoformat(), shown(str(review.closed_by))
     return [f"review {review.id} was already closed at {when} by {who}; nothing changed"]
 
 
-def _launch(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> int:
+def _launch(options: argparse.Namespace, clock: Clock | None) -> int:
     """Everything is read first, then the review is opened, the command runs and the same review is closed."""
     settings = load_settings(options.client)
     path, now = settings.record_path, (client_clock(settings) if clock is None else clock)
@@ -386,10 +398,10 @@ def _launch(options: argparse.Namespace, clock: Callable[[], datetime] | None) -
 
     def open_it() -> Review:
         return open_review(path, audit, roster, client=settings.client, team=options.team, pairs=pairs,
-                           hours=options.hours, person=options.person, now=now())
+                           hours=options.hours, person=options.person, now=now)
 
     def close_it(review: Review) -> tuple[Review, bool]:
-        return close_review(path, audit, client=settings.client, review_id=review.id, person=options.person, now=now())
+        return close_review(path, audit, client=settings.client, review_id=review.id, person=options.person, now=now)
 
     def how_to_close(review: Review) -> str:
         return shlex.join(["python", "-m", "guard.reviews", "--client", str(options.client), "close", str(review.id),
@@ -398,7 +410,7 @@ def _launch(options: argparse.Namespace, clock: Callable[[], datetime] | None) -
     return run_in_review(options.child, open_it, close_it, how_to_close)
 
 
-def main(argv: list[str] | None = None, clock: Callable[[], datetime] | None = None) -> int:
+def main(argv: list[str] | None = None, clock: Clock | None = None) -> int:
     try:
         options = _parse(sys.argv[1:] if argv is None else argv)
         if options.command == "run":

@@ -9,6 +9,7 @@ Whatever holds it here is `outside_review`.
 import inspect
 import re
 import sqlite3
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
 from types import SimpleNamespace
@@ -17,6 +18,7 @@ import numpy as np
 import pytest
 
 import guard.guard
+import guard.reviews
 from guard.approvals import approve, details
 from guard.approved import run_approved
 from guard.guard import Outcome, assess, check, guarded_call
@@ -362,6 +364,33 @@ def test_a_review_cannot_close_while_a_change_is_judged_so_the_change_comes_firs
 def test_a_review_closed_first_holds_the_change_made_at_the_same_moment(world):
     opened(world, [ITEM])
     closed(world, 1, DEC_2026)
+    decision, tool = propose(world.ctx, 101)
+    assert held_for(decision) == ["outside_review"] and label(decision)["reason"] == NO_REVIEW and tool.calls == []
+
+
+def test_a_change_that_got_the_lock_before_the_close_is_not_asked_after_the_close(world, monkeypatch):
+    opened(world, [ITEM])
+    real, ran = guard.reviews.transaction, []
+
+    @contextmanager
+    def another_caller_first(path):
+        monkeypatch.setattr(guard.reviews, "transaction", real)
+        world.ctx.clock.now = DEC_2026 + HOUR + MICRO
+        ran.append(propose(world.ctx, 101))  # it gets the write lock, and the clock moves on, while close waits
+        with real(path) as conn:
+            yield conn
+
+    monkeypatch.setattr(guard.reviews, "transaction", another_caller_first)
+    review, _ = closed(world, 1, world.ctx.clock)
+    [(decision, tool)] = ran
+    assert decision.allowed and len(tool.calls) == 1, decision.reason
+    assert review.closed_at >= DEC_2026 + HOUR + MICRO, "the close was written with a time from before it had the lock"
+
+
+def test_a_closed_review_stays_closed_when_the_clock_steps_back(world):
+    opened(world, [ITEM])
+    closed(world, 1, DEC_2026 + HOUR)
+    world.ctx.clock.now = DEC_2026 + HOUR - MICRO
     decision, tool = propose(world.ctx, 101)
     assert held_for(decision) == ["outside_review"] and label(decision)["reason"] == NO_REVIEW and tool.calls == []
 

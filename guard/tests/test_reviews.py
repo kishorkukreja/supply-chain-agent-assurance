@@ -2,12 +2,14 @@
 test_outside_review.py."""
 import json
 import sqlite3
-from contextlib import closing
+from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
 import pytest
 import yaml
+
+import guard.reviews
 
 from guard.audit import AuditError, AuditLog
 from guard.change_record import RecordError
@@ -20,7 +22,7 @@ from guard.reviews import (
     read_reviews, read_roster,
 )
 from guard.settings import REPO_DIR
-from guard.tests.helpers import DEC_2026, LABEL_SETTINGS, context, propose, settings as make_settings
+from guard.tests.helpers import DEC_2026, LABEL_SETTINGS, Clock, context, propose, settings as make_settings
 from guard.tests.message_helpers import Desk
 
 HOUR, MICRO = timedelta(hours=1), timedelta(microseconds=1)
@@ -223,6 +225,82 @@ def test_nothing_is_committed_when_the_audit_log_cannot_be_written(world):
     with pytest.raises(AuditError):
         closed(world, 1, audit=broken)
     assert rows(world)[0][7:] == (None, None)
+
+
+def write_lock_is_taken(path) -> bool:
+    other = sqlite3.connect(path, timeout=0.05)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        other.rollback()
+        return False
+    except sqlite3.OperationalError:
+        return True
+    finally:
+        other.close()
+
+
+def open_or_close(world, what, now):
+    """Open a review, or close the one that is there, with this clock or time."""
+    return opened(world, now=now) if what == "open" else closed(world, 1, now=now)
+
+
+@pytest.mark.parametrize("what", ["open", "close"])
+def test_the_clock_is_read_once_the_write_lock_is_held(world, what):
+    if what == "close":
+        opened(world)
+    seen = []
+
+    def clock():
+        seen.append(write_lock_is_taken(world.path))
+        return DEC_2026 + HOUR / 2
+
+    open_or_close(world, what, clock)
+    assert seen == [True]
+
+
+@contextmanager
+def waits_for_the_lock(monkeypatch, clock, wait):
+    """The write lock is granted `wait` later than it was asked for."""
+    real = guard.reviews.transaction
+
+    @contextmanager
+    def late(path):
+        clock.now += wait
+        with real(path) as conn:
+            yield conn
+
+    monkeypatch.setattr(guard.reviews, "transaction", late)
+    yield
+    monkeypatch.setattr(guard.reviews, "transaction", real)
+
+
+def test_a_review_opens_at_the_time_the_lock_was_granted(world, monkeypatch):
+    clock = Clock()
+    with waits_for_the_lock(monkeypatch, clock, timedelta(minutes=5)):
+        review = opened(world, now=clock)
+    assert review.opened_at == DEC_2026 + timedelta(minutes=5) and rows(world)[0][4] == review.opened_at.isoformat()
+    assert lines(world)[0]["at"].startswith("2026-12-23T09:05")
+
+
+def test_a_review_closes_at_the_time_the_lock_was_granted(world, monkeypatch):
+    opened(world)
+    clock = Clock()
+    with waits_for_the_lock(monkeypatch, clock, timedelta(minutes=5)):
+        review, changed = closed(world, 1, now=clock)
+    assert changed and review.closed_at == DEC_2026 + timedelta(minutes=5)
+    assert rows(world)[0][7] == review.closed_at.isoformat()
+
+
+@pytest.mark.parametrize("what", ["open", "close"])
+@pytest.mark.parametrize("bad, error", [(lambda: datetime(2026, 12, 23, 9), ReviewError), (lambda: 1 / 0, ZeroDivisionError)])
+def test_a_clock_that_fails_under_the_lock_rolls_back_and_writes_nothing(world, what, bad, error):
+    if what == "close":
+        opened(world)
+    before, written = rows(world), lines(world)
+    with pytest.raises(error):
+        open_or_close(world, what, bad)
+    assert rows(world) == before and lines(world) == written
+    assert not write_lock_is_taken(world.path)
 
 
 # --- Closing --------------------------------------------------------------------------------------------------------

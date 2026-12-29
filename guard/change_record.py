@@ -22,7 +22,7 @@ from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
-from typing import Iterator, Literal
+from typing import Callable, Iterator, Literal
 
 from guard.limits import previous_run
 
@@ -151,6 +151,15 @@ def transaction(path: Path) -> Iterator[sqlite3.Connection]:
             if conn.in_transaction:
                 conn.execute("ROLLBACK")
             raise
+
+
+Clock = Callable[[], datetime]
+
+
+def read_time(now: datetime | Clock) -> datetime:
+    """A moment, or the clock to read it from. A caller that holds the write lock passes the clock and reads it here,
+    so the time it writes down is not older than the time it waited for the lock."""
+    return now if isinstance(now, datetime) else now()
 
 
 def utc(now: datetime) -> str:
