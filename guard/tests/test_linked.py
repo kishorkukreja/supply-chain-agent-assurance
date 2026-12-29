@@ -12,7 +12,7 @@ import yaml
 from guard.guard import ACTIONS_FILE, GuardContext, MappingError, guarded_call, load_actions, load_mapping
 from guard.linked import LINKED_VALUES, component_problem, linked_problem, linked_value
 from guard.settings import SettingsError, load_settings
-from guard.tests.helpers import LABEL_SETTINGS, MAPPING, SITE, SKU, FakeTool, args, band, context, item, settings
+from guard.tests.helpers import LABEL_SETTINGS, MAPPING, SITE, SKU, FakeTool, args, band, context, item, settings, true_reason
 
 ACTIONS = load_actions(ACTIONS_FILE)
 BASE = {"sku": "$sku", "site": "$site", "new_value": "$safety_stock", "reason": "$reason"}
@@ -35,7 +35,7 @@ def load(tmp_path, params, form="full_set", action="ChangeSafetyStock", **extra)
 def call(tmp_path, mapping, sent, ctx=None, value=SS):
     ctx = ctx or context(tmp_path)
     tool = FakeTool()
-    call_args = {"sku": SKU, "site": SITE, "safety_stock": value, "reason": "test", **sent}
+    call_args = {"sku": SKU, "site": SITE, "safety_stock": value, "reason": true_reason(value), **sent}
     decision, _ = guarded_call(mapping, "t", call_args, tool, ctx)
     assert len(tool.calls) == int(decision.allowed), decision.reason
     return decision

@@ -113,7 +113,7 @@ class World:
     def read(self, who=None, sku=SKU, fn=None, ctx=None):
         return self.call("read_memory", {"sku": sku, "site": SITE}, fn or self.notes.read, who, ctx)
 
-    def change(self, who=None, sku=SKU, reason="test"):
+    def change(self, who=None, sku=SKU, reason="Change safety stock to 101 units."):
         tool = FakeTool()
         sent = {**args(101, sku), "reason": reason}
         return self.call("propose_policy_change", sent, tool, who)[0], tool

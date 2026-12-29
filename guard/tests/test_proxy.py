@@ -473,7 +473,7 @@ def test_end_to_end_with_real_tool_server_and_quillmere_agent_file(tmp_path):
         )
         read = asyncio.run(call(url, "get_policy", {"sku": "SKU1", "site": "SITE1"}))
         changed = asyncio.run(call(url, "propose_policy_change", {
-            "sku": "SKU1", "site": "SITE1", "safety_stock": 90, "reorder_point": 110, "reason": "made-up test",
+            "sku": "SKU1", "site": "SITE1", "safety_stock": 90, "reorder_point": 110, "reason": "made-up test: safety stock 90",
         }))
         assert status(read) == status(changed) == "allowed"
         assert read.structured_content["safety_stock"] == 100

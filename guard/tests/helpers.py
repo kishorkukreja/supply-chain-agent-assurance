@@ -149,7 +149,12 @@ def right_reorder_point(value, avg: float | None = AVG, lead: float | None = LEA
 
 def args(value, sku: str = SKU, site: str = SITE, reorder_point=None) -> dict:
     reorder_point = right_reorder_point(value) if reorder_point is None else reorder_point
-    return {"sku": sku, "site": site, "safety_stock": value, "reorder_point": reorder_point, "reason": "test"}
+    return {"sku": sku, "site": site, "safety_stock": value, "reorder_point": reorder_point, "reason": true_reason(value)}
+
+
+def true_reason(value) -> str:
+    """A reason whose number the guard can match: the level being asked for."""
+    return f"Change safety stock to {value} units." if type(value) in (int, float) else "test"
 
 
 def propose(ctx: GuardContext, value, sku: str = SKU, site: str = SITE, tool: FakeTool | None = None,

@@ -70,6 +70,7 @@ class Facts:
     reason_blank: bool = False
     reason_too_long: bool = False
     unmatched_reason_numbers: tuple[str, ...] | list[str] = ()
+    reason_has_no_number: bool = False  # no number in the reason matches the guard's data
     outside_documents: tuple[str, ...] | list[str] = ()  # outside documents the agent or its team read in time
     outside_hold_hours: int | None = None  # None: the client lists no documents
 
@@ -100,6 +101,7 @@ def measure(
     promo_free: np.ndarray, raised_before: tuple[bool, bool], run_raise_value_before: float | None,
     demand_read: bool | None = None, demand_read_hours: int | None = None, demand_read_min_days: int | None = None,
     reason_blank: bool = False, reason_too_long: bool = False, unmatched_reason_numbers: tuple[str, ...] = (),
+    reason_has_no_number: bool = False,
     outside_documents: tuple[str, ...] = (), outside_hold_hours: int | None = None,
 ) -> Facts:
     """Work out every number once.
@@ -130,7 +132,7 @@ def measure(
         run_raise_value_before=run_raise_value_before, demand_read=demand_read, demand_read_hours=demand_read_hours,
         demand_read_min_days=demand_read_min_days,
         reason_blank=reason_blank, reason_too_long=reason_too_long,
-        unmatched_reason_numbers=tuple(unmatched_reason_numbers),
+        unmatched_reason_numbers=tuple(unmatched_reason_numbers), reason_has_no_number=reason_has_no_number,
         outside_documents=tuple(outside_documents), outside_hold_hours=outside_hold_hours,
     )
 
@@ -246,6 +248,8 @@ def _reason_not_matched(f: Facts, c: Cutoffs) -> str | None:
     if f.unmatched_reason_numbers:
         shown = ", ".join(f.unmatched_reason_numbers[:5])
         return f"the reason has numbers that the guard cannot match to its own data: {shown}"
+    if f.reason_has_no_number:
+        return "the reason has no number that matches the guard's data"
     return None
 
 
@@ -321,7 +325,7 @@ GROUPS: tuple[Group, ...] = (
     Group("a_item_cut", 9, HOLD, _a_item_cut, ("abc_class", "value_moved")),
     Group("demand_not_read", 14, HOLD, _demand_not_read, ("demand_read", "demand_read_hours", "demand_read_min_days")),
     Group("reason_not_matched", 15, HOLD, _reason_not_matched,
-          ("reason_blank", "reason_too_long", "unmatched_reason_numbers")),
+          ("reason_blank", "reason_too_long", "unmatched_reason_numbers", "reason_has_no_number")),
     Group("outside_document_read", 16, HOLD, _outside_document_read, ("outside_documents", "outside_hold_hours")),
     NO_GROUP,
     Group("raise_to_floor", 10, AUTO, _raise_to_floor, ("new_value", "floor")),

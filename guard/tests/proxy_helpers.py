@@ -211,7 +211,7 @@ def agents_file(tmp_path: Path, entries: list[dict], filename: str = "agents.yam
 
 def change_args(value: Any = 90) -> dict:
     return {"sku": helpers.SKU, "site": helpers.SITE, "safety_stock": value,
-            "reorder_point": helpers.right_reorder_point(value), "reason": "made-up test change"}
+            "reorder_point": helpers.right_reorder_point(value), "reason": helpers.true_reason(value)}
 
 
 def read_args(value: Any = 42) -> dict:

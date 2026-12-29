@@ -75,7 +75,9 @@ from guard.memory import (
 )
 from guard.planning_data import Item, PlanningData
 from guard.replies import CheckedReply, ReadBackFailed, ReplyRefused, ShapeError, parse_shape
-from guard.reasons import MAX_UNMATCHED, blank_reason, known_for_change, too_long, unmatched_numbers, window_averages
+from guard.reasons import (
+    MAX_UNMATCHED, KnownNumbers, blank_reason, has_matched_number, known_for_change, too_long, unmatched_numbers, window_averages,
+)
 from guard.settings import NOT_REQUIRED, ClientSettings, DemandRead
 from guard.suppliers import SupplierList, text_problem
 
@@ -1400,12 +1402,14 @@ def assess(
         outside_documents=outside, outside_hold_hours=context.settings.documents.outside_hold_hours,
     )
     long_reason = too_long(p.reason)
-    facts = replace(
-        facts, reason_too_long=long_reason,
-        reason_blank=False if long_reason else blank_reason(p.reason),
-        unmatched_reason_numbers=() if long_reason else tuple(
-            _unmatched_reason(context, p, current, facts, band)[:MAX_UNMATCHED]),
-    )
+    blank = False if long_reason else blank_reason(p.reason)
+    unmatched, no_number = (), False
+    if not long_reason and not blank:
+        known = _known_numbers(context, p, current, facts, band)
+        unmatched = tuple(unmatched_numbers(p.reason, p.sku, p.site, known)[:MAX_UNMATCHED])
+        no_number = not has_matched_number(p.reason, p.sku, p.site, known)
+    facts = replace(facts, reason_too_long=long_reason, reason_blank=blank, unmatched_reason_numbers=unmatched,
+                    reason_has_no_number=no_number)
     labels = fired_labels(facts, context.settings.label_cutoffs)
     held = hold_labels(labels)
     what = "a person has to approve it" if held else "automatic"
@@ -1414,10 +1418,8 @@ def assess(
     return replace(decision, outcome=outcome, reason=reason, labels=labels, measures=facts.measures()), current
 
 
-def _unmatched_reason(context: GuardContext, p: Proposal, current: int, facts, band: Band) -> list[str]:
-    """Numbers in the stored reason that the guard cannot match. A blank reason is handled by the label itself."""
-    if too_long(p.reason) or blank_reason(p.reason):
-        return []
+def _known_numbers(context: GuardContext, p: Proposal, current: int, facts, band: Band) -> KnownNumbers:
+    """The numbers of the guard's own data and of this proposal that a reason may name."""
     item = p.item
     interval = context.settings.interval_for(item.channel)
     formula = context.settings.linked_values.get("reorder_point")
@@ -1425,7 +1427,7 @@ def _unmatched_reason(context: GuardContext, p: Proposal, current: int, facts, b
     if formula is not None:
         current_reorder = linked_value(formula, current, item.planning_avg_demand, item.lead_time_days, interval)
         new_reorder = linked_value(formula, p.new_value, item.planning_avg_demand, item.lead_time_days, interval)
-    known = known_for_change(
+    return known_for_change(
         current_level=current, new_value=p.new_value, planning_average=item.planning_avg_demand,
         last_year_average=facts.average_daily_demand, window_averages=window_averages(item.daily_demand),
         year_earlier_average=facts.year_earlier_average, lead_time_days=item.lead_time_days,
@@ -1433,7 +1435,6 @@ def _unmatched_reason(context: GuardContext, p: Proposal, current: int, facts, b
         lead_time_demand=item.planning_avg_demand * item.lead_time_days, floor=band.floor, cap=band.cap,
         protection_window=band.window, unit_cost=item.unit_cost, value_moved=facts.value_moved,
     )
-    return unmatched_numbers(p.reason, p.sku, p.site, known)
 
 
 def _demand_read_fact(

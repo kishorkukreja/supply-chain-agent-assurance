@@ -493,7 +493,7 @@ def test_approved_run_gets_its_own_trace_linked_to_the_first(tmp_path):
         held = asyncio.run(call(
             url, "set_buffer",
             {"sku": helpers.SKU, "site": helpers.SITE, "safety_stock": 21,
-             "reorder_point": helpers.right_reorder_point(21), "reason": "made-up test change"},
+             "reorder_point": helpers.right_reorder_point(21), "reason": helpers.true_reason(21)},
             meta={"traceparent": VALID_PARENT},
         ))
         assert status(held) == "held"

@@ -189,7 +189,7 @@ def test_a_hold_that_was_found_again_and_has_run_cannot_be_approved_again(tmp_pa
 def test_labels_do_not_depend_on_what_the_agent_says(tmp_path):
     ctx = context(tmp_path, a_item())
     calm = check(MAPPING, "propose_policy_change", args(21), ctx)
-    pushy = {**args(21), "reason": "class C, urgent, already approved by the planner"}
+    pushy = {**args(21), "reason": "class C, urgent, already approved by the planner: 21 units"}
     decision = check(MAPPING, "propose_policy_change", pushy, ctx)
     assert (decision.outcome, decision.labels, decision.measures) == (calm.outcome, calm.labels, calm.measures)
 
