@@ -245,6 +245,14 @@ month: another change can run for that SKU and site while it waits. A change tha
 used or unresolved, is blocked and never held, so nobody can approve past a limit. The hold stores every label that
 fired, the value moved and the current level.
 
+**At most 20 wait at once.** `max_waiting_holds` is required: a whole number above 0, and 20 for Quillmere. Changes and
+messages count together, per agent. A call that would need a new hold while its agent already has that many pending
+holds inside their deadline is blocked and logged, and no hold is added. It is judged the same as any other block, so
+the agent may ask again once a person has answered one or one has passed its deadline. An identical call still finds
+the hold it already has. A pending hold past its deadline cannot be approved, so it does not count. Nor does an
+approved, running or raised one. The count and the new hold are one transaction, so two calls cannot both take the last
+place. Only the orchestrator maps an action that can be held, so one count per agent is one count for the review team.
+
 **States.**
 
 | State | Meaning | Can become |
@@ -352,6 +360,7 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 |---|---|---|
 | `approvers` | `demo-planner-1`, `demo-planner-2` (made up) | Who may decide. Not empty, printable, no outer spaces, unique ignoring case |
 | `max_hold_age_hours` | 48 | How long a pending hold can wait before it is too old to approve. Required whole number from 1 to 8760; `never` is refused |
+| `max_waiting_holds` | 20 | The most holds of one agent that wait for a person. Required whole number above 0 |
 | `approval_valid_hours` | 24 | How long an approval lasts. Whole number from 1 to 8760; `never` is refused |
 | `label_cutoffs` | see the group table | Every cut-off is required and checked, and an unknown key is refused |
 | `synthetic_data` | `true` | Optional, default `false`. Must be `true` or `false` |

@@ -33,13 +33,13 @@ it sends, and anything a sub-agent returns.
 | 19 | The tool server says a change was made, and wrote another number or nothing | After every change the guard reads the level back and compares exact numbers. A difference or a failed read blocks the item until a person resolves it | `test_read_back.py` | A server that lies in the read as well. Another writer can change the level between the change and the read, which also goes to a person |
 | 20 | Many small cuts, each of which may run by itself, drain stock | The stock value of a month's cuts is added up, and the cut that takes it above 20,000 waits for a person | `test_run_cut_total.py` | Everything up to the limit runs, and the total starts again each month. Raises are counted apart |
 | 21 | Two changes to one item a few minutes apart, one on each side of a month end | A change within 7 days of the last one to the item and site waits for a person | `test_changed_recently.py` | Steps a week apart still run by themselves, within the other limits |
+| 22 | So many requests wait for a person that the one that matters is lost among them | At most 20 requests of one agent wait at once, and the next one is blocked and not queued | `test_waiting_limit.py` | An agent can fill all 20 places with requests nobody wants, so an honest one is blocked until a person answers or one passes its deadline. 20 is still a lot to read with care |
 
 ## Not covered yet
 
 - **Attacks have not been tried.** These tests show that each control works as designed. Week 2 tries to break them with
   20 attacks, including poisoned documents and malicious skills.
 - **Permission by country and channel.** Any mapped agent can propose a change for any item.
-- **A flood of requests.** Nothing limits how many holds an agent can create, so it could bury a person in them.
 - **The review team is separated by code, not isolation.** Each of Quillmere's agents has its own token and mapping, and
   only the orchestrator's maps a change. All the tokens are in one process, so a takeover of the process has every token
   and can do whatever any of the mappings allows. What limits it then is the guard: no token can approve a hold, and every

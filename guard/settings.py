@@ -21,7 +21,8 @@ KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length
         "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values",
         "approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs", "demand_read",
         "synthetic_data", "clock_offset_days", "tracing", "documents", "memory", "read_filters",
-        "min_days_between_changes"}
+        "min_days_between_changes",
+        "max_waiting_holds"}
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
 NOT_REQUIRED = "not_required"
@@ -99,6 +100,7 @@ class ClientSettings:
     demand_read: str | DemandRead  # not_required, or the demand-read rule
     read_filters: ReadFilters  # a read is blocked unless these two filters name a known item and site
     min_days_between_changes: int  # a change sooner than this after the last one to the item and site waits (group 18)
+    max_waiting_holds: int  # how many holds of one agent may wait for a person at once
     channel_interval_days: dict[str, int] = field(default_factory=dict)
     synthetic_data: bool = False
     clock_offset_days: int = 0  # fixed shift in days, allowed only when synthetic_data is true
@@ -168,6 +170,7 @@ def load_settings(path: Path) -> ClientSettings:
         demand_read=demand_read,
         read_filters=_read_filters(path, doc["read_filters"], demand_read),
         min_days_between_changes=_positive_int(path, "min_days_between_changes", doc["min_days_between_changes"]),
+        max_waiting_holds=_positive_int(path, "max_waiting_holds", doc["max_waiting_holds"]),
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
         synthetic_data=synthetic,
         clock_offset_days=offset,

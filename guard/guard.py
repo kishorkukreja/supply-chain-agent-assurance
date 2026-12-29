@@ -829,7 +829,10 @@ def _change(
         judged, current = assess(context, p, state, decision, agent=trail.agent, team=team)
         if judged.outcome is Outcome.HOLD:
             request = _request(context, judged, trail, {"current_level": current}, judged.measures["value_moved"])
-            hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours)
+            hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours,
+                                          context.settings.max_waiting_holds)
+            if hold is None:
+                return _queue_full(context, judged), None, None
             return _with_hold(judged, hold, new, replaced), None, _lost_hold(hold, new)
         if not judged.allowed:
             return judged, None, None
@@ -851,7 +854,9 @@ def _hold(context: GuardContext, held: Held, decision: Decision, trail: Trail, n
     def step(queue: QueueTransaction) -> tuple[Decision, None, str | None]:
         replaced = queue.close_too_old(context.settings.client, trail.agent, decision.tool, trail.args)
         request = _request(context, decision, trail, held.resolved)
-        hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours)
+        hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours, context.settings.max_waiting_holds)
+        if hold is None:
+            return _queue_full(context, decision), None, None
         return _with_hold(decision, hold, new, replaced), None, _lost_hold(hold, new)
 
     def failure(error: BaseException) -> str:
@@ -869,6 +874,13 @@ def _request(
         labels=decision.labels, value_moved=value_moved,
         trace_id=trail.trace_id if isinstance(trail.trace_id, str) and trail.trace_id else None,
     )
+
+
+def _queue_full(context: GuardContext, decision: Decision) -> Decision:
+    """A call that would wait for a person, from an agent whose waiting places are all taken."""
+    return blocked(decision, f"this agent already has the most requests that may wait for a person "
+                             f"(max_waiting_holds: {context.settings.max_waiting_holds}), so this one is blocked and "
+                             "not queued")
 
 
 def _lost_hold(hold: Hold, new: bool) -> str | None:
