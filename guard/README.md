@@ -332,7 +332,8 @@ before its pending deadline can still run within this approval window. The `expi
    hold and checks it is this agent's and approved, and ends having written nothing. Then the check runs, outside any
    transaction. A problem leaves the hold approved and unsent (see "A changed tool is hidden"). Then the clock is read
    again, so an approval that ran out during the check is expired and not run.
-1. In one transaction: expire old approved holds. The hold must exist, belong to this agent and client, and be approved. If
+1. In one transaction, whose time is the clock read once its write lock is held, so the time spent waiting for the lock
+   counts against the approval's deadline (`approve`, `reject`, `resolve` and `list` do the same): expire old approved holds. The hold must exist, belong to this agent and client, and be approved. If
    not, nothing changes, so one agent cannot cancel another's approval. Another agent or client is told only that the
    hold is not its own: the decision carries no status, action, parameters or contents.
 2. The tool name and arguments must be the approved ones. The approver must still be on the list and not be the
@@ -906,6 +907,10 @@ Limits of this control:
 - A hold that was approved before the tool changed waits: the runner leaves it approved and unsent, with one `run` line
   for each version of the tool seen while the proxy runs, and runs it once the reviewed tool is back. The approval still
   runs out at its deadline, after which the agent has to ask again.
+- A repeat that the check refuses is not judged, so it cancels no earlier request for the same change. An old approval
+  then stays until it runs, runs out, or a later repeat that is judged cancels it.
+- After a refused check the runner waits `retry_delay` (60 seconds) before it tries that hold again. A tool that is back
+  as reviewed less than 60 seconds before the approval's deadline can miss it, and the agent has to ask again.
 - Code that calls `guarded_call` or `run_approved` directly without `pin_check` is not covered. The proxy and the runner
   always pass it.
 

@@ -502,6 +502,19 @@ These are built in the commits that follow this one.
   times of day, and a number followed by a short unit such as `kg` or by a word with an accent.
 - A product in a reason, such as `8.959 x 16`, is accepted only when both numbers and the result match. It never counts
   as the one matched number a reason needs.
+- A repeat that the tool pin check refuses is not judged, so it cancels no earlier request for the same change. This is a
+  known limit.
+- After a refused pin check the runner waits 60 seconds before it tries a hold again. A tool that is back as reviewed
+  less than 60 seconds before the approval's deadline can miss it, and the agent has to ask again. This is a known limit.
+- A review that was closed never covers a change at first judging, even when the clock steps back. An approved hold that
+  is checked again keeps the as-it-stood rule, so an approval given before the review closed can still run.
+- The times of a review opening or closing, of an approval, a rejection or a resolve, and of a claim are read once the
+  write lock is held, so the time spent waiting for the lock counts against a deadline and a close cannot be written
+  with a time from before it waited. The time a change was asked stays the time it is judged by, and becomes the hold's
+  created_at.
+- A change asked again from another stock level cancels every old pending or approved request for the same call that was
+  made without a reason for a person the change has now, each with its own line. Before, only the identical request was
+  looked at, and an old approval could stay alive.
 
 **Open**
 

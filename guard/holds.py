@@ -43,7 +43,9 @@ from pathlib import Path
 from typing import Any, Iterator, Literal
 
 from guard.audit import AuditLog, entry
-from guard.change_record import ChangeRecord, Connection, RecordError, change_status, close_change, transaction, utc
+from guard.change_record import (
+    ChangeRecord, Clock, Connection, RecordError, change_status, close_change, read_time, transaction, utc,
+)
 from guard.exact import canonical
 
 VERSION_KEY = "holds_schema_version"
@@ -211,17 +213,20 @@ class HoldQueue:
         return [_hold(dict(zip(COLUMNS, row))) for row in rows]
 
     @contextmanager
-    def locked(self, now: datetime, audit: AuditLog) -> Iterator["QueueTransaction"]:
+    def locked(self, now: datetime | Clock, audit: AuditLog) -> Iterator["QueueTransaction"]:
         """One write transaction on the queue. Approved holds past their deadline are expired first.
 
-        Too-old pending holds stay listed. An exception inside rolls everything back, expiries too. `queue.conn` is
-        the transaction's connection, so a change can be reserved and a hold claimed together.
+        `now` is a moment, or the clock to read it from once the write lock is held: a caller that decides by a deadline
+        passes the clock, so the time it waited for the lock counts. `queue.now` is the time that was used. Too-old
+        pending holds stay listed. An exception inside rolls everything back, expiries too. `queue.conn` is the
+        transaction's connection, so a change can be reserved and a hold claimed together.
         """
-        if now.utcoffset() is None:
-            raise ValueError("the hold queue needs a time zone aware datetime")
         with transaction(self.path) as conn:
+            at = read_time(now)
+            if not isinstance(at, datetime) or at.utcoffset() is None:
+                raise ValueError("the hold queue needs a time zone aware datetime")
             _check_version(conn, self.path)
-            queue = QueueTransaction(conn, now.astimezone(timezone.utc), audit)
+            queue = QueueTransaction(conn, at.astimezone(timezone.utc), audit)
             queue.expire()
             yield queue
 

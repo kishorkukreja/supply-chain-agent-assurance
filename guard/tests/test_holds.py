@@ -299,3 +299,40 @@ def test_quillmere_names_made_up_approvers_allows_two_days_for_an_answer_and_one
     assert settings.approvers == ("demo-planner-1", "demo-planner-2")
     assert settings.max_hold_age_hours == 48 and settings.approval_valid_hours == 24
     assert settings.label_cutoffs == CUTOFFS
+
+
+# --- The clock is read once the write lock is held ----------------------------------------------------------------------
+
+
+def lock_is_taken(path) -> bool:
+    other = sqlite3.connect(path, timeout=0.05)
+    try:
+        other.execute("BEGIN IMMEDIATE")
+        other.rollback()
+        return False
+    except sqlite3.OperationalError:
+        return True
+    finally:
+        other.close()
+
+
+def test_a_clock_is_read_once_the_write_lock_is_held_and_its_time_is_the_queues(parts):
+    queue, log = parts
+    seen = []
+
+    def clock():
+        seen.append(lock_is_taken(queue.path))
+        return DEC_2026 + timedelta(hours=2)
+
+    with queue.locked(clock, log) as holds:
+        assert holds.now == DEC_2026 + timedelta(hours=2)
+    assert seen == [True]
+
+
+@pytest.mark.parametrize("bad", [lambda: DEC_2026.replace(tzinfo=None), lambda: "2026-12-23", lambda: None])
+def test_a_clock_that_gives_no_time_with_a_zone_is_refused_and_nothing_stays_locked(parts, bad):
+    queue, log = parts
+    with pytest.raises(ValueError, match="time zone"):
+        with queue.locked(bad, log):
+            pass
+    assert not lock_is_taken(queue.path)

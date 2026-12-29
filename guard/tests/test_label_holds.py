@@ -13,6 +13,7 @@ import os
 import sqlite3
 import tempfile
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -24,6 +25,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import guard.guard
+import guard.holds
 from guard.approvals import approve, list_order, main, reject, resolve, waited
 from guard.approved import run_approved
 from guard.change_record import ChangeRecord, RecordError, read_state, start_change
@@ -632,6 +634,72 @@ def test_a_pending_hold_past_its_deadline_says_which_deadline_passed(tmp_path):
     [expired] = [line for line in audit_lines(ctx) if line["event"] == "expired"]
     assert "was not approved before" in expired["reason"] and "deadline for a pending hold" in expired["reason"]
     assert expired["person"] == PLANNER and PLANNER in expired["reason"]
+
+
+@contextmanager
+def waits_for_the_lock(monkeypatch, ctx, wait):
+    """The write lock is granted `wait` after it was asked for, and the guard's clock moves on meanwhile."""
+    real = guard.holds.transaction
+
+    @contextmanager
+    def late(path):
+        ctx.clock.now += wait
+        with real(path) as conn:
+            yield conn
+
+    monkeypatch.setattr(guard.holds, "transaction", late)
+    yield
+    monkeypatch.setattr(guard.holds, "transaction", real)
+
+
+def test_an_approval_that_runs_out_while_the_run_waits_for_the_lock_does_not_run(tmp_path, monkeypatch):
+    ctx = context(tmp_path, a_item(), hold_hours=24, approval_hours=24)
+    held(ctx, 21)
+    approved(ctx)
+    sent, tool = hold_of(ctx).args, FakeTool()
+    with waits_for_the_lock(monkeypatch, ctx, 25 * HOUR):
+        decision, _ = run_approved(MAPPING, 1, "propose_policy_change", sent, tool, ctx)
+    assert not decision.allowed and tool.calls == [] and changes(ctx) == []
+    assert holds(ctx) == [(1, "expired", None)]
+    [expired] = [line for line in audit_lines(ctx) if line["event"] == "expired"]
+    assert expired["at"] == (DEC_2026 + 25 * HOUR).isoformat()
+
+
+def test_an_approval_given_while_the_deadline_passes_in_the_wait_for_the_lock_is_refused(tmp_path, monkeypatch):
+    ctx = context(tmp_path, a_item(), hold_hours=24)
+    held(ctx, 21)
+    with waits_for_the_lock(monkeypatch, ctx, 25 * HOUR):
+        with pytest.raises(HoldError, match="too old to run"):
+            approve(ctx.settings, ctx.holds, ctx.audit, 1, PLANNER, ctx.clock)
+    assert holds(ctx) == [(1, "expired", None)]
+
+
+def test_an_approval_is_stamped_with_the_time_the_lock_was_granted(tmp_path, monkeypatch):
+    ctx = context(tmp_path, a_item(), hold_hours=24, approval_hours=24)
+    held(ctx, 21)
+    with waits_for_the_lock(monkeypatch, ctx, HOUR):
+        approve(ctx.settings, ctx.holds, ctx.audit, 1, PLANNER, ctx.clock)
+    assert hold_of(ctx).decided_at == (DEC_2026 + HOUR).isoformat()
+    assert hold_of(ctx).expires_at == DEC_2026 + 25 * HOUR
+
+
+def test_a_clock_that_breaks_under_the_lock_runs_nothing_and_the_hold_stays_approved(tmp_path):
+    ctx = context(tmp_path, a_item())
+    held(ctx, 21)
+    approved(ctx)
+    sent, tool, reads = hold_of(ctx).args, FakeTool(), []
+
+    def breaks_on_the_second_reading():
+        reads.append(1)
+        if len(reads) > 1:
+            raise OSError("made-up clock failure")
+        return DEC_2026
+
+    decision, _ = run_approved(MAPPING, 1, "propose_policy_change", sent, tool, replace(ctx, clock=breaks_on_the_second_reading))
+    assert not decision.allowed and tool.calls == [] and changes(ctx) == []
+    assert holds(ctx) == [(1, "approved", None)]
+    assert "nothing runs" in decision.reason and "OSError" in decision.reason
+    assert audit_lines(ctx)[-1]["event"] == "run" and audit_lines(ctx)[-1]["outcome"] == "block"
 
 
 def test_a_fresh_call_after_the_deadline_is_held_again(tmp_path):

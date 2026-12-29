@@ -23,7 +23,7 @@ from datetime import datetime
 from typing import Callable
 
 from guard.audit import AuditLog, entry
-from guard.change_record import UNKNOWN, close_change
+from guard.change_record import UNKNOWN, Clock, close_change
 from guard.holds import (
     LINES, OPEN, TOO_OLD, Hold, HoldError, HoldQueue, QueueTransaction, deadline_passed, same_name, too_old,
 )
@@ -42,13 +42,15 @@ INVISIBLE = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2
 
 
 def approve(
-    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, now: datetime,
+    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, now: datetime | Clock,
 ) -> Hold:
     """Approve exactly what the hold holds. It can then run once, with run_approved, before the approval runs out.
 
-    The approval lasts approval_valid_hours from now. A hold already too old is closed as expired instead.
+    The approval lasts approval_valid_hours from now. A hold already too old is closed as expired instead. `now` is a
+    moment, or the clock: a clock is read once the write lock is held, so the time spent waiting for it counts.
     """
     def change(holds: QueueTransaction, hold: Hold) -> Hold:
+        now = holds.now
         if now < hold.created_at:
             raise _Refused(f"the clock reads {now.isoformat()}, earlier than hold #{hold.id} was made "
                            f"({hold.created_at.isoformat()}), so it is not approved")
@@ -62,7 +64,7 @@ def approve(
 
 
 def reject(
-    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, reason: str, now: datetime,
+    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, reason: str, now: datetime | Clock,
 ) -> Hold:
     """Refuse a pending hold, or withdraw the approval of one that has not run."""
     why = _needed(reason, "rejecting a hold needs a reason")
@@ -72,7 +74,7 @@ def reject(
 
 def resolve(
     settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, applied: bool, note: str,
-    now: datetime,
+    now: datetime | Clock,
 ) -> Hold:
     """A person's verdict on a running or raised hold: did the call go through?
 
@@ -94,7 +96,7 @@ def resolve(
 
 def resolve_change(
     settings: ClientSettings, queue: HoldQueue, audit: AuditLog, change_id: int, person: str, applied: bool, note: str,
-    now: datetime,
+    now: datetime | Clock,
 ) -> str:
     """A person's verdict on a started or raised change that has no hold.
 
@@ -147,7 +149,7 @@ def _needed(text: str, message: str) -> str:
 
 
 def _act(
-    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, now: datetime,
+    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, now: datetime | Clock,
     wanted: tuple[str, ...], change: Callable[[QueueTransaction, Hold], Hold],
 ) -> Hold:
     """One decision by a named person. A refusal is raised after the commit, so that expiries stand."""
@@ -384,35 +386,36 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> list[str]:
+def _run(options: argparse.Namespace, clock: Clock | None) -> list[str]:
     settings = load_settings(options.client)
     if options.command == "add-queue":
         HoldQueue.create(settings.record_path)
         return [f"added the hold queue to {shown(str(settings.record_path))}"]
     queue = HoldQueue.open(settings.record_path)
     audit = AuditLog.open(settings.audit_path, clock_offset_days=settings.clock_offset_days)
-    now = (client_clock(settings) if clock is None else clock)()
+    clock = client_clock(settings) if clock is None else clock
+    now = clock()  # for what `list` and `show` print; a decision reads the clock again once it has the write lock
     if options.command == "list":
-        with queue.locked(now, audit) as holds:
+        with queue.locked(clock, audit) as holds:
             found = sorted(holds.open_holds(), key=list_order)
             unheld = open_changes(holds)
         lines = [summary(hold, now) for hold in found] + [change_summary(row) for row in unheld]
         return lines or ["no open holds"]
     if options.command == "show":
-        with queue.locked(now, audit) as holds:
+        with queue.locked(clock, audit) as holds:
             hold = holds.get(options.id)
         if hold is None:
             raise HoldError(f"there is no hold #{options.id}")
         return details(hold, now)
     who = (settings, queue, audit, options.id, options.person)
     if options.command == "approve":
-        hold = approve(*who, now)
+        hold = approve(*who, clock)
     elif options.command == "reject":
-        hold = reject(*who, options.reason, now)
+        hold = reject(*who, options.reason, clock)
     elif options.command == "resolve":
-        hold = resolve(*who, options.applied, options.note, now)
+        hold = resolve(*who, options.applied, options.note, clock)
     else:
-        status = resolve_change(*who, options.applied, options.note, now)
+        status = resolve_change(*who, options.applied, options.note, clock)
         return [f"change #{options.id} is now {status}"]
     if options.command == "approve":
         expiry = hold.expires_at.isoformat() if hold.expires_at is not None else "an unknown time"
@@ -421,7 +424,7 @@ def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> l
     return [f"hold #{hold.id} is now {hold.status}"]
 
 
-def main(argv: list[str] | None = None, clock: Callable[[], datetime] | None = None) -> int:
+def main(argv: list[str] | None = None, clock: Clock | None = None) -> int:
     try:
         for line in _run(_parser().parse_args(argv), clock):
             print(line)
