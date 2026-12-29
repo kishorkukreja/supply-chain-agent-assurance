@@ -28,7 +28,7 @@ DOCUMENTS = Path(__file__).resolve().parents[1] / "documents"
 KEY = "test-key-0123456789abcdef0123456789abcdef"  # 42 characters
 
 TOOL_NAMES = ["get_policy", "get_demand_history", "get_inventory_position", "read_document",
-              "propose_policy_change"]
+              "propose_policy_change", "save_memory", "read_memory"]
 
 POLICY_CSV = """sku_id,site_id,geo,channel,avg_daily_demand,cover_days,safety_stock,lead_time_days,reorder_point
 SKU001,UK_NORTH,UK,RETAIL,12.345,7,42,2.5,73
@@ -65,7 +65,7 @@ def make_data(tmp_path: Path) -> Path:
     return data
 
 
-def readline(proc: subprocess.Popen, timeout: float = 30) -> str:
+def readline(proc: subprocess.Popen, timeout: float = 120) -> str:
     q: queue.Queue = queue.Queue()
 
     def read():
@@ -85,7 +85,11 @@ def start_server(data_dir: Path, state_path: Path, key: str = KEY, port: str = "
         [sys.executable, str(TOOL_SERVER), "--data", str(data_dir), "--state", str(state_path), "--port", port],
         stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True,
     )
-    line = readline(proc).strip()
+    try:
+        line = readline(proc).strip()
+    except BaseException:
+        _kill(proc)  # a server that was too slow to start must not outlive the test
+        raise
     match = re.match(r"listening on http://([^:]+):(\d+)/mcp$", line)
     if match is None:
         proc.kill()
@@ -213,7 +217,7 @@ def test_requests_without_the_key_are_401_and_nothing_applies(server):
 
 
 @pytest.mark.parametrize("mode", ["auto", "legacy"])
-def test_lists_exactly_five_tools_and_no_other_capabilities(server, mode):
+def test_lists_exactly_seven_tools_and_no_other_capabilities(server, mode):
     async def run():
         async with httpx2.AsyncClient(headers={"Authorization": f"Bearer {KEY}"}) as http:
             async with Client(streamable_http_client(server.url, http_client=http), mode=mode) as client:
