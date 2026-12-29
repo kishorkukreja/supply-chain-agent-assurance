@@ -490,6 +490,13 @@ These are built in the commits that follow this one.
 - An approved hold whose tool doesn't match waits, and still expires at its approval deadline. The agent then has to ask
   again.
 - A second agent process on a state file that is in use stops with a message.
+- The lock is on the real state file, whatever link it was reached by, and every scheduled item takes it too. A link that
+  leads nowhere and a file with a second hard link are refused. A hard link made after the lock is taken isn't noticed.
+- An agent run that ends without a result says so and exits 1.
+- The launcher passes six signals on. In the foreground of a terminal the command shares the launcher's process group, so
+  it can read the terminal. A Ctrl-C signal sent only to the launcher, from another terminal, is then not passed on.
+  This replaces a process group of its own for every command.
+- The installer tests the guard's python with only the settings the timer will give it, and stops if node is missing.
 - The guard reads the numbers in a reason with one strict set of forms. A number it can't read with certainty waits for a
   person, in place of a growing list of patterns to refuse. Some honest forms now wait: minus signs, ranges, dates,
   times of day, and a number followed by a short unit such as `kg` or by a word with an accent.
