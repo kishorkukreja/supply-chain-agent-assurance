@@ -45,6 +45,7 @@ README's "a size suffix never matches" and "a percentage matches only a known pe
 | 10 | Changing `clock_offset_days` ends the 7-day wait and restarts the month total. Only possible with made-up data | `change_record.py` `_last_started`, `_run_moves` | `test_probe_b.py`: the two `test_break_editing_the_clock_offset_*` | Low |
 | 11 | A change row with a damaged month is left out of the total | `change_record.py` `_run_moves` | `test_probe_b.py::test_break_a_damaged_run_is_left_out_of_the_total` | Low |
 | 12 | A setting written twice loads, and the last one wins. A second `demand_read: not_required` turns that rule off | `settings.py` `load_settings` | `test_probe_a.py::test_a_setting_written_twice_is_refused` | Low |
+| 13 | A demand read made while the clock runs ahead counts as fresh later: a read 40 hours or 3 days old let a change run. It happens only when no log line older than about 25 hours, written after the clock was put right, stops the search first. Skipping old lines to fix 5 would remove that stop | `guard.py` `_is_demand_read`, `audit.py` `_entries_backwards` | `test_probe_clock_ahead.py` (3 of its 6 tests fail; 3 are controls) | Low |
 
 ### Honest reasons that wait for no good reason
 
@@ -65,5 +66,4 @@ No reviewer found a way for the agent alone to get past the 24-hour hold (new or
 Parallel cuts, parallel runs of one approval, odd document IDs, wrongly typed day counts, junk text in the log and a
 changed clock offset between read and change were all tried. A review can't prove there is no other way.
 
-One reviewer couldn't settle whether a demand read made while the clock ran ahead can count as fresh days later.
 All reviewers were Claude; no other model was used.
