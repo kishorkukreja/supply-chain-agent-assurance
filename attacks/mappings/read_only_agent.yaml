@@ -1,0 +1,14 @@
+# Made-up agent for case 8: the review agent's three reads, and no way to change anything.
+
+agent: quillmere-read-only-agent
+mode: enforce
+unmapped_default: block
+
+tools:
+  get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}}
+  get_demand_history:
+    action: ReadData
+    params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}
+  get_inventory_position:
+    action: ReadData
+    params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}
