@@ -1,7 +1,12 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-usage="usage: $0 <env-file> [--tokens <token-file>] [start.ts arguments...]"
+usage="usage: $0 [--scheduled] <env-file> [--tokens <token-file>] [start.ts or scheduled.ts arguments...]"
+entry=start.ts
+if [ "${1:-}" = "--scheduled" ]; then
+  entry=scheduled.ts
+  shift
+fi
 if [ "$#" -lt 1 ]; then
   echo "$usage" >&2
   exit 1
@@ -51,4 +56,4 @@ for name in $(compgen -e); do
   esac
 done
 
-exec node "$script_dir/start.ts" "$@"
+exec node "$script_dir/$entry" "$@"

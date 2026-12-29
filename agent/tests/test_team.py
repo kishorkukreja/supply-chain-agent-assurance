@@ -48,7 +48,7 @@ TOKENS = {
 
 CHANGE = {
     "sku": SKU, "site": SITE, "safety_stock": 90, "reorder_point": helpers.right_reorder_point(90),
-    "reason": "made-up test change",
+    "reason": "Set safety stock to 90 units.",
 }
 PROPOSE = [call("propose_policy_change", CHANGE)]
 READ_DEMAND = [call("get_demand_history", {"sku": SKU, "site": SITE, "days": 28})]
@@ -253,7 +253,7 @@ def test_each_role_gets_its_own_tools_and_nothing_of_the_orchestrators_conversat
     assert out["status"] == "no_change_proposed"
     reads = ["get_policy", "get_demand_history", "get_inventory_position"]
     assert team.model.offered(ORCHESTRATOR) == [
-        *reads, "propose_policy_change", "ask_document_reader", "ask_item_reviewer"]
+        *reads, "propose_policy_change", "save_memory", "read_memory", "ask_document_reader", "ask_item_reviewer"]
     assert team.model.offered(READER) == ["read_document"]
     assert team.model.offered(REVIEWER) == reads
     for role in (READER, REVIEWER):

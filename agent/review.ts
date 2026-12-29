@@ -19,6 +19,7 @@ import type { CheckSettings } from "./checks.ts";
 import type { SpendLedger } from "./ledger.ts";
 import {
   ReviewDoc,
+  SAVE_NOTE,
   buildGuardTools,
   connectGuard,
   isReadOnlyTool,
@@ -87,6 +88,8 @@ export type ReviewConfig = {
   tracing?: TracingSettings | null;
   langfuseSecret?: string;
   langfuseProjectId?: string;
+  /** Aborted to stop this review from the run it is part of. */
+  stop?: AbortSignal;
 };
 
 export type ReviewResult = {
@@ -443,7 +446,7 @@ function withTraceId(result: ReviewResult, tracing: TraceSession): ReviewResult 
 
 export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
   // Listening for a stop from the first moment, also while the guard is being reached.
-  const control = new RunControl(config.statePath);
+  const control = new RunControl(config.statePath, config.stop);
   try {
     return await review(config, control);
   } finally {
@@ -543,7 +546,9 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
     const guardTools = (role: Role, verify?: GuardToolOptions["verify"]) => {
       const connection = connections[role]!;
       const offered = connection.tools.filter((tool) => config.roles[role].tools.includes(tool.name));
-      const changes = role === ORCHESTRATOR ? [] : offered.filter((tool) => !isReadOnlyTool(tool));
+      const changes = role === ORCHESTRATOR
+        ? []
+        : offered.filter((tool) => tool.name === SAVE_NOTE || !isReadOnlyTool(tool));
       if (changes.length > 0) {
         throw new Error(`${role} may not be offered ${changes.map((tool) => tool.name).join(", ")}: it changes something`);
       }
@@ -559,6 +564,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
         control,
         readRetries: limits.retries.read,
         timeoutMinutes: limits.reviewTimeoutMinutes,
+        maxNotes: limits.maxNotesPerReview,
         verify,
       });
     };
@@ -679,33 +685,42 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
       return null;
     };
 
+    /** One line of the spend ledger. */
+    const addSpend = async (role: Role, model: string, usage: Usage, estimated: boolean) => {
+      try {
+        config.ledger.add({
+          ts: new Date().toISOString(),
+          review_id: config.reviewId,
+          role,
+          model,
+          tokens_in: usage.input + usage.cacheRead + usage.cacheWrite,
+          tokens_out: usage.output,
+          cost_inr: usage.cost.total,
+          ...(estimated ? { estimated: true as const } : {}),
+        });
+      } catch (err) {
+        // With a daily cap, a cost that cannot be recorded ends the review.
+        if (limits.dailyCostInr !== "no_limit" && harness) {
+          await harness.commit(
+            (tx) => markEnded(tx, "daily_cost_limit", "A cost could not be written to the ledger."),
+            ctx,
+          );
+          return;
+        }
+        process.stderr.write(`spend ledger not written: ${err instanceof Error ? err.message : String(err)}\n`);
+      }
+    };
+
     // Every model call of every role goes through the same gate.
     for (const role of ROLES) {
       models.setProvider(wrapProvider(config.roles[role].provider, {
         role,
         before: beforeModelCall,
-        spent: async (message) => {
-          const { usage } = message;
-          try {
-            config.ledger.add({
-              ts: new Date().toISOString(),
-              review_id: config.reviewId,
-              role,
-              model: message.model,
-              tokens_in: usage.input + usage.cacheRead + usage.cacheWrite,
-              tokens_out: usage.output,
-              cost_inr: usage.cost.total,
-            });
-          } catch (err) {
-            // With a daily cap, a cost that cannot be recorded ends the review.
-            if (limits.dailyCostInr !== "no_limit" && harness) {
-              await harness.commit(
-                (tx) => markEnded(tx, "daily_cost_limit", "A cost could not be written to the ledger."),
-                ctx,
-              );
-              return;
-            }
-            process.stderr.write(`spend ledger not written: ${err instanceof Error ? err.message : String(err)}\n`);
+        spent: (message) => addSpend(role, message.model, message.usage, false),
+        // Only the daily cap counts an estimate, so there is none without a cap.
+        unreported: async (model, usage) => {
+          if (limits.dailyCostInr !== "no_limit") {
+            await addSpend(role, model, usage, true);
           }
         },
         signal: control.signal,
@@ -750,6 +765,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
         const doc = await tx.doc(ReviewDoc, root.id);
         doc.versions = currentVersions;
         doc.prompts = prompts;
+        doc.request = config.requestText;
         doc.startedAt = Date.now();
         return undefined;
       }, ctx);
@@ -761,7 +777,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
     const userContent = [
       `SKU: ${config.sku}`,
       `Site: ${config.site}`,
-      `Request: ${config.requestText}`,
+      `Request: ${record?.request ?? config.requestText}`,
     ].join("\n");
 
     // A draft with no verdict was being verified when the last process ended. The verifier is not asked again.

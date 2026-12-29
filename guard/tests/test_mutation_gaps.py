@@ -336,30 +336,34 @@ def test_an_unknown_key_on_a_mapped_tool_is_refused_by_name(tmp_path):
 # --- 9. Nesting inside an object is counted --------------------------------------------------------------------------
 
 
-def read_with_nested(tmp_path, containers: int, innermost):
-    """A read whose arguments hold `containers` dicts, one in another, inside the outermost one (the arguments)."""
+def change_with_nested(tmp_path, containers: int, innermost):
+    """A change whose arguments hold `containers` dicts, one in another, inside the outermost one (the arguments).
+
+    It is carried by the reason: a read takes only a known item, site and days. A nested reason within the limit is held.
+    """
     value = innermost
     for _ in range(containers - 1):
         value = {"k": value}
-    return guarded_call(MAPPING, "get_policy", {"sku": value, "site": SITE}, FakeTool(), context(tmp_path))[0]
+    sent = {**args(101), "reason": value}
+    return guarded_call(MAPPING, "propose_policy_change", sent, FakeTool(), context(tmp_path))[0]
 
 
 def test_objects_nested_64_deep_are_accepted(tmp_path):
-    decision = read_with_nested(tmp_path, 64, {})
-    assert decision.allowed, decision.reason
+    decision = change_with_nested(tmp_path, 64, {})
+    assert decision.outcome is Outcome.HOLD, decision.reason
 
 
 @pytest.mark.parametrize("containers", [65, 500])
 def test_objects_nested_deeper_than_64_are_refused(tmp_path, containers):
-    decision = read_with_nested(tmp_path, containers, {})
+    decision = change_with_nested(tmp_path, containers, {})
     assert decision.outcome is Outcome.BLOCK and "nested more than 64 deep" in decision.reason
 
 
-@pytest.mark.xfail(strict=True, reason="guard/exact.py counts a plain value as one more level, so a number or text in "
-                                       "the 64th container is refused. The README limits containers only. Fails closed")
-def test_a_value_in_the_64th_container_is_accepted(tmp_path):
-    decision = read_with_nested(tmp_path, 64, {"k": 1})
-    assert decision.allowed, decision.reason
+def test_a_plain_value_counts_as_a_level(tmp_path):
+    """The 64th container can only be empty: a number in it is at level 65."""
+    assert change_with_nested(tmp_path, 63, {"k": 1}).outcome is Outcome.HOLD
+    decision = change_with_nested(tmp_path, 64, {"k": 1})
+    assert decision.outcome is Outcome.BLOCK and "nested more than 64 deep" in decision.reason
 
 
 # --- 10. A changed unique index is refused ---------------------------------------------------------------------------

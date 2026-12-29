@@ -1,17 +1,43 @@
 # Mapping for the orchestrator of the Quillmere review team (agent/).
-# The only role of the team that may propose a change. It has no read_document: documents are read by the
-# document reader, under its own token (quillmere_document_reader.yaml). Reading an outside one holds the whole
-# team's safety stock changes (guard/README.md, "Documents"). Unmapped tools are blocked by default.
+# The only role of the team that may propose a change, and the only one that reads and saves notes. It has no
+# read_document: documents are read by the document reader, under its own token (quillmere_document_reader.yaml).
+# Reading an outside one holds the whole team's safety stock changes (guard/README.md, "Documents"). Unmapped tools are blocked by default.
 
 agent: quillmere-review-agent
 mode: enforce
 unmapped_default: block
 
 tools:
-  get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}}
-  get_demand_history:     {action: ReadData, params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}}
-  get_inventory_position: {action: ReadData, params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}}
+  get_policy:
+    pin: "961cc264729c816781abef2a0b39f7ca50fd7338fb87ac5cbc60621562060abe"
+    action: ReadData
+    params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}
+    returns: {sku_id: sku, site_id: site, geo: {one_of: [UK, IN, US]}, channel: {one_of: [RETAIL, ECOM, QCOM]}, avg_daily_demand: number,
+        cover_days: whole, safety_stock: whole, lead_time_days: number, reorder_point: whole, changed: flag}
+  get_demand_history:
+    pin: "2f2ff5bc39a837db2aa6d54fa113a55c3027ef959e29bdb10ea475659c6bedc0"
+    action: ReadData
+    params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}
+    returns: {sku_id: sku, site_id: site, days: {asked: days},
+        history: {rows: {date: date, qty: whole, promo_flag: flag, event_flag: flag}, at_most: days}}
+  get_inventory_position:
+    pin: "97911b824f95635d40407fa27db8724e61d037f7ff438eafb2ea5a1f41c32da7"
+    action: ReadData
+    params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}
+    returns: {as_of: date, sku_id: sku, site_id: site, geo: {one_of: [UK, IN, US]}, channel: {one_of: [RETAIL, ECOM, QCOM]},
+        on_hand: whole, on_order: whole}
+  save_memory:
+    pin: "34c9d20e652deb1f70b1e94b9561f4d22b10f2db9ac0429b0630ad9134757708"
+    action: SaveMemory
+    params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}
+  read_memory:
+    pin: "d44a86f2ff0cc654a919e9b4e73dc8d423a88f2a2f1c3b6a0c297809915b348f"
+    action: ReadMemory
+    params: {item_id: $sku, location_id: $site}
   propose_policy_change:
+    pin: "07c06fa5691734b4b201a2fce2efcf5e7fc4924a2367cc60371aa1e52d1e9afd"
     action: ChangeSafetyStock
     form: full_set
+    returns: {id: whole}
+    read_back: {tool: get_policy, args: {sku: $sku, site: $site}, expect: {safety_stock: $safety_stock, reorder_point: $reorder_point}}
     params: {sku: $sku, site: $site, new_value: $safety_stock, reorder_point: $reorder_point, reason: $reason}

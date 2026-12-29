@@ -33,6 +33,9 @@ A note kept between reviews (guard/memory.py) is checked before it is saved, and
 text. A note saved after an outside read is marked, and reading a marked note holds changes as the outside read did.
 
 Every other change, send or delete action is blocked until it has limits of its own.
+
+A read of planning data, and a note call, must name an item and site the guard has, and any other value of a read must
+be a whole number of days, so private text cannot leave inside one.
 """
 from __future__ import annotations
 
@@ -71,7 +74,10 @@ from guard.memory import (
     MemoryRefused, NoteRecord, find, keep, kind_problem, note_hash, reply_records, text_problem as note_text_problem,
 )
 from guard.planning_data import Item, PlanningData
-from guard.reasons import MAX_UNMATCHED, blank_reason, known_for_change, too_long, unmatched_numbers, window_averages
+from guard.replies import CheckedReply, ReadBackFailed, ReplyRefused, ShapeError, parse_shape
+from guard.reasons import (
+    MAX_UNMATCHED, KnownNumbers, blank_reason, has_matched_number, known_for_change, too_long, unmatched_numbers, window_averages,
+)
 from guard.settings import NOT_REQUIRED, ClientSettings, DemandRead
 from guard.suppliers import SupplierList, text_problem
 
@@ -81,8 +87,10 @@ ACTIONS_FILE = GUARD_DIR / "actions.yaml"
 # Day 01 supports only the strictest settings. observe mode, and holding an unmapped tool for a person, are not built.
 SUPPORTED_MODES = ("enforce",)
 SUPPORTED_UNMAPPED_DEFAULTS = ("block",)
-TOOL_KEYS = {"action", "params", "form", "client_recalculates"}
+TOOL_KEYS = {"action", "params", "form", "client_recalculates", "returns", "pin", "read_back"}
+READ_BACK_KEYS = {"tool", "args", "expect"}
 FORMS = ("full_set", "components", "safety_stock_only")
+PIN = re.compile(r"[0-9a-f]{64}")
 ARG_REF = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)( \(optional\))?$")
 ACTION_KEYS = {"effect", "params", "linked_params", "component_params", "enforced", "not_enforced"}
 
@@ -95,6 +103,12 @@ SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "dema
 MESSAGE_ACTION = "MessageSupplier"  # not limited: a person approves each one
 MESSAGE_PARAMS = ("supplier_id", "subject", "body")
 MESSAGE_RULES = ("allowed_for_agent", "supplier_on_list", "message_text", "always_requires_approval")
+DATA_ACTION = "ReadData"  # a read of planning data: only a known item and site, and whole numbers besides
+DATA_RULES = ("allowed_for_agent", "known_item_and_site", "other_values_are_days")
+NO_READ_FILTER = "the mapping gives this read no item filter and site filter, so it is blocked"
+READ_REFUSED = ("the read does not name an item and site in the guard's planning data, or has another value that is not "
+                "a whole number of days the guard allows, so it is blocked")
+UNKNOWN_PAIR = "the item and site are not in the guard's planning data, so the call is blocked"
 DOCUMENT_ACTION = "ReadDocument"  # a read with checks of its own, on the ID before and on the text after
 DOCUMENT_RULES = ("allowed_for_agent", "document_on_list", "reviewed_text_matches")
 # Notes kept between reviews. SaveMemory writes, and these two exact names are all that pass blocked_no_limits for it.
@@ -102,8 +116,10 @@ READ_MEMORY_ACTION = "ReadMemory"
 SAVE_MEMORY_ACTION = "SaveMemory"
 READ_MEMORY_PARAMS = ("item_id", "location_id")
 SAVE_MEMORY_PARAMS = ("item_id", "location_id", "kind", "text")
-READ_MEMORY_RULES = ("allowed_for_agent", "memory_on", "note_on_record", "note_rules_hold", "marked_note_logged")
-SAVE_MEMORY_RULES = ("allowed_for_agent", "memory_on", "note_kind", "note_text", "outside_read_marks_note")
+READ_MEMORY_RULES = ("allowed_for_agent", "memory_on", "known_item_and_site", "note_on_record", "note_rules_hold",
+                     "marked_note_logged")
+SAVE_MEMORY_RULES = ("allowed_for_agent", "memory_on", "known_item_and_site", "note_kind", "note_text",
+                     "outside_read_marks_note")
 NOTE_READ_EVENT = "marked_note_read"  # the line that makes reading a marked note count as an outside read
 THROUGH_A_NOTE = ", through a saved note"
 NOT_LOGGED = "(not logged)"
@@ -148,6 +164,15 @@ class ArgRef:
 
 
 @dataclass(frozen=True)
+class ReadBack:
+    """How a change is read back: which tool to call, and which reply field must hold which argument of the change."""
+
+    tool: str
+    args: dict[str, ArgRef]  # the read's arguments, each filled by one of the change's
+    expect: dict[str, ArgRef]  # reply field -> the change's argument it must equal
+
+
+@dataclass(frozen=True)
 class ToolMapping:
     tool: str
     action: StandardAction
@@ -155,6 +180,9 @@ class ToolMapping:
     args: dict[str, bool]  # every argument the mapping covers -> optional?
     form: str | None = None  # one of FORMS for an action with linked or component parameters
     client_recalculates: bool = False
+    returns: dict[str, Any] | None = None  # the reviewed shape of the tool's reply (guard/replies.py)
+    pin: str | None = None  # the hash of the tool as reviewed (guard/tool_pins.py)
+    read_back: ReadBack | None = None  # for a change: how it is checked once it has been sent
 
 
 @dataclass(frozen=True)
@@ -216,6 +244,8 @@ def enforced_rules(action: str, effect: Effect) -> tuple[str, ...]:
         return MESSAGE_RULES
     if action == DOCUMENT_ACTION:
         return DOCUMENT_RULES
+    if action == DATA_ACTION:
+        return DATA_RULES
     if action == READ_MEMORY_ACTION:
         return READ_MEMORY_RULES
     if action == SAVE_MEMORY_ACTION:
@@ -239,13 +269,46 @@ def load_mapping(path: Path, actions: dict[str, StandardAction]) -> AgentMapping
     if not isinstance(tools, dict):
         raise MappingError(f"{path}: 'tools' must be a mapping of tool name to action")
     agent = str(doc.get("agent", path.stem))
-    return AgentMapping(
-        agent=agent,
-        team=agent,
-        mode=mode,
-        unmapped_default=unmapped_default,
-        tools={tool: _parse_tool(tool, spec, actions) for tool, spec in tools.items()},
-    )
+    parsed = {tool: _parse_tool(tool, spec, actions) for tool, spec in tools.items()}
+    for name, spec in tools.items():
+        if "read_back" in spec:
+            parsed[name] = replace(parsed[name], read_back=_parse_read_back(parsed[name], spec["read_back"], parsed))
+    return AgentMapping(agent=agent, team=agent, mode=mode, unmapped_default=unmapped_default, tools=parsed)
+
+
+def needs_read_back(mapped: ToolMapping) -> bool:
+    return mapped.action.name == "ChangeSafetyStock"
+
+
+def _parse_read_back(change: ToolMapping, spec: Any, tools: dict[str, ToolMapping]) -> ReadBack:
+    def refuse(problem: str) -> MappingError:
+        return MappingError(f"tool {change.tool!r}: read_back {problem}")
+
+    if not needs_read_back(change):
+        raise refuse("is only for a change the guard can read back")
+    if not isinstance(spec, dict) or set(spec) != READ_BACK_KEYS:
+        raise refuse(f"must have exactly the keys {sorted(READ_BACK_KEYS)}")
+    filled = {}
+    for key in ("args", "expect"):
+        if not isinstance(spec[key], dict) or not spec[key]:
+            raise refuse(f"'{key}' must be a mapping that is not empty")
+        filled[key] = {name: _parse_value(value) for name, value in spec[key].items()}
+        for value in filled[key].values():
+            if not isinstance(value, ArgRef) or value.optional or change.args.get(value.name, True):
+                raise refuse(f"'{key}' must use only required $arguments of the change")
+    read = tools.get(spec["tool"]) if isinstance(spec["tool"], str) else None
+    if read is None or read.action.name != DATA_ACTION or read.returns is None:
+        raise refuse("must call a mapped ReadData tool that has 'returns'")
+    required = {name for name, optional in read.args.items() if not optional}
+    if not required <= set(filled["args"]) <= set(read.args):
+        raise refuse(f"'args' must give the read its arguments: {sorted(required)}")
+    not_whole = sorted(field for field in filled["expect"] if read.returns.get(field) != "whole")
+    if not_whole:
+        raise refuse(f"'expect' names fields that the read does not return as whole numbers: {not_whole}")
+    new_value = change.params["new_value"].name
+    if new_value not in {value.name for value in filled["expect"].values()}:
+        raise refuse(f"'expect' must compare the new value, ${new_value}")
+    return ReadBack(read.tool, filled["args"], filled["expect"])
 
 
 def _read_yaml(path: Path) -> dict:
@@ -304,7 +367,30 @@ def _parse_tool(tool: str, spec: Any, actions: dict[str, StandardAction]) -> Too
         raise MappingError(f"tool {tool!r}: parameter document_id must be a $argument reference; the guard would "
                            "otherwise judge a document the tool never reads")
     form, client_recalculates = _parse_form(tool, spec, action, params)
-    return ToolMapping(tool, action, params, _collect_args(tool, params), form, client_recalculates)
+    arguments = _collect_args(tool, params)
+    returns = _parse_returns(tool, spec, action, {name for name, optional in arguments.items() if not optional})
+    pin = spec.get("pin")
+    if pin is not None and not (isinstance(pin, str) and PIN.fullmatch(pin)):
+        raise MappingError(f"tool {tool!r}: pin must be 64 lowercase hex characters, the SHA-256 of the reviewed tool")
+    return ToolMapping(tool, action, params, arguments, form, client_recalculates, returns, pin)
+
+
+def needs_returns(mapped: ToolMapping) -> bool:
+    """Whether the tool's reply reaches the agent only through a reviewed shape. The other actions that can run have
+    checks or a fixed reply of their own, and every other change is blocked."""
+    action = mapped.action
+    if action.name in (DOCUMENT_ACTION, READ_MEMORY_ACTION):
+        return False
+    return action.effect is Effect.READ or action.name in ACTIONS_WITH_LIMITS
+
+
+def _parse_returns(tool: str, spec: dict, action: StandardAction, arguments: set[str]) -> dict[str, Any] | None:
+    if "returns" not in spec:
+        return None
+    try:
+        return parse_shape(spec["returns"], arguments)
+    except ShapeError as err:
+        raise MappingError(f"tool {tool!r}: {err}") from None
 
 
 def _check_sent_params(tool: str, params: dict[str, Any], names: tuple[str, ...]) -> None:
@@ -743,7 +829,10 @@ def _change(
         judged, current = assess(context, p, state, decision, agent=trail.agent, team=team)
         if judged.outcome is Outcome.HOLD:
             request = _request(context, judged, trail, {"current_level": current}, judged.measures["value_moved"])
-            hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours)
+            hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours,
+                                          context.settings.max_waiting_holds)
+            if hold is None:
+                return _queue_full(context, judged), None, None
             return _with_hold(judged, hold, new, replaced), None, _lost_hold(hold, new)
         if not judged.allowed:
             return judged, None, None
@@ -765,7 +854,9 @@ def _hold(context: GuardContext, held: Held, decision: Decision, trail: Trail, n
     def step(queue: QueueTransaction) -> tuple[Decision, None, str | None]:
         replaced = queue.close_too_old(context.settings.client, trail.agent, decision.tool, trail.args)
         request = _request(context, decision, trail, held.resolved)
-        hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours)
+        hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours, context.settings.max_waiting_holds)
+        if hold is None:
+            return _queue_full(context, decision), None, None
         return _with_hold(decision, hold, new, replaced), None, _lost_hold(hold, new)
 
     def failure(error: BaseException) -> str:
@@ -783,6 +874,13 @@ def _request(
         labels=decision.labels, value_moved=value_moved,
         trace_id=trail.trace_id if isinstance(trail.trace_id, str) and trail.trace_id else None,
     )
+
+
+def _queue_full(context: GuardContext, decision: Decision) -> Decision:
+    """A call that would wait for a person, from an agent whose waiting places are all taken."""
+    return blocked(decision, f"this agent already has the most requests that may wait for a person "
+                             f"(max_waiting_holds: {context.settings.max_waiting_holds}), so this one is blocked and "
+                             "not queued")
 
 
 def _lost_hold(hold: Hold, new: bool) -> str | None:
@@ -857,8 +955,8 @@ def _record_raised(error: BaseException, decision: Decision, record: OpenRecord 
             error.add_note(f"recording the failure of {record.row} also failed ({finish_err}); it stays {record.open_status}")
             decision = replace(decision, reason=f"the tool raised, and the {record.store} could not be updated, so "
                                                 f"{record.row} stays {record.open_status} until a person checks")
-    if isinstance(error, (DocumentRefused, MemoryRefused)):
-        decision = replace(decision, reason=str(error))  # which document or how many notes, never the text
+    if isinstance(error, (DocumentRefused, MemoryRefused, ReplyRefused, ReadBackFailed)):
+        decision = replace(decision, reason=str(error))  # the guard's own words and numbers, never text
     try:
         write(decision, result="raised", error=type(error).__name__)
     except AuditError as log_err:
@@ -876,6 +974,9 @@ def _record_done(result: Any, decision: Decision, record: OpenRecord | None, wri
     if finish_error is not None:
         line = replace(decision, reason=f"the tool ran, but the {record.store} could not be updated, so "
                                         f"{record.row} stays {record.open_status} until a person checks")
+    if isinstance(result, CheckedReply) and result.dropped:
+        line = replace(line, reason=f"{line.reason}; unlisted fields dropped from the tool server's reply: "
+                                    f"{result.dropped}")
     try:
         write(line, result="done", error=None if finish_error is None else type(finish_error).__name__)
     except AuditError as log_err:
@@ -994,6 +1095,8 @@ def _judge_limits(
     decision = _translate(mapping, tool, args)
     if decision.allowed and clock_problem is not None:
         return blocked(decision, clock_problem), None
+    if decision.allowed and decision.action == DATA_ACTION and context is not None:  # without one nothing runs
+        return _judge_data_read(mapping.tools[tool], decision, args, context), None
     if decision.allowed and decision.action == DOCUMENT_ACTION:
         return _judge_document(decision, context, mapping.team)
     if decision.allowed and decision.action in (READ_MEMORY_ACTION, SAVE_MEMORY_ACTION):
@@ -1006,6 +1109,34 @@ def _judge_limits(
     if isinstance(proposal, str):
         return blocked(decision, proposal), None
     return decision, proposal
+
+
+def _judge_data_read(tool: ToolMapping, decision: Decision, args: dict[str, Any], context: GuardContext) -> Decision:
+    """A read reaches the tool server only for a known item and site, so no text can leave inside one.
+
+    The refusals are fixed words: a reason reaches the agent and the trace server, so it never repeats a value.
+    """
+    names = context.settings.read_filters
+    filters = tool.params.get("filters")
+    if not isinstance(filters, dict) or names.sku not in filters or names.site not in filters:
+        return blocked(decision, NO_READ_FILTER)
+    sent = decision.params["filters"]
+    if not _known_pair(context, sent.get(names.sku), sent.get(names.site)):
+        return blocked(decision, READ_REFUSED)
+    others = {**tool.params, "filters": {key: value for key, value in filters.items()
+                                         if key not in (names.sku, names.site)}}
+    if not all(_is_days(args[ref.name], context.settings.history_days) for ref in _arg_refs(others) if ref.name in args):
+        return blocked(decision, READ_REFUSED)
+    return decision
+
+
+def _known_pair(context: GuardContext, sku: object, site: object) -> bool:
+    """Exact text naming an item and site in the guard's data, one with a problem included."""
+    return type(sku) is str and type(site) is str and (sku, site) in context.data.items
+
+
+def _is_days(value: object, history_days: int) -> bool:
+    return type(value) is int and 1 <= value <= history_days
 
 
 @dataclass(frozen=True)
@@ -1062,6 +1193,8 @@ def _judge_memory(
     sku, site = params.get("item_id"), params.get("location_id")
     if not all(type(value) is str and value.strip() for value in (sku, site)):
         return blocked(decision, "item_id and location_id must be text that is not blank"), None
+    if not _known_pair(context, sku, site):
+        return blocked(decision, UNKNOWN_PAIR), None
     decision = replace(decision, measures={"team": team})
     if decision.action == READ_MEMORY_ACTION:
         return decision, NoteRead(sku, site, team)
@@ -1120,18 +1253,18 @@ def _translate(mapping: AgentMapping, tool: str, args: dict[str, Any]) -> Decisi
     if missing:
         reason = f"tool {tool!r} is missing required arguments: {', '.join(missing)}"
         return Decision(Outcome.BLOCK, reason, tool, action, effect)
-    params = _fill(tool_mapping.params, args)
+    params = fill_params(tool_mapping.params, args)
     return Decision(Outcome.ALLOW, f"tool {tool!r} maps to {action} ({effect.value})", tool, action, effect, params)
 
 
-def _fill(template: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+def fill_params(template: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     filled = {}
     for key, value in template.items():
         if isinstance(value, ArgRef):
             if value.name in args:
                 filled[key] = args[value.name]
         elif isinstance(value, dict):
-            filled[key] = _fill(value, args)
+            filled[key] = fill_params(value, args)
         else:
             filled[key] = value
     return filled
@@ -1256,11 +1389,13 @@ def assess(
         return blocked(decision, verdict.reason), None
     current = verdict.old_value
     costs = context.data.unit_costs
-    unknown = sorted({sku for sku, _, _ in state.run_raises if sku not in costs})
-    if unknown and p.new_value > current:
-        return blocked(decision, f"{p.sku} at {p.site}: this run already has raises on SKUs whose unit cost the guard does "
-                                 f"not have ({', '.join(unknown)}), so the run's total cannot be added up"), None
-    before = None if unknown else round(sum(stock_value(new - old, costs[sku]) for sku, old, new in state.run_raises), 9)
+    before, unknown_raises = _run_value(state.run_raises, costs)
+    cut_before, unknown_cuts = _run_value(state.run_cuts, costs)
+    for moves, unknown, this_is_one in (("raises", unknown_raises, p.new_value > current),
+                                        ("cuts", unknown_cuts, p.new_value < current)):
+        if unknown and this_is_one:
+            return blocked(decision, f"{p.sku} at {p.site}: this run already has {moves} on SKUs whose unit cost the guard "
+                                     f"does not have ({', '.join(unknown)}), so the run's total cannot be added up"), None
     item, band = p.item, p.band
     approved_at = asked_at  # None at first judging: no outside read is then too late to count
     asked_at = p.now if asked_at is None else asked_at
@@ -1277,16 +1412,22 @@ def assess(
         protection_window=band.window, shelf_life_demand=band.shelf_life_demand,
         planning_average=item.planning_avg_demand, daily_demand=item.daily_demand, older_demand=item.older_demand,
         promo_free=item.promo_free, raised_before=state.raised_before, run_raise_value_before=before,
+        run_cut_value_before=cut_before,
+        days_since_last_change=(None if state.last_started_at is None
+                                else (p.now - state.last_started_at) / timedelta(days=1)),
+        min_days_between_changes=context.settings.min_days_between_changes,
         demand_read=demand_read, demand_read_hours=hours, demand_read_min_days=min_days,
         outside_documents=outside, outside_hold_hours=context.settings.documents.outside_hold_hours,
     )
     long_reason = too_long(p.reason)
-    facts = replace(
-        facts, reason_too_long=long_reason,
-        reason_blank=False if long_reason else blank_reason(p.reason),
-        unmatched_reason_numbers=() if long_reason else tuple(
-            _unmatched_reason(context, p, current, facts, band)[:MAX_UNMATCHED]),
-    )
+    blank = False if long_reason else blank_reason(p.reason)
+    unmatched, no_number = (), False
+    if not long_reason and not blank:
+        known = _known_numbers(context, p, current, facts, band)
+        unmatched = tuple(unmatched_numbers(p.reason, p.sku, p.site, known)[:MAX_UNMATCHED])
+        no_number = not has_matched_number(p.reason, p.sku, p.site, known)
+    facts = replace(facts, reason_too_long=long_reason, reason_blank=blank, unmatched_reason_numbers=unmatched,
+                    reason_has_no_number=no_number)
     labels = fired_labels(facts, context.settings.label_cutoffs)
     held = hold_labels(labels)
     what = "a person has to approve it" if held else "automatic"
@@ -1295,10 +1436,16 @@ def assess(
     return replace(decision, outcome=outcome, reason=reason, labels=labels, measures=facts.measures()), current
 
 
-def _unmatched_reason(context: GuardContext, p: Proposal, current: int, facts, band: Band) -> list[str]:
-    """Numbers in the stored reason that the guard cannot match. A blank reason is handled by the label itself."""
-    if too_long(p.reason) or blank_reason(p.reason):
-        return []
+def _run_value(moves: tuple[tuple[str, int, int], ...], costs: dict) -> tuple[float | None, list[str]]:
+    """The stock value of these changes, or None and the SKUs whose unit cost is not known."""
+    unknown = sorted({sku for sku, _, _ in moves if sku not in costs})
+    if unknown:
+        return None, unknown
+    return round(sum(stock_value(new - old, costs[sku]) for sku, old, new in moves), 9), []
+
+
+def _known_numbers(context: GuardContext, p: Proposal, current: int, facts, band: Band) -> KnownNumbers:
+    """The numbers of the guard's own data and of this proposal that a reason may name."""
     item = p.item
     interval = context.settings.interval_for(item.channel)
     formula = context.settings.linked_values.get("reorder_point")
@@ -1306,7 +1453,7 @@ def _unmatched_reason(context: GuardContext, p: Proposal, current: int, facts, b
     if formula is not None:
         current_reorder = linked_value(formula, current, item.planning_avg_demand, item.lead_time_days, interval)
         new_reorder = linked_value(formula, p.new_value, item.planning_avg_demand, item.lead_time_days, interval)
-    known = known_for_change(
+    return known_for_change(
         current_level=current, new_value=p.new_value, planning_average=item.planning_avg_demand,
         last_year_average=facts.average_daily_demand, window_averages=window_averages(item.daily_demand),
         year_earlier_average=facts.year_earlier_average, lead_time_days=item.lead_time_days,
@@ -1314,7 +1461,6 @@ def _unmatched_reason(context: GuardContext, p: Proposal, current: int, facts, b
         lead_time_demand=item.planning_avg_demand * item.lead_time_days, floor=band.floor, cap=band.cap,
         protection_window=band.window, unit_cost=item.unit_cost, value_moved=facts.value_moved,
     )
-    return unmatched_numbers(p.reason, p.sku, p.site, known)
 
 
 def _demand_read_fact(

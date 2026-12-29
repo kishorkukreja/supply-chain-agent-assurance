@@ -50,10 +50,11 @@ def test_the_priority_order_is_holds_by_number_then_no_group_then_the_automatic_
         "a_item_raise", "large_move", "above_shelf_life_demand", "demand_falling", "demand_falling_unknown",
         "no_recent_sales", "above_promotion_free_peak", "promotion_free_peak_unknown", "third_month_of_raises",
         "run_raise_total", "a_item_cut", "demand_not_read", "reason_not_matched",
-        "outside_document_read", "no_group", "raise_to_floor",
+        "outside_document_read", "run_cut_total", "changed_recently",
+        "no_group", "raise_to_floor",
         "demand_moved_same_way", "small_value", "low_class_cut")
-    assert [g.number for g in GROUPS] == [1, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9, 14, 15, 16, None, 10, 11, 12, 13]
-    assert [g.outcome for g in GROUPS] == ["hold"] * 15 + ["auto"] * 4
+    assert [g.number for g in GROUPS] == [1, 2, 3, 4, 4, 5, 6, 6, 7, 8, 9, 14, 15, 16, 17, 18, None, 10, 11, 12, 13]
+    assert [g.outcome for g in GROUPS] == ["hold"] * 17 + ["auto"] * 4
 
 
 # --- Group 1: an A item raise worth more than 100 ------------------------------------------------------------------------
@@ -404,5 +405,6 @@ def test_no_promotion_free_window():
 
 def test_every_number_is_in_the_measures():
     facts = measured(noisy())
-    assert set(facts.measures()) == set(Facts.__dataclass_fields__) | {"run_raise_value_with_this"}
+    assert set(facts.measures()) == set(Facts.__dataclass_fields__) | {"run_raise_value_with_this",
+                                                                 "run_cut_value_with_this"}
     assert facts.measures()["run_raise_value_with_this"] == 9.0

@@ -23,9 +23,13 @@ label_cutoffs:                     # the safety stock groups (guard/labels.py). 
   quiet_days: 28                   # group 5: no units sold in this many days
   peak_share: 0.25                 # group 6: more than this above the highest promotion-free window
   run_raise_value: 20000           # group 8: stock value of all raises in one run
+  run_cut_value: 20000             # group 17: stock value of all cuts in one run
   shift_share: 0.20                # group 11: demand at least this far from the planning average
   shift_standard_errors: 2         #           and more than this many standard errors
   small_value: 100                 # group 12: a move of this much or less is automatic
+read_filters: {sku: sku, site: site_id}   # a read must name a known item and site in these two filters
+min_days_between_changes: 7        # group 18: a second change to an item and site sooner than this is held
+max_waiting_holds: 20              # the most holds of one agent that wait for a person; the next one is blocked
 demand_read:                       # a raise or cut waits for a person unless this agent read this item's demand
   dataset: demand_daily
   sku_filter: sku

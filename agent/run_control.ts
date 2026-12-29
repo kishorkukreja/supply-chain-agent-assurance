@@ -20,13 +20,20 @@ export class RunControl {
   private deadline = Number.POSITIVE_INFINITY;
   private readonly timer: ReturnType<typeof setInterval>;
   private readonly onSignal = () => this.stop.abort();
+  private readonly outerStop: AbortSignal | undefined;
 
-  constructor(statePath: string) {
+  /** `outerStop` is the stop of a larger run this review is part of. */
+  constructor(statePath: string, outerStop?: AbortSignal) {
     this.stopFile = stopFilePath(statePath);
     this.stopSignal = this.stop.signal;
     this.signal = AbortSignal.any([this.stop.signal, this.timeUp.signal]);
     process.once("SIGTERM", this.onSignal);
     process.once("SIGINT", this.onSignal);
+    this.outerStop = outerStop;
+    outerStop?.addEventListener("abort", this.onSignal, { once: true });
+    if (outerStop?.aborted) {
+      this.stop.abort();
+    }
     this.timer = setInterval(() => this.poll(), POLL_MS);
     this.timer.unref();
     this.poll();
@@ -56,6 +63,7 @@ export class RunControl {
     clearInterval(this.timer);
     process.removeListener("SIGTERM", this.onSignal);
     process.removeListener("SIGINT", this.onSignal);
+    this.outerStop?.removeEventListener("abort", this.onSignal);
   }
 
   private poll(): void {

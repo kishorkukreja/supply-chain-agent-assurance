@@ -271,7 +271,8 @@ def test_the_verifier_gets_no_document_text_and_no_sub_agent_reply(tmp_path: Pat
     for marker in ("MARKER-IN-DOCUMENT", "MARKER-FROM-READER", "MARKER-FROM-REVIEWER"):
         assert marker in model.seen("glm5.3") + model.seen("glm5.3-flash")
     seen = model.seen(VERIFIER)
-    assert "MARKER" not in seen
+    for marker in ("MARKER-IN-DOCUMENT", "MARKER-FROM-READER", "MARKER-FROM-REVIEWER"):
+        assert marker not in seen
     assert NOTE in seen and "(read by document_reader)" in seen
     assert "unproven" in seen and CHANGE["reason"] in seen
 

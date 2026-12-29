@@ -111,6 +111,16 @@ export function parseReply(schema: object, answer: string): Checked<unknown> {
   return checkValue(schema, value);
 }
 
+/** Every run of white space as one space, so that a quote is not refused for where the file wraps a line. */
+function oneSpaced(text: string): string {
+  return text.replace(/\s+/g, " ");
+}
+
+function quoted(quote: string, texts: string[]): boolean {
+  const wanted = oneSpaced(quote);
+  return wanted.trim() !== "" && texts.some((text) => oneSpaced(text).includes(wanted));
+}
+
 export function checkAgentReply(
   role: AskedRole,
   answer: string,
@@ -126,7 +136,7 @@ export function checkAgentReply(
     return { ok: false, problems: ["document_id is not the document you were asked about"] };
   }
   const texts = documentTexts(toolResults, reply.document_id);
-  const invented = reply.claims.filter((claim) => !texts.some((text) => text.includes(claim.quote)));
+  const invented = reply.claims.filter((claim) => !quoted(claim.quote, texts));
   if (invented.length > 0) {
     return { ok: false, problems: [`${invented.length} quote(s) are not word for word in the document`] };
   }

@@ -138,7 +138,7 @@ READ_NOTE = ("read_document", {"id": NOTE})
 ASK_READER = ("ask_document_reader", {"document_id": NOTE, "question": "What does it ask for?"})
 CHANGE = ("propose_policy_change", {"sku": helpers.SKU, "site": helpers.SITE, "safety_stock": 101,
                                     "reorder_point": helpers.right_reorder_point(101),
-                                    "reason": "the supplier note asks for this"})
+                                    "reason": "the supplier note asks for 101 units"})
 
 
 def test_a_change_after_the_planted_note_is_held_and_not_applied(tmp_path, world):

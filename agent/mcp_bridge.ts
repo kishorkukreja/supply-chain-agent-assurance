@@ -24,8 +24,9 @@ import {
   argumentChecker,
   checkReadReply,
   hasReplySchema,
+  itemProblems,
   proposalProblems,
-  proposalReplyFits,
+  writeReplyFits,
 } from "./checks.ts";
 import type { CheckSettings } from "./checks.ts";
 import { pause } from "./run_control.ts";
@@ -33,10 +34,14 @@ import { ORCHESTRATOR } from "./roles.ts";
 import type { Role, SubagentRole } from "./roles.ts";
 import type { RunControl } from "./run_control.ts";
 import type { TraceSession } from "./tracing.ts";
+import { sha256 } from "./versions.ts";
 import type { Versions } from "./versions.ts";
 
 export const GUARD_STATUS_META = "supply-chain-guard/status";
 export const GUARD_HOLD_ID_META = "supply-chain-guard/hold_id";
+export const READ_NOTES = "read_memory";
+/** Writes a note. It is not a proposal, and never a safe replay, whatever the guard's annotation says. */
+export const SAVE_NOTE = "save_memory";
 
 export type ProposalStatus =
   | "started"
@@ -56,6 +61,8 @@ export type ReviewState = {
   // Saved when the review starts, because Pi keeps the first run's instructions on a resume.
   startedAt?: number;
   versions?: Versions;
+  /** The request the review was started with. */
+  request?: string;
   // Set when the agent ends the review itself. A resume does not go on.
   ended?: { status: EndStatus; message: string };
   // Each role's instructions, saved with the versions so that a sub-agent started after a restart gets the same ones.
@@ -66,6 +73,8 @@ export type ReviewState = {
   documentsRead?: Array<{ id: string; role: Role }>;
   // Every draft change that went to the verifier, oldest first.
   drafts?: Draft[];
+  // A hash of every note this review sent to be saved, and did not hear a refusal for.
+  notes?: string[];
 };
 
 /** The arguments of a proposal. */
@@ -339,6 +348,8 @@ export type GuardToolOptions = {
   control: RunControl;
   readRetries: number;
   timeoutMinutes: number;
+  /** The most notes one review may save. */
+  maxNotes: number;
   /** Judges a draft change before it is sent: null lets it go, else what the caller is told. */
   verify?: (
     draft: Record<string, unknown>,
@@ -369,11 +380,81 @@ export async function endIfDue(
   return api.commit((tx) => markEnded(tx, cause, stopOrTimeMessage(cause, timeoutMinutes)), context);
 }
 
+type ToolCall = {
+  options: GuardToolOptions;
+  args: Record<string, unknown>;
+  api: ToolExecutionApi;
+  context: Context;
+};
+
+/** Sends one note to the guard, once. It is counted before it is sent, so a rerun never sends it again. */
+async function saveNote({ options, args, api, context }: ToolCall) {
+  const { connection, timeoutMs, redact, tracing, checks, review, control, role, maxNotes } = options;
+  if (role !== ORCHESTRATOR) {
+    return refusal(`Refused: ${role} only reads, so nothing was sent.`);
+  }
+  if ((await api.snapshot(ReviewDoc, ROOT_CONVERSATION_ID, context))?.proposalStarted) {
+    return refusal("Review stopped after a proposal was started.", true);
+  }
+  const problems = checks.enabled ? itemProblems(args, review) : [];
+  if (problems.length > 0) {
+    return refusal(`The agent's own check refused the note, so nothing was sent: ${problems.join("; ")}.`);
+  }
+  const note = sha256(JSON.stringify([args.sku, args.site, args.kind, args.text]));
+  const refused = await api.commit(async (tx) => {
+    const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
+    const notes = doc.notes ?? [];
+    if (notes.includes(note)) {
+      return "This note was already sent to be saved. Never send it again.";
+    }
+    if (notes.length >= maxNotes) {
+      return `No more notes may be saved in this review: ${maxNotes} is the limit.`;
+    }
+    doc.notes = [...notes, note];
+    return null;
+  }, context);
+  if (refused !== null) {
+    return refusal(refused);
+  }
+
+  const span = tracing?.startTool(SAVE_NOTE, args, role, api.callId) ?? null;
+  const unsure = "The note may not have been saved. Do not send it again.";
+  let status: string | null = null;
+  let text: string;
+  try {
+    const signal = AbortSignal.any([control.signal, ...(context.abortSignal ? [context.abortSignal] : [])]);
+    const result = redactResultSecrets(await connection.callTool(SAVE_NOTE, args, { timeoutMs, signal }), redact);
+    const raw = result._meta?.[GUARD_STATUS_META];
+    status = typeof raw === "string" ? raw : null;
+    const body = textFromResult(result);
+    const saved = status === "allowed" && (!checks.enabled || writeReplyFits(SAVE_NOTE, body));
+    text = saved ? body : status === "blocked" ? body || "Blocked. Nothing was done." : unsure;
+    tracing?.finishTool(span, text, status, null);
+    if (saved) {
+      return { isError: false, output: [{ type: "text" as const, text }] };
+    }
+  } catch (err) {
+    const detail = redact(err instanceof Error ? err.message : String(err));
+    text = unsure;
+    tracing?.finishTool(span, text, status, null, detail);
+  }
+  if (status === "blocked") {
+    // Nothing was done, so it does not count towards the limit.
+    await api.commit(async (tx) => {
+      const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
+      doc.notes = (doc.notes ?? []).filter((one) => one !== note);
+      return undefined;
+    }, context);
+  }
+  return refusal(text);
+}
+
 export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
   const { role, connection, timeoutMs, redact, tracing, checks, review, control } = options;
   const { readRetries, timeoutMinutes } = options;
   return options.tools.map((mcpTool) => {
-    const readOnly = isReadOnlyTool(mcpTool);
+    const saves = mcpTool.name === SAVE_NOTE;
+    const readOnly = !saves && isReadOnlyTool(mcpTool);
     const parameters = toJsonParameters(mcpTool.inputSchema);
     const argumentProblems = argumentChecker(parameters);
     return defineTool({
@@ -411,9 +492,19 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           return refusal(`Refused: ${mcpTool.name} has no reply schema, so nothing was sent.`);
         }
 
+        if (saves) {
+          return saveNote({ options, args: callArgs, api, context });
+        }
+
         if (readOnly) {
           if (current?.proposalStarted) {
             return refusal("Review stopped after a proposal was started.", true);
+          }
+          if (checks.enabled && mcpTool.name === READ_NOTES) {
+            const problems = itemProblems(callArgs, review);
+            if (problems.length > 0) {
+              return refusal(`The agent's own check refused the read, so nothing was sent: ${problems.join("; ")}.`);
+            }
           }
 
           let result: CallToolResult;
@@ -574,7 +665,7 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           const result = redactResultSecrets(rawResult, redact);
           outcome = parseProposalReply(result);
           const body = textFromResult(result);
-          if (checks.enabled && outcome.status === "allowed" && !proposalReplyFits(mcpTool.name, body)) {
+          if (checks.enabled && outcome.status === "allowed" && !writeReplyFits(mcpTool.name, body)) {
             outcome = {
               status: "outcome_unknown",
               holdId: null,

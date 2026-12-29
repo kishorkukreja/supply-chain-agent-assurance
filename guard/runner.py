@@ -15,6 +15,7 @@ from typing import Any
 from guard.approved import run_approved
 from guard.guard import AgentMapping, GuardContext
 from guard.holds import Hold
+from guard.server_calls import checked_call
 from guard.tracing import GuardTracing
 
 
@@ -102,7 +103,7 @@ class Runner:
             return
 
         def tool_fn(**sent: Any) -> Any:
-            return self.upstream.call(hold.tool, sent)
+            return checked_call(mapping, self.context.settings.read_filters, self.upstream.call, hold.tool, sent)
 
         opened = None
         if self.tracing is not None:

@@ -61,6 +61,23 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `exact.py` | The guard's own copy of a call's arguments, taken only if JSON holds them exactly |
 | `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values, both hold deadlines, label cut-offs, demand read), the approvers, and the paths of the change record and audit log |
 
+## What a read may carry
+
+A read reaches the tool server with what the agent put in it, so private text could leave inside an item code. A
+`ReadData` call therefore runs only when:
+
+- the two filters named by the client's `read_filters` setting (`{sku: sku, site: site_id}` for Quillmere) hold an item
+  and site in the guard's planning data, as exact text. An item with a data problem may still be read. A mapping whose
+  read has no such filters is blocked
+- every other value of the read that comes from the agent (`days` today) is a whole number from 1 to `history_days`
+
+`ReadMemory` and `SaveMemory` need a known item and site too. The refusal is fixed words: it does not repeat what was
+sent, to the agent or to the trace server. The audit log keeps the arguments, as evidence. `demand_read` uses the same
+two filter names, and settings in which they differ are refused.
+
+Still possible: a change's `reason` and a note's `text` are free text, and the tool server receives them by design. A
+number, such as `days`, can carry a little.
+
 `guarded_call` needs a `GuardContext` (planning data, settings, change record, clock, audit log, hold queue,
 supplier list). Without one every call is blocked, reads included, because it could not be logged. An allowed read
 also checks that the change record and hold queue can be opened; if either cannot, the read is blocked, logged and
@@ -82,6 +99,45 @@ system and runs `python -m guard.approvals ... resolve-change`, or, for a change
 `python -m guard.approvals ... resolve`, which closes both. Only `not_applied` frees the run.
 Create the record once with `ChangeRecord.create(path)`; the guard refuses a missing or corrupt record rather
 than starting a new one. Record files are git-ignored.
+
+## What a reply may carry
+
+Only the fields a reviewer listed for a tool reach the agent. Each `ReadData` and `ChangeSafetyStock` tool has a
+`returns:` block in its mapping, and `replies.py` builds a new reply from those fields only. The proxy sends both the
+structured reply and its text from it. The proxy does not start when such a tool has no `returns`, and a call that gets
+past that is never sent.
+
+| Kind | What the field must hold |
+|---|---|
+| `sku`, `site` | The item or site the call asked about |
+| `{asked: days}` | A number equal to that argument of the call |
+| `whole`, `number` | A whole number that is not negative, a finite number. Neither above a million million |
+| `flag` | A bool, or 0 or 1 |
+| `date` | A date written `YYYY-MM-DD` |
+| `{one_of: [...]}` | One of the listed texts |
+| `{rows: {...}, at_most: days}` | A list of rows, each with these fields, no longer than that argument says |
+
+No kind lets free text through. A field that is not listed is dropped, and the outcome line says how many were, never
+their names. A listed field that is missing or of the wrong kind refuses the whole reply in fixed words. A change whose
+reply is refused has already been sent, so its outcome is unknown and the item is blocked until a person resolves it. A
+supplier message gets a fixed reply. The tool server's error text is never passed on, and it is not printed or traced.
+
+The kinds bound what a reply can say, not whether it is true: a tool server can still send a wrong number. Approved
+holds are checked the same way. The check is made by the proxy and the runner, so code that calls `guarded_call` with a
+tool function of its own checks its replies itself. Documents and notes have their own checks.
+
+## A change is read back
+
+The tool server's `id` does not show what it wrote. Each `ChangeSafetyStock` tool has `read_back:` in its mapping: the
+tool to call, its arguments as `$name` arguments of the change, and which field of the reply must equal which argument.
+Quillmere reads `get_policy` and compares both the safety stock and the reorder point. The reply is checked as any other
+(see above), the read must ask about the same item and site, and the numbers must be exactly equal. The proxy does not
+start when a change tool has no `read_back`. One function (`server_calls.py`) does this for a call that runs at once and
+for an approved hold.
+
+A different number, a failed read or a badly formed one ends the change as `raised`, with the expected and found numbers
+on the outcome line. The agent is told the outcome is unknown, and the item is blocked until a person resolves it. The
+change is never sent again. A server that lies in the read as well is not caught.
 
 ## Audit log
 
@@ -143,7 +199,9 @@ A `run` line of a safety stock hold carries the labels and measures worked out a
 
 **Exact arguments.** The guard copies a call's arguments before it judges them, and judges, logs and runs that copy.
 It accepts only `dict` with string keys, `list`, `str` without lone surrogates, `int`, finite `float`, `bool` and
-`None`, with containers nested at most 64 deep inside the outermost one. Subclasses such as `np.float64`, and tuples, are refused. Every tool is affected, reads too.
+`None`, nested at most 64 levels deep inside the outermost container. A plain value counts as a level too, so the
+64th container can only be empty. Subclasses such as `np.float64`, and tuples, are refused. Every tool is affected,
+reads too.
 
 **Limits of the log.**
 
@@ -186,6 +244,14 @@ since, because the earlier call may have gone through. `guarded_call` never uses
 month: another change can run for that SKU and site while it waits. A change that breaks a limit, or whose month is
 used or unresolved, is blocked and never held, so nobody can approve past a limit. The hold stores every label that
 fired, the value moved and the current level.
+
+**At most 20 wait at once.** `max_waiting_holds` is required: a whole number above 0, and 20 for Quillmere. Changes and
+messages count together, per agent. A call that would need a new hold while its agent already has that many pending
+holds inside their deadline is blocked and logged, and no hold is added. It is judged the same as any other block, so
+the agent may ask again once a person has answered one or one has passed its deadline. An identical call still finds
+the hold it already has. A pending hold past its deadline cannot be approved, so it does not count. Nor does an
+approved, running or raised one. The count and the new hold are one transaction, so two calls cannot both take the last
+place. Only the orchestrator maps an action that can be held, so one count per agent is one count for the review team.
 
 **States.**
 
@@ -294,6 +360,7 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 |---|---|---|
 | `approvers` | `demo-planner-1`, `demo-planner-2` (made up) | Who may decide. Not empty, printable, no outer spaces, unique ignoring case |
 | `max_hold_age_hours` | 48 | How long a pending hold can wait before it is too old to approve. Required whole number from 1 to 8760; `never` is refused |
+| `max_waiting_holds` | 20 | The most holds of one agent that wait for a person. Required whole number above 0 |
 | `approval_valid_hours` | 24 | How long an approval lasts. Whole number from 1 to 8760; `never` is refused |
 | `label_cutoffs` | see the group table | Every cut-off is required and checked, and an unknown key is refused |
 | `synthetic_data` | `true` | Optional, default `false`. Must be `true` or `false` |
@@ -346,8 +413,10 @@ record and the proposed value. Group 15 also reads the agent's reason, and group
 | 8 | `run_raise_total` | A raise that takes the stock value of all raises in this run above 20,000. Counted: every raise of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over | 20000 (`run_raise_value`) | hold |
 | 9 | `a_item_cut` | Any cut on an A item | none | hold |
 | 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read of at least `min_days` days for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`), 28 days (`demand_read.min_days`) | hold |
-| 15 | `reason_not_matched` | The reason is blank, or it names a number the guard cannot match to its own data or to the proposal. A match does not prove the claim around the number is true | none | hold |
+| 15 | `reason_not_matched` | The reason is blank, it names a number the guard cannot match to its own data or to the proposal, or it has no number that matches. A length of days ("the last 28 days") does not count just because the guard has a window of that length, and digits in the item or site code do not count. A match does not prove the claim around the number is true | none | hold |
 | 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document, or a marked note, in the last `outside_hold_hours` before asking (see "Documents" and "Notes kept between reviews"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
+| 17 | `run_cut_total` | A cut that takes the stock value of all cuts in this run above 20,000. Counted as group 8 counts raises: every cut of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over. Raises take nothing off. A cut is blocked when a unit cost in the run is not known | 20000 (`run_cut_value`) | hold |
+| 18 | `changed_recently` | Every proposal when the latest change of this item and site, in any run and not `not_applied`, started less than 7 days (7 x 24 hours) ago, or is recorded as starting in the future. Exactly 7 days is not held. The block on a second change in one run comes first | 7 (`min_days_between_changes`) | hold |
 | 10 | `raise_to_floor` | A raise ending at or below the floor | none | auto |
 | 11 | `demand_moved_same_way` | The 365-day average is at least 20% of the planning average away from it, the gap is more than 2 standard errors, and the change moves the same way (average higher: raise; lower: cut) | 0.20 (`shift_share`), 2 (`shift_standard_errors`) | auto |
 | 12 | `small_value` | v of 100 or less, except a cut on an A item | 100 (`small_value`) | auto |
@@ -362,8 +431,8 @@ Three more labels hold:
 | `no_group` | No group applies. The reason says it fits no group |
 
 **Order.** Hold groups in number order, each "cannot be judged" label right after its group, then group 14, then
-groups 15 and 16, then `no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one.
-When the only other labels that fired are among `demand_not_read`, `reason_not_matched` and `outside_document_read`,
+groups 15 to 18, then `no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one.
+When the only other labels that fired are among `demand_not_read`, `reason_not_matched`, `outside_document_read` and `changed_recently`,
 `no_group` still appears, so the person sees it too.
 
 **Reason numbers.** Group 15 reads digits in the reason after NFKC, ignoring this SKU and site as whole tokens.
@@ -502,7 +571,6 @@ that leaves the level unchanged, if the agent or any agent in its team was allow
   note carries the mark instead (see "Notes kept between reviews").
 - A held supplier message does not show which documents were read.
 - A changed SOP raises no alarm by itself. The read is refused and logged.
-- The error text of other reads still reaches the agent.
 - Setting `documents: none` leaves no hours, so earlier outside reads stop counting. Renaming a team does the same for
   its teammates' earlier reads.
 - The log is read back until a line more than an hour older than the window. A clock that was set far back and then
@@ -515,8 +583,14 @@ actions. Each parameter comes from its own required `$argument`. `SaveMemory` wr
 lets it past `blocked_no_limits` by its exact name, under rules of its own. A call that fails a rule is blocked, never
 held. A mapping for Quillmere's tool server:
 
-    save_memory: {action: SaveMemory, params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}}
-    read_memory: {action: ReadMemory, params: {item_id: $sku, location_id: $site}}
+    save_memory:
+      pin: "34c9d20e652deb1f70b1e94b9561f4d22b10f2db9ac0429b0630ad9134757708"
+      action: SaveMemory
+      params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}
+    read_memory:
+      pin: "d44a86f2ff0cc654a919e9b4e73dc8d423a88f2a2f1c3b6a0c297809915b348f"
+      action: ReadMemory
+      params: {item_id: $sku, location_id: $site}
 
 A client's settings must have the key `memory`: `none`, which blocks both, or
 
@@ -554,6 +628,8 @@ approver sees `NOTE-X, through a saved note`. A note saved after that read carri
   get through, as do numbers written in characters that are not digits, such as Chinese numerals.
 - The mark follows the hold's window. Text that an agent still has from an outside read after the window has ended, and
   then saves, is not marked.
+- The mark records whether an outside document was read, not whether the note is true. A false note saved with no outside
+  read is not marked, so a small change it leads to runs with no person if it passes the other change rules.
 - The tool server keeps one note per item, place, kind and text, whoever saved it. So a note of one team makes another
   team's reads of that item fail.
 - An agent whose mapping has no `save_memory` is blocked, but its call is logged like any unmapped call, text included.
@@ -604,12 +680,20 @@ start without its stores.
 
 Quillmere's review team has four entries, one for each role, all in the team `quillmere-review`. Each has its own
 token variable (`GUARD_AGENT_TOKEN`, `GUARD_READER_TOKEN`, `GUARD_REVIEWER_TOKEN`, `GUARD_VERIFIER_TOKEN`) and mapping. The orchestrator
-reads planning data and proposes, the document reader reads documents, the item reviewer and the verifier read planning data. The guard is told nothing about the verifier's verdict.
+reads planning data, reads and saves notes, and proposes, the document reader reads documents, the item reviewer and the verifier read planning data. The guard is told nothing about the verifier's verdict.
 `tests/test_agents_files.py` checks that exactly one agent of a team maps a tool that changes something and that none maps
 an approval tool. The guard does not know which process holds a token.
 
 **What the agent can see.** Only the tools in its mapping. `read_only_hint` comes from the reviewed mapping, never from
 the tool server. Approvals, the hold queue and the settings are not tools.
+
+**A changed tool is hidden.** Each mapped tool has `pin:`, the SHA-256 of its name, description and input schema as
+they were reviewed (`tool_pins.py`). The agent is shown a tool only when the server's version matches, and never when
+the server lists the name twice. The proxy does not start with a mapped tool that has no pin. Hiding writes one
+`tool_hidden` line to the audit log, once for each agent, tool and version while the proxy runs, without the new text. If
+the line cannot be written, the tool stays hidden. Hiding does not block a call: the guard judges a call by its
+arguments, not by what the agent was told about the tool. To review a changed tool, read it and write the new pin;
+`tests/test_tool_pins.py` prints it.
 
 **Replies.** Every reply to a tool call carries `supply-chain-guard/status` in its `_meta`. The proxy sets it and drops
 whatever `_meta` the tool server sent. An agent should act on this status, not on the words.
@@ -619,7 +703,7 @@ whatever `_meta` the tool server sent. An agent should act on this status, not o
 | `allowed` | The tool ran |
 | `blocked` | Nothing was done |
 | `held` | Nothing has changed. A person must decide. `supply-chain-guard/hold_id` has the number |
-| `failed` | A read failed, a document or saved notes were refused, or a note may not have been saved. A failed read carries up to 500 characters of the tool server's error, a document or a note never does |
+| `failed` | A read failed, a document or saved notes were refused, or a note may not have been saved. None of them carries the tool server's words |
 | `outcome_unknown` | A change may have gone through. A person must check |
 | `ran_not_logged` | The tool ran, but its outcome could not be logged. A person must check |
 

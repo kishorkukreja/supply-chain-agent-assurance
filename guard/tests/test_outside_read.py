@@ -345,7 +345,7 @@ def test_show_names_the_documents_and_sets_the_agents_words_apart(tmp_path):
         lines = details(queue.get(held.hold_id), ctx.clock())
     assert "Outside documents read: NOTE" in lines
     heading = lines.index("The agent's words, not checked as fact:")
-    assert lines[heading + 1] == "  | test"
+    assert lines[heading + 1] == f"  | {args(101, 'SKU1')['reason']}"
     parameters = lines.index("Parameters:")
     assert not any('"reason"' in line for line in lines[parameters:heading])
 

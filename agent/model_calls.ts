@@ -22,6 +22,8 @@ export type ModelCallHooks = {
   before: (carriedInr: number) => Promise<string | null>;
   /** Told about every call that reported usage, also a failed one. */
   spent: (message: AssistantMessage) => Promise<void>;
+  /** Told about a call that was sent and reported no usage, with the most it can have used and cost. */
+  unreported: (model: string, worstCase: Usage) => Promise<void>;
   signal: AbortSignal;
   timeoutMs: number;
   retries: number;
@@ -77,6 +79,16 @@ function failure(model: Model<string>, message: string, usage: Usage): Assistant
   };
 }
 
+/** One token for every 2 characters of the request, which is high, and all the tokens the model may answer with. */
+function worstCase(model: Model<string>, context: unknown, maxTokens: number | undefined): Usage {
+  const usage = emptyUsage();
+  usage.input = Math.ceil(JSON.stringify(context).length / 2);
+  usage.output = Math.max(model.maxTokens, maxTokens ?? 0);
+  usage.totalTokens = usage.input + usage.output;
+  calculateCost(model, usage);
+  return usage;
+}
+
 /** The wait before a retry, or null when the provider asks for longer than the agent will wait. */
 function retryDelay(retryAfter: string | undefined, retry: number): number | null {
   if (retryAfter === undefined) {
@@ -123,6 +135,8 @@ export function wrapProvider(inner: Provider, hooks: ModelCallHooks): Provider {
       const signals = [hooks.signal, timeout, ...(options?.signal ? [options.signal] : [])];
       const span = hooks.tracing?.startModel(model.id, context, hooks.role) ?? null;
       let message: AssistantMessage | undefined;
+      // A call whose signal has already fired is never sent.
+      const sent = !signals.some((signal) => signal.aborted);
       try {
         const stream = invoke({
           ...(options as Options),
@@ -151,10 +165,17 @@ export function wrapProvider(inner: Provider, hooks: ModelCallHooks): Provider {
       if ((message.usage.cost?.total ?? 0) === 0 && reportedTokens(message.usage) > 0) {
         calculateCost(model, message.usage);
       }
+      const failed = message.stopReason === "error" || message.stopReason === "aborted";
       if (reportedTokens(message.usage) > 0) {
         await hooks.spent(message);
-      } else if (message.stopReason !== "error" && message.stopReason !== "aborted") {
-        message = failure(model, NO_USAGE, message.usage);
+      } else {
+        // Billed or not, nothing came back to say: it was cut off, or the answer had started.
+        if (sent && (signals.some((signal) => signal.aborted) || status === 200 || !failed)) {
+          await hooks.unreported(model.id, worstCase(model, context, options?.maxTokens));
+        }
+        if (!failed) {
+          message = failure(model, NO_USAGE, message.usage);
+        }
       }
       hooks.tracing?.finishModel(span, message);
       return { message, retryable: timedOut || status === 429 || status === 503, retryAfter };

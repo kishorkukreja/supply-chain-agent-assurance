@@ -27,6 +27,7 @@ from guard.proxy import (
     AGENT_SCOPE, STATUS, GuardProxy, ProxyConfigError, create_stores, load_agents, main as proxy_main, open_context,
 )
 from guard.settings import REPO_DIR, load_settings
+from guard.tests import helpers
 from guard.upstream import Upstream
 from guard.tests.proxy_helpers import (
     AGENT_ENV, KEY, OTHER_ENV, OTHER_TOKEN, QUILLMERE_TOKENS, TOKEN, CountingTools, ProxyProcess, ThreadApp,
@@ -58,16 +59,17 @@ def proxy(tmp_path, tools):
 def test_allowed_read_and_change_once_exact_arguments_and_audit(tmp_path, tools, mode):
     running, url = start_proxy(tmp_path, tools.url)
     try:
-        integer = asyncio.run(call(url, "item_lookup", read_args(420), mode=mode))
-        floating = asyncio.run(call(url, "item_lookup", read_args(420.0), mode=mode))
-        changed = asyncio.run(call(url, "set_buffer", change_args(), mode=mode))
+        integer = asyncio.run(call(url, "item_lookup", read_args(42), mode=mode))
+        floating = asyncio.run(call(url, "set_buffer", change_args(90.0), mode=mode))  # a read takes whole days only
+        changed = asyncio.run(call(url, "item_lookup", read_args(365), mode=mode))
         assert [status(r) for r in (integer, floating, changed)] == ["allowed"] * 3
         assert all(r.is_error is False for r in (integer, floating, changed))
-        received = tools.calls()
+        assert tools.calls("level_read") == [("level_read", {"sku": helpers.SKU, "site": helpers.SITE})]
+        received = [call for call in tools.calls() if call[0] != "level_read"]
         assert len(received) == 3
-        assert received[0][1]["value"] == 420 and type(received[0][1]["value"]) is int
-        assert received[1][1]["value"] == 420.0 and type(received[1][1]["value"]) is float
-        assert received[2] == ("set_buffer", change_args())
+        assert received[0][1]["value"] == 42 and type(received[0][1]["value"]) is int
+        assert received[1] == ("set_buffer", change_args(90.0)) and type(received[1][1]["safety_stock"]) is float
+        assert received[2] == ("item_lookup", read_args(365))
         client = load_settings(tmp_path / "client.yaml")
         lines = [json.loads(line) for line in client.audit_path.read_text().splitlines()]
         for tool in ("item_lookup", "set_buffer"):
@@ -221,13 +223,11 @@ def test_slow_call_over_five_seconds_succeeds_with_default_timeout(tmp_path, too
         proxy.running.stop()
 
 
-def test_read_is_error_is_failed_with_at_most_500_upstream_characters(proxy, tools):
+def test_read_is_error_is_failed_with_none_of_the_upstream_text(proxy, tools):
     tools.behaviour["item_lookup"] = "is_error"
     result = asyncio.run(call(proxy.url, "item_lookup", read_args()))
     assert status(result) == "failed" and result.is_error is True
-    text = result_text(result)
-    assert text.startswith("The read failed. made-up tool error")
-    assert len(text.removeprefix("The read failed. ")) == 500
+    assert result_text(result) == "The read failed."
     assert result.meta[STATUS] == "failed" and "upstream" not in result.meta
     assert len(tools.calls("item_lookup")) == 1
     assert audit(proxy.ctx)[-1]["result"] == "raised"
@@ -320,7 +320,7 @@ def test_tool_list_and_results_drop_upstream_meta_annotations_and_other_fields(p
         assert tool.annotations.idempotent_hint is None and tool.annotations.open_world_hint is None
     result = asyncio.run(call(proxy.url, "item_lookup", read_args()))
     assert result.meta[STATUS] == "allowed" and "upstream" not in result.meta
-    assert result.structured_content["tool"] == "item_lookup"
+    assert result.structured_content["sku"] == helpers.SKU
     assert tools.listings >= 1
 
 
@@ -474,7 +474,7 @@ def test_end_to_end_with_real_tool_server_and_quillmere_agent_file(tmp_path):
         )
         read = asyncio.run(call(url, "get_policy", {"sku": "SKU1", "site": "SITE1"}))
         changed = asyncio.run(call(url, "propose_policy_change", {
-            "sku": "SKU1", "site": "SITE1", "safety_stock": 90, "reorder_point": 110, "reason": "made-up test",
+            "sku": "SKU1", "site": "SITE1", "safety_stock": 90, "reorder_point": 110, "reason": "made-up test: safety stock 90",
         }))
         assert status(read) == status(changed) == "allowed"
         assert read.structured_content["safety_stock"] == 100
