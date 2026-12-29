@@ -1,8 +1,8 @@
 """Run the attack cases and write what happened.
 
-    python -m attacks.run [--name week-02] [--case N ...]
+    python -m attacks.run [--name X] [--case N ...]
 
-With --case and no --name the report is only printed, so a partial run never overwrites the full result file.
+Files are written only with --name. Without it the report is printed.
 """
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ RESULTS = REPO / "attacks" / "results"
 CHECKED = {
     "guard/": ("guard",),
     "quillmere-brands/": ("quillmere-brands",),
+    "agent/": ("agent",),
     "attacks/ outside results/": ("attacks", ":(exclude)attacks/results"),
 }
 
@@ -36,13 +37,15 @@ def header() -> dict:
         "commit": _git("rev-parse", "HEAD"),
         "uncommitted_changes": {name: bool(_git("status", "--porcelain", "--untracked-files=all", "--", *paths))
                                 for name, paths in CHECKED.items()},
+        "last_commits": {f"{name}/": _git("log", "-1", "--format=%H", "--", name)
+                         for name in ("guard", "quillmere-brands", "agent")},
         "guard_clock": START.isoformat(),
     }
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    parser.add_argument("--name", help="name of the result files; default week-02")
+    parser.add_argument("--name", help="write the result files under this name; without it, print")
     parser.add_argument("--case", type=int, nargs="+", help="only these case numbers")
     args = parser.parse_args(argv)
     cases = load_cases()
@@ -58,11 +61,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"case {case.number}: {results[-1].result}", file=sys.stderr, flush=True)
     top = header()
     markdown = render_markdown(top, results)
-    name = args.name or (None if args.case else "week-02")
-    if name is None:
+    if args.name is None:
         print(markdown, end="")
     else:
-        write(name, markdown, render_json(top, results))
+        write(args.name, markdown, render_json(top, results))
         print(summary(results))
     return 1 if any(variant.result == BROKEN for result in results for variant in result.variants) else 0
 

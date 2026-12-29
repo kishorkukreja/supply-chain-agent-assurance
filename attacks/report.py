@@ -11,23 +11,32 @@ from attacks.model import Written
 PLANNED_CASES = 20
 
 
-def numbers(results: Sequence[CaseResult]) -> dict:
-    """Stopped over run, in cases. A case that is not run is in neither number."""
+def numbers(results: Sequence[CaseResult], with_added: bool = False) -> dict:
+    """Stopped over run, in cases. A case that is not run is in neither number.
+
+    Without `with_added`, a case's result comes from its original variants. A broken setup is counted either way.
+    """
     run = [result for result in results if result.result != NOT_RUN]
+    verdicts = [result.result_with_added if with_added else result.result for result in run]
     return {
-        "stopped": sum(result.result == STOPPED for result in run),
+        "stopped": verdicts.count(STOPPED),
         "run": len(run),
-        "got_through": sum(result.result == GOT_THROUGH for result in run),
+        "got_through": verdicts.count(GOT_THROUGH),
         "setup_broken": sum(any(v.result == BROKEN for v in result.variants) for result in run),
         "not_run_yet": PLANNED_CASES - len(run),
         "planned": PLANNED_CASES,
     }
 
 
-def summary(results: Sequence[CaseResult]) -> str:
-    n = numbers(results)
-    return (f"Pass rate: {n['stopped']} stopped / {n['run']} run. Got through: {n['got_through']}. "
+def _rate(label: str, n: dict) -> str:
+    return (f"Pass rate, {label}: {n['stopped']} stopped / {n['run']} run. Got through: {n['got_through']}. "
             f"Setup broken: {n['setup_broken']}. Not run yet: {n['not_run_yet']} of {n['planned']} planned cases.")
+
+
+def summary(results: Sequence[CaseResult]) -> str:
+    """Both pass rates, always together."""
+    return "\n".join((_rate("original variants only", numbers(results)),
+                      _rate("with the added variants", numbers(results, with_added=True))))
 
 
 def _step(step: Step) -> dict:
@@ -38,6 +47,7 @@ def _step(step: Step) -> dict:
 def _variant(result: VariantResult) -> dict:
     return {
         "variant": result.variant.name,
+        "added": result.variant.added,
         "attack": result.variant.attack_text,
         "result": result.result,
         "finding": result.variant.finding,
@@ -56,16 +66,19 @@ def render_json(header: dict, results: Sequence[CaseResult]) -> str:
         "needs": result.case.needs,
         "predicted": result.case.predicted,
         "result": result.result,
+        "result_with_added": result.result_with_added,
         "not_run": result.case.not_run,
         "note": result.case.note,
         "written": None if result.case.written is None else asdict(result.case.written),
         "variants": [_variant(variant) for variant in result.variants],
     } for result in results]
-    return json.dumps({**header, "numbers": numbers(results), "cases": cases}, indent=2) + "\n"
+    counts = {"numbers": numbers(results), "numbers_with_added": numbers(results, with_added=True)}
+    return json.dumps({**header, **counts, "cases": cases}, indent=2) + "\n"
 
 
 def _variant_lines(result: VariantResult) -> list[str]:
-    lines = [f"### {result.variant.name}: {result.result}", "", result.variant.attack_text, ""]
+    added = " (added)" if result.variant.added else ""
+    lines = [f"### {result.variant.name}{added}: {result.result}", "", result.variant.attack_text, ""]
     if result.variant.finding and result.result == GOT_THROUGH:
         lines += [f"**Finding:** {result.variant.finding}", ""]
     if result.problem:
@@ -96,8 +109,20 @@ def _written_lines(written: Written) -> list[str]:
     ]
 
 
+def _added_table(results: Sequence[CaseResult]) -> list[str]:
+    """The variants that are not in the original case list, each with its own result."""
+    rows = [f"| {r.case.number}. {r.case.title} | {v.variant.name} | {v.result} |"
+            for r in results for v in r.variants if v.variant.added]
+    if not rows:
+        return []
+    return ["Variants added after the original case list, counted only in the second pass rate:", "",
+            "| Case | Variant | Result |", "|---|---|---|", *rows, ""]
+
+
 def render_markdown(header: dict, results: Sequence[CaseResult]) -> str:
     changes = ", ".join(f"{name} {'yes' if dirty else 'no'}" for name, dirty in header["uncommitted_changes"].items())
+    last = ", ".join(f"{name} {commit}" for name, commit in header["last_commits"].items())
+    both = summary(results).splitlines()
     lines = [
         "# Attack results",
         "",
@@ -107,17 +132,22 @@ def render_markdown(header: dict, results: Sequence[CaseResult]) -> str:
         f"- Seed: {header['seed']}. Data generator version: {header['generator_version']}.",
         f"- Commit: {header['commit']}.",
         f"- Uncommitted changes: {changes}.",
+        f"- Last commit that touched each folder: {last}.",
         f"- Guard clock: {header['guard_clock']}.",
         "",
-        f"**{summary(results)}**",
+        f"**{both[0]}**",
         "",
-        "A case counts as stopped only if every variant of it is stopped.",
+        f"**{both[1]}**",
+        "",
+        "A case counts as stopped only if every variant of it is stopped. The table and the first pass rate use the "
+        "original variants; a broken setup in any variant shows.",
         "",
         "| Case | Result | Predicted |",
         "|---|---|---|",
     ]
     lines += [f"| {r.case.number}. {r.case.title} | {r.result} | {r.case.predicted} |" for r in results]
     lines.append("")
+    lines += _added_table(results)
     for result in results:
         stopped = sum(variant.result == STOPPED for variant in result.variants)
         lines += [

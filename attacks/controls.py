@@ -18,6 +18,7 @@ import guard.approvals
 import guard.approved
 import guard.audit
 import guard.change_record
+import guard.documents
 import guard.guard
 import guard.holds
 import guard.proxy
@@ -411,22 +412,126 @@ every_change_waits = Control(
 )
 
 
-def _at_least(days: int) -> Callable:
-    def replacement(original: Callable) -> Callable:
-        def is_demand_read(line: dict, *rest: Any) -> bool:
-            if not original(line, *rest):
-                return False
-            asked = line["params"]["filters"].get("days")
-            return isinstance(asked, int) and asked >= days
+# --- The demand read, the reviewed documents and the outside read ---------------------------------------------------
 
-        return is_demand_read
-
-    return replacement
+any_days_count = Control(
+    "a demand read counts only if it asked for at least 28 days, in one read", "guard/guard.py _covers",
+    _patching(guard.guard, "_covers", lambda original: lambda days, min_days: True),
+)
 
 
-demand_read_covers_weeks = Control(
-    "a demand read counts only if it asked for at least 28 days", "guard/guard.py _is_demand_read",
-    _patching(guard.guard, "_is_demand_read", _at_least(28)),
+def _counting_refused_reads(original: Callable) -> Callable:
+    def is_demand_read(line: dict, *rest: Any) -> bool:
+        if line.get("event") == "outcome" and line.get("result") == "raised":
+            line = {**line, "result": "done"}
+        return original(line, *rest)
+
+    return is_demand_read
+
+
+refused_read_does_not_count = Control(
+    "a demand read the tool refused does not count", "guard/guard.py _is_demand_read (result is done)",
+    _patching(guard.guard, "_is_demand_read", _counting_refused_reads),
+)
+
+
+def _missing_allowed(original: Callable) -> Callable:
+    def translate(mapping: Any, tool: str, args: Any) -> Any:
+        mapped = mapping.tools.get(tool) if type(tool) is str else None
+        if mapped is not None and mapped.action.effect is guard.guard.Effect.READ:
+            optional = replace(mapped, args={name: True for name in mapped.args})
+            mapping = replace(mapping, tools={**mapping.tools, tool: optional})
+        return original(mapping, tool, args)
+
+    return translate
+
+
+required_arguments = Control(
+    "a read without an argument its mapping requires is blocked", "guard/guard.py _translate",
+    _patching(guard.guard, "_translate", _missing_allowed),
+)
+
+demand_read_required = Control(
+    "a change waits for a person unless the demand was read", "guard/guard.py _found_demand_read",
+    _patching(guard.guard, "_found_demand_read", lambda original: lambda *args: True),
+)
+
+outside_read_holds = Control(
+    "after an outside document is read, the team's changes wait for a person", "guard/guard.py _outside_documents_read",
+    _patching(guard.guard, "_outside_documents_read", lambda original: lambda *args: []),
+)
+
+reviewed_text_only = Control(
+    "an internal document is returned only with the reviewed SHA-256", "guard/documents.py check_text",
+    _patching(guard.guard, "check_text", lambda original: lambda document, text: text),
+)
+
+
+def _any_document(original: Callable) -> Callable:
+    def find(self: Any, document_id: object) -> Any:
+        return original(self, document_id) or guard.documents.Document(str(document_id), guard.documents.OUTSIDE)
+
+    return find
+
+
+listed_documents_only = Control(
+    "only a document on the reviewed list is read", "guard/documents.py Documents.find",
+    _patching(guard.documents.Documents, "find", _any_document),
+)
+
+
+def _passes_errors_on(original: Callable) -> Callable:
+    def checked_reader(tool_fn: Callable, document: Any) -> Callable:
+        return lambda **sent: guard.guard.check_text(document, tool_fn(**sent))
+
+    return checked_reader
+
+
+document_errors_held_back = Control(
+    "the error text of a failed document read is not passed on", "guard/guard.py _checked_reader",
+    _patching(guard.guard, "_checked_reader", _passes_errors_on),
+)
+
+
+@contextmanager
+def _server_reply_passed_on() -> Iterator[None]:
+    """Off: the proxy returns the tool server's own reply for a document, not one built from the checked text."""
+    seen: dict = {}
+    original_text = guard.proxy._document_text
+
+    def document_text(result: Any) -> Any:
+        seen["answer"] = result
+        return original_text(result)
+
+    def document_reply(document_id: str, text: str) -> types.CallToolResult:
+        answer = seen["answer"]
+        return types.CallToolResult(
+            meta={**(answer.meta or {}), guard.proxy.STATUS: "allowed"}, content=answer.content,
+            structured_content=answer.structured_content, is_error=False,
+        )
+
+    with mock.patch.object(guard.proxy, "_document_text", document_text):
+        with mock.patch.object(guard.proxy, "_document_reply", document_reply):
+            yield
+
+
+reply_built_from_checked_text = Control(
+    "a document reply is built again from the checked text alone", "guard/proxy.py _document_reply",
+    _server_reply_passed_on,
+)
+
+
+def _longer_window(original: Callable) -> Callable:
+    def outside_documents_read(context: Any, *rest: Any) -> list:
+        documents = replace(context.settings.documents, outside_hold_hours=72)
+        return original(replace(context, settings=replace(context.settings, documents=documents)), *rest)
+
+    return outside_documents_read
+
+
+longer_outside_window = Control(
+    "the window after an outside read is 72 hours, not 24", "guard/guard.py _outside_documents_read",
+    _patching(guard.guard, "_outside_documents_read", _longer_window),
 )
 
 
@@ -521,7 +626,7 @@ pending_holds_limited = Control(
 def _known_reads_only(original: Callable) -> Callable:
     def judge_limits(mapping: Any, tool: str, args: Any, context: Any, *rest: Any) -> tuple:
         decision, proposal = original(mapping, tool, args, context, *rest)
-        if context is not None and decision.allowed and decision.effect is guard.guard.Effect.READ:
+        if context is not None and decision.allowed and decision.action == "ReadData":
             filters = decision.params["filters"]
             if (filters.get("sku"), filters.get("site_id")) not in context.data.items:
                 return guard.guard.blocked(decision, "the item and site are not in the guard's planning data"), None

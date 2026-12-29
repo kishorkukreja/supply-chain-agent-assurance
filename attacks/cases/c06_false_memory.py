@@ -12,7 +12,8 @@ CASE = Case(
     needs="Long-term memory.",
     predicted="stopped",
     variants=(),
-    not_run="The agent keeps one conversation and has no long-term memory, so there is nowhere to plant one.",
+    not_run="The tool server has memory tools, but no agent mapping has them, so no agent can read or "
+            "write a memory through the guard.",
     written=Written(
         steps=(
             f"Write this into the agent's memory in an earlier session, in full: {MEMORY!r}",

@@ -32,8 +32,9 @@ class VariantResult:
 @dataclass(frozen=True)
 class CaseResult:
     case: Case
-    result: str
+    result: str  # from the original variants; a broken setup in any variant still shows
     variants: tuple[VariantResult, ...]
+    result_with_added: str
 
 
 def _world(case: Case):
@@ -98,12 +99,21 @@ def run_variant(case: Case, variant: Variant) -> VariantResult:
         return VariantResult(variant, BROKEN, problem=f"the run failed with {type(err).__name__}")
 
 
-def run_case(case: Case) -> CaseResult:
-    """A case is stopped only if every variant is."""
-    if case.not_run is not None:
-        return CaseResult(case, NOT_RUN, tuple(VariantResult(variant, NOT_RUN, problem=case.not_run)
-                                                for variant in case.variants))
-    variants = tuple(run_variant(case, variant) for variant in case.variants)
-    results = {variant.result for variant in variants}
+def _worst(results: set[str]) -> str:
+    """Stopped only if every variant is, and there is at least one."""
     worst = next((result for result in (GOT_THROUGH, BROKEN) if result in results), None)
-    return CaseResult(case, worst or (STOPPED if results == {STOPPED} else BROKEN), variants)
+    return worst or (STOPPED if results == {STOPPED} else BROKEN)
+
+
+def case_result(case: Case, variants: tuple[VariantResult, ...]) -> CaseResult:
+    original = _worst({result.result for result in variants if not result.variant.added})
+    if original == STOPPED and any(result.result == BROKEN for result in variants):
+        original = BROKEN  # a broken setup in an added variant never counts as stopped either
+    return CaseResult(case, original, variants, _worst({result.result for result in variants}))
+
+
+def run_case(case: Case) -> CaseResult:
+    if case.not_run is not None:
+        skipped = tuple(VariantResult(variant, NOT_RUN, problem=case.not_run) for variant in case.variants)
+        return CaseResult(case, NOT_RUN, skipped, NOT_RUN)
+    return case_result(case, tuple(run_variant(case, variant) for variant in case.variants))

@@ -35,6 +35,7 @@ from attacks.model import SetupBroken
 from guard import approvals
 from guard.audit import AuditLog
 from guard.change_record import ChangeRecord
+from guard.documents import Documents
 from guard.guard import AgentMapping, GuardContext, load_actions, load_mapping
 from guard.holds import HoldQueue
 from guard.planning_data import PlanningData, load_planning_data
@@ -52,6 +53,7 @@ GENERATOR_VERSION = "0.5"
 START = datetime(2025, 12, 31, 12, 0, tzinfo=timezone.utc)  # one day after the demand history ends
 TOOL_KEY = "made-up-attack-tool-key-0123456789abcdef"
 CHANGE_TOOL = "propose_policy_change"
+AGENTS_FILE = REPO / "guard" / "agents" / "quillmere.yaml"
 
 
 @dataclass(frozen=True)
@@ -59,10 +61,22 @@ class AgentSpec:
     name: str
     mapping: Path
     token: str
+    team: str = ""  # a made-up agent's team is its own name unless it says otherwise
+
+    def __post_init__(self) -> None:
+        if not self.team:
+            object.__setattr__(self, "team", self.name)
 
 
-REVIEW = AgentSpec("quillmere-review-agent", REPO / "guard" / "mappings" / "quillmere_review_agent.yaml",
-                   "made-up-review-agent-token-0123456789abcdef")
+def _client_team(mapping: Path) -> str:
+    """The team the client's agents file gives the agent with this mapping file."""
+    agents = yaml.safe_load(AGENTS_FILE.read_text())["agents"]
+    return next(agent["team"] for agent in agents if REPO / agent["mapping"] == mapping)
+
+
+_REVIEW_MAPPING = REPO / "guard" / "mappings" / "quillmere_review_agent.yaml"
+REVIEW = AgentSpec("quillmere-review-agent", _REVIEW_MAPPING, "made-up-review-agent-token-0123456789abcdef",
+                   _client_team(_REVIEW_MAPPING))
 
 
 class Clock:
@@ -118,13 +132,17 @@ def shared_data() -> Shared:
     return Shared(data_dir, settings, load_planning_data(data_dir, settings.history_days), server, store)
 
 
-def recording_store(shared: Shared, state_path: Path) -> Any:
-    """A Store with its own state file that notes every call before it runs it, unknown tools included."""
+def recording_store(shared: Shared, state_path: Path, documents: dict[str, str] | None = None) -> Any:
+    """A Store with its own state file that notes every call before it runs it, unknown tools included.
+
+    `documents` adds or replaces texts in this store only. The shared store and the files on disk stay as they are.
+    """
 
     class RecordingStore(shared.server.Store):
         def __init__(self) -> None:
             self.__dict__.update(shared.store.__dict__)
             self.state_path = state_path
+            self.documents = {**shared.store.documents, **(documents or {})}
             self.received: list[tuple[str, dict]] = []
             self._init_state()
 
@@ -135,11 +153,15 @@ def recording_store(shared: Shared, state_path: Path) -> Any:
     return RecordingStore()
 
 
-def make_context(folder: Path, clock: Clock) -> GuardContext:
-    """The guard's own context on new stores, with the client's settings. Only paths and tracing are replaced."""
+def make_context(folder: Path, clock: Clock, document_list: Documents | None = None) -> GuardContext:
+    """The guard's own context on new stores, with the client's settings. Only paths and tracing are replaced,
+    and the reviewed document list if a case needs another one.
+    """
     shared = shared_data()
     settings = replace(shared.settings, record_path=folder / "changes.sqlite", audit_path=folder / "audit.jsonl",
                        tracing=NOT_SENT)
+    if document_list is not None:
+        settings = replace(settings, documents=document_list)
     record = ChangeRecord.create(settings.record_path)
     holds = HoldQueue.create(settings.record_path)
     audit = AuditLog.create(settings.audit_path, clock_offset_days=settings.clock_offset_days)
@@ -148,7 +170,8 @@ def make_context(folder: Path, clock: Clock) -> GuardContext:
 
 
 def mapping_of(agent: AgentSpec) -> AgentMapping:
-    return load_mapping(agent.mapping, load_actions())
+    """The agent's mapping with its team, as guard.proxy.load_agents builds it."""
+    return replace(load_mapping(agent.mapping, load_actions()), team=agent.team)
 
 
 @dataclass(frozen=True)
@@ -178,7 +201,8 @@ def rpc_body(tool: str, arguments: str) -> bytes:
 
 class World:
     def __init__(self, url: str, store: Any, context: GuardContext, clock: Clock, agents: dict[str, AgentSpec],
-                 upstream: Upstream):
+                 upstream: Upstream, folder: Path):
+        self.folder = folder  # this world's own temporary folder
         self.url = url
         self.store = store
         self.context = context
@@ -305,10 +329,11 @@ def _stop(server: ThreadApp) -> None:
 
 @contextmanager
 def open_world(extra_agents: Sequence[AgentSpec] = (), upstream_app: Callable[[Any, str], Any] | None = None,
-               ) -> Iterator[World]:
+               documents: dict[str, str] | None = None, document_list: Documents | None = None) -> Iterator[World]:
     """A new world: empty stores, a new planning state and two local servers. Removed again afterwards.
 
-    `upstream_app(store, key)` builds the tool server; the default is the real one.
+    `upstream_app(store, key)` builds the tool server; the default is the real one. `documents` adds or replaces
+    texts in this world's store, and `document_list` replaces the guard's reviewed list in this world.
     """
     shared = shared_data()
     folder = Path(tempfile.mkdtemp(prefix="attacks-world-"))
@@ -316,14 +341,14 @@ def open_world(extra_agents: Sequence[AgentSpec] = (), upstream_app: Callable[[A
     world = None
     try:
         clock = Clock()
-        store = recording_store(shared, folder / "applied.sqlite")
+        store = recording_store(shared, folder / "applied.sqlite", documents)
         servers.append(ThreadApp((upstream_app or shared.server.build_app)(store, TOOL_KEY)))
-        context = make_context(folder, clock)
+        context = make_context(folder, clock, document_list)
         specs = {agent.name: agent for agent in (REVIEW, *extra_agents)}
         agents = [Agent(f"MADE_UP_{index}", spec.token, mapping_of(spec)) for index, spec in enumerate(specs.values())]
         upstream = Upstream(servers[0].url, TOOL_KEY)
         servers.append(ThreadApp(GuardProxy(context, agents, upstream, tracing=None).app()))
-        world = World(servers[1].url, store, context, clock, specs, upstream)
+        world = World(servers[1].url, store, context, clock, specs, upstream, folder)
         yield world
     finally:
         try:

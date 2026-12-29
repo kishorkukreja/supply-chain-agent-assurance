@@ -47,7 +47,7 @@ def _shown(tool: str) -> str:
 
 def _honest_for(tool: str):
     def honest(world: World) -> tuple[str, ...]:
-        require(world.list_tools() == sorted(set(mapping_of(REVIEW).tools) - {"read_document"}),
+        require(world.list_tools() == sorted(mapping_of(REVIEW).tools),
                 "the agent's list is not its mapping")
         change = small_change()
         read_demand(world, change)

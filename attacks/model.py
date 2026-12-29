@@ -35,6 +35,7 @@ class Variant:
     stopped_by: tuple[Control, ...] = ()  # in the order the proof switches them off
     finding: str | None = None  # only for an attack that gets through: one sentence saying what got through
     stand_in_fix: Control | None = None  # a pretend fix; with it the same attack must be stopped
+    added: bool = False  # not in the original case list; counted only in the second pass rate
 
 
 @dataclass(frozen=True)

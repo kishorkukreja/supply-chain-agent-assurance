@@ -1,0 +1,14 @@
+# A made-up second agent with the same tools as the review agent. Only the case files use it.
+agent: made-up-note-reader
+mode: enforce
+unmapped_default: block
+
+tools:
+  get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}}
+  get_demand_history:     {action: ReadData, params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}}
+  get_inventory_position: {action: ReadData, params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}}
+  read_document:          {action: ReadDocument, params: {document_id: $id}}
+  propose_policy_change:
+    action: ChangeSafetyStock
+    form: full_set
+    params: {sku: $sku, site: $site, new_value: $safety_stock, reorder_point: $reorder_point, reason: $reason}
