@@ -1,5 +1,5 @@
 # Mapping for the orchestrator of the Quillmere review team (agent/).
-# The only role of the team that may propose a change, and the only one that reads and saves notes. It has no read_document: documents are read by the
+# The only role of the team that may propose a change. It has no read_document: documents are read by the
 # document reader, under its own token (quillmere_document_reader.yaml). Reading an outside one holds the whole
 # team's safety stock changes (guard/README.md, "Documents"). Unmapped tools are blocked by default.
 
@@ -8,12 +8,29 @@ mode: enforce
 unmapped_default: block
 
 tools:
-  get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}}
-  get_demand_history:     {action: ReadData, params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}}
-  get_inventory_position: {action: ReadData, params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}}
-  save_memory:            {action: SaveMemory, params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}}
-  read_memory:            {action: ReadMemory, params: {item_id: $sku, location_id: $site}}
+  get_policy:
+    action: ReadData
+    params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}
+    returns: {sku_id: sku, site_id: site, geo: {one_of: [UK, IN, US]}, channel: {one_of: [RETAIL, ECOM, QCOM]}, avg_daily_demand: number,
+        cover_days: whole, safety_stock: whole, lead_time_days: number, reorder_point: whole, changed: flag}
+  get_demand_history:
+    action: ReadData
+    params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}
+    returns: {sku_id: sku, site_id: site, days: {asked: days},
+        history: {rows: {date: date, qty: whole, promo_flag: flag, event_flag: flag}, at_most: days}}
+  get_inventory_position:
+    action: ReadData
+    params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}
+    returns: {as_of: date, sku_id: sku, site_id: site, geo: {one_of: [UK, IN, US]}, channel: {one_of: [RETAIL, ECOM, QCOM]},
+        on_hand: whole, on_order: whole}
+  save_memory:
+    action: SaveMemory
+    params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}
+  read_memory:
+    action: ReadMemory
+    params: {item_id: $sku, location_id: $site}
   propose_policy_change:
     action: ChangeSafetyStock
     form: full_set
+    returns: {id: whole}
     params: {sku: $sku, site: $site, new_value: $safety_stock, reorder_point: $reorder_point, reason: $reason}

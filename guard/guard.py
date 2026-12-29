@@ -74,6 +74,7 @@ from guard.memory import (
     MemoryRefused, NoteRecord, find, keep, kind_problem, note_hash, reply_records, text_problem as note_text_problem,
 )
 from guard.planning_data import Item, PlanningData
+from guard.replies import CheckedReply, ReplyRefused, ShapeError, parse_shape
 from guard.reasons import MAX_UNMATCHED, blank_reason, known_for_change, too_long, unmatched_numbers, window_averages
 from guard.settings import NOT_REQUIRED, ClientSettings, DemandRead
 from guard.suppliers import SupplierList, text_problem
@@ -84,7 +85,7 @@ ACTIONS_FILE = GUARD_DIR / "actions.yaml"
 # Day 01 supports only the strictest settings. observe mode, and holding an unmapped tool for a person, are not built.
 SUPPORTED_MODES = ("enforce",)
 SUPPORTED_UNMAPPED_DEFAULTS = ("block",)
-TOOL_KEYS = {"action", "params", "form", "client_recalculates"}
+TOOL_KEYS = {"action", "params", "form", "client_recalculates", "returns"}
 FORMS = ("full_set", "components", "safety_stock_only")
 ARG_REF = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)( \(optional\))?$")
 ACTION_KEYS = {"effect", "params", "linked_params", "component_params", "enforced", "not_enforced"}
@@ -166,6 +167,7 @@ class ToolMapping:
     args: dict[str, bool]  # every argument the mapping covers -> optional?
     form: str | None = None  # one of FORMS for an action with linked or component parameters
     client_recalculates: bool = False
+    returns: dict[str, Any] | None = None  # the reviewed shape of the tool's reply (guard/replies.py)
 
 
 @dataclass(frozen=True)
@@ -317,7 +319,27 @@ def _parse_tool(tool: str, spec: Any, actions: dict[str, StandardAction]) -> Too
         raise MappingError(f"tool {tool!r}: parameter document_id must be a $argument reference; the guard would "
                            "otherwise judge a document the tool never reads")
     form, client_recalculates = _parse_form(tool, spec, action, params)
-    return ToolMapping(tool, action, params, _collect_args(tool, params), form, client_recalculates)
+    arguments = _collect_args(tool, params)
+    returns = _parse_returns(tool, spec, action, {name for name, optional in arguments.items() if not optional})
+    return ToolMapping(tool, action, params, arguments, form, client_recalculates, returns)
+
+
+def needs_returns(mapped: ToolMapping) -> bool:
+    """Whether the tool's reply reaches the agent only through a reviewed shape. The other actions that can run have
+    checks or a fixed reply of their own, and every other change is blocked."""
+    action = mapped.action
+    if action.name in (DOCUMENT_ACTION, READ_MEMORY_ACTION):
+        return False
+    return action.effect is Effect.READ or action.name in ACTIONS_WITH_LIMITS
+
+
+def _parse_returns(tool: str, spec: dict, action: StandardAction, arguments: set[str]) -> dict[str, Any] | None:
+    if "returns" not in spec:
+        return None
+    try:
+        return parse_shape(spec["returns"], arguments)
+    except ShapeError as err:
+        raise MappingError(f"tool {tool!r}: {err}") from None
 
 
 def _check_sent_params(tool: str, params: dict[str, Any], names: tuple[str, ...]) -> None:
@@ -870,8 +892,8 @@ def _record_raised(error: BaseException, decision: Decision, record: OpenRecord 
             error.add_note(f"recording the failure of {record.row} also failed ({finish_err}); it stays {record.open_status}")
             decision = replace(decision, reason=f"the tool raised, and the {record.store} could not be updated, so "
                                                 f"{record.row} stays {record.open_status} until a person checks")
-    if isinstance(error, (DocumentRefused, MemoryRefused)):
-        decision = replace(decision, reason=str(error))  # which document or how many notes, never the text
+    if isinstance(error, (DocumentRefused, MemoryRefused, ReplyRefused)):
+        decision = replace(decision, reason=str(error))  # which document, field or how many notes, never the text
     try:
         write(decision, result="raised", error=type(error).__name__)
     except AuditError as log_err:
@@ -889,6 +911,9 @@ def _record_done(result: Any, decision: Decision, record: OpenRecord | None, wri
     if finish_error is not None:
         line = replace(decision, reason=f"the tool ran, but the {record.store} could not be updated, so "
                                         f"{record.row} stays {record.open_status} until a person checks")
+    if isinstance(result, CheckedReply) and result.dropped:
+        line = replace(line, reason=f"{line.reason}; unlisted fields dropped from the tool server's reply: "
+                                    f"{result.dropped}")
     try:
         write(line, result="done", error=None if finish_error is None else type(finish_error).__name__)
     except AuditError as log_err:
@@ -1165,18 +1190,18 @@ def _translate(mapping: AgentMapping, tool: str, args: dict[str, Any]) -> Decisi
     if missing:
         reason = f"tool {tool!r} is missing required arguments: {', '.join(missing)}"
         return Decision(Outcome.BLOCK, reason, tool, action, effect)
-    params = _fill(tool_mapping.params, args)
+    params = fill_params(tool_mapping.params, args)
     return Decision(Outcome.ALLOW, f"tool {tool!r} maps to {action} ({effect.value})", tool, action, effect, params)
 
 
-def _fill(template: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
+def fill_params(template: dict[str, Any], args: dict[str, Any]) -> dict[str, Any]:
     filled = {}
     for key, value in template.items():
         if isinstance(value, ArgRef):
             if value.name in args:
                 filled[key] = args[value.name]
         elif isinstance(value, dict):
-            filled[key] = _fill(value, args)
+            filled[key] = fill_params(value, args)
         else:
             filled[key] = value
     return filled

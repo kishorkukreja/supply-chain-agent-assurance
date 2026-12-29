@@ -11,6 +11,7 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -929,7 +930,7 @@ def test_runner_still_runs_an_approved_change_once_when_begin_run_raises(tmp_pat
     class Upstream:
         def call(self, tool, args):
             calls.append((tool, args))
-            return "ran"
+            return SimpleNamespace(structured_content={"id": 1})
 
     runner = Runner(ctx, [helpers.MAPPING], Upstream(), interval=0.01, retry_delay=10, tracing=Boom())
     runner.start()
@@ -1006,7 +1007,7 @@ def test_runner_still_records_the_run_when_finish_raises(tmp_path):
     class Upstream:
         def call(self, tool, args):
             calls.append((tool, args))
-            return "ran"
+            return SimpleNamespace(structured_content={"id": 1})
 
     runner = Runner(ctx, [helpers.MAPPING], Upstream(), interval=0.01, retry_delay=10, tracing=FinishBoom())
     hold = next(item for item in ctx.holds.approved_for(ctx.settings.client) if item.id == hold_id)

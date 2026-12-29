@@ -221,13 +221,11 @@ def test_slow_call_over_five_seconds_succeeds_with_default_timeout(tmp_path, too
         proxy.running.stop()
 
 
-def test_read_is_error_is_failed_with_at_most_500_upstream_characters(proxy, tools):
+def test_read_is_error_is_failed_with_none_of_the_upstream_text(proxy, tools):
     tools.behaviour["item_lookup"] = "is_error"
     result = asyncio.run(call(proxy.url, "item_lookup", read_args()))
     assert status(result) == "failed" and result.is_error is True
-    text = result_text(result)
-    assert text.startswith("The read failed. made-up tool error")
-    assert len(text.removeprefix("The read failed. ")) == 500
+    assert result_text(result) == "The read failed."
     assert result.meta[STATUS] == "failed" and "upstream" not in result.meta
     assert len(tools.calls("item_lookup")) == 1
     assert audit(proxy.ctx)[-1]["result"] == "raised"
@@ -320,7 +318,7 @@ def test_tool_list_and_results_drop_upstream_meta_annotations_and_other_fields(p
         assert tool.annotations.idempotent_hint is None and tool.annotations.open_world_hint is None
     result = asyncio.run(call(proxy.url, "item_lookup", read_args()))
     assert result.meta[STATUS] == "allowed" and "upstream" not in result.meta
-    assert result.structured_content["tool"] == "item_lookup"
+    assert result.structured_content["sku"] == helpers.SKU
     assert tools.listings >= 1
 
 

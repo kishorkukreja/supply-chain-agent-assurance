@@ -17,11 +17,7 @@ class UpstreamError(RuntimeError):
 
 
 class UpstreamToolError(UpstreamError):
-    """The tool server returned is_error; only a failed read may show its text to the agent."""
-
-    def __init__(self, result: types.CallToolResult):
-        super().__init__("the tool server returned an error result")
-        self.server_text = "\n".join(part.text for part in result.content if isinstance(part, types.TextContent))
+    """The tool server returned is_error. Its text is not kept."""
 
 
 class Upstream:
@@ -41,7 +37,7 @@ class Upstream:
         if not isinstance(result, types.CallToolResult) or result.result_type != "complete":
             raise UpstreamError("the tool server returned an unsupported result")
         if result.is_error:
-            raise UpstreamToolError(result)
+            raise UpstreamToolError("the tool server returned an error result")
         return result
 
     def list_tools(self) -> types.ListToolsResult:

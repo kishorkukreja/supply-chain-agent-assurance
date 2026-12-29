@@ -10,6 +10,7 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -79,7 +80,7 @@ class FakeUpstream:
         self.calls.append((name, dict(arguments)))
         if self.fail is not None:
             raise self.fail
-        return {"ran": name}
+        return SimpleNamespace(structured_content={"id": 1})
 
 
 def _spawn_proxy(client, agents, data, upstream, environment):
@@ -406,7 +407,7 @@ def test_stopping_during_a_run_records_the_outcome(tmp_path):
         def call(self, name, arguments):
             self.calls.append((name, dict(arguments)))
             gate.wait(timeout=10)
-            return {"ran": name}
+            return SimpleNamespace(structured_content={"id": 1})
 
     upstream = BlockingUpstream()
     runner = Runner(ctx, [helpers.MAPPING], upstream, interval=0.01)
@@ -630,7 +631,7 @@ def test_stop_during_a_run_does_not_start_the_next_approved_hold(tmp_path):
             self.calls.append((name, dict(arguments)))
             if len(self.calls) == 1:
                 gate.wait(timeout=10)
-            return {"ran": name}
+            return SimpleNamespace(structured_content={"id": 1})
 
     upstream = BlockingUpstream()
     runner = Runner(ctx, [helpers.MAPPING], upstream, interval=0.01)

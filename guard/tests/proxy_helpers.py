@@ -155,7 +155,7 @@ class CountingTools:
                 content=[types.TextContent(type="text", text="made-up tool error " + "x" * 600)],
                 structured_content={"error": "made-up"}, is_error=True, meta={"upstream": "drop this"},
             )
-        data = {"tool": name, "args": args, "number": len(self.received)}
+        data = {"tool": name, "args": args, "number": len(self.received), "id": len(self.received), **args}
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(data))], structured_content=data,
             is_error=False, meta={"supply-chain-guard/status": "allowed", "upstream": "drop this"},
@@ -165,13 +165,15 @@ class CountingTools:
 def mapping_file(tmp_path: Path, name: str = "made-up-writer", change: bool = True, filename: str = "mapping.yaml") -> Path:
     tools = {
         "item_lookup": {"action": "ReadData",
-                        "params": {"dataset": "items", "filters": {"sku": "$sku", "site_id": "$site", "value": "$value"}}},
+                        "params": {"dataset": "items", "filters": {"sku": "$sku", "site_id": "$site", "value": "$value"}},
+                        "returns": {"sku": "sku", "site": "site", "value": {"asked": "value"}}},
     }
     if change:
         tools["set_buffer"] = {
             "action": "ChangeSafetyStock", "form": "full_set",
             "params": {"sku": "$sku", "site": "$site", "new_value": "$safety_stock",
                        "reorder_point": "$reorder_point", "reason": "$reason"},
+            "returns": {"id": "whole"},
         }
     path = tmp_path / filename
     path.write_text(yaml.safe_dump({"agent": name, "mode": "enforce", "unmapped_default": "block", "tools": tools}))

@@ -100,6 +100,32 @@ system and runs `python -m guard.approvals ... resolve-change`, or, for a change
 Create the record once with `ChangeRecord.create(path)`; the guard refuses a missing or corrupt record rather
 than starting a new one. Record files are git-ignored.
 
+## What a reply may carry
+
+Only the fields a reviewer listed for a tool reach the agent. Each `ReadData` and `ChangeSafetyStock` tool has a
+`returns:` block in its mapping, and `replies.py` builds a new reply from those fields only. The proxy sends both the
+structured reply and its text from it. The proxy does not start when such a tool has no `returns`, and a call that gets
+past that is never sent.
+
+| Kind | What the field must hold |
+|---|---|
+| `sku`, `site` | The item or site the call asked about |
+| `{asked: days}` | A number equal to that argument of the call |
+| `whole`, `number` | A whole number that is not negative, a finite number. Neither above a million million |
+| `flag` | A bool, or 0 or 1 |
+| `date` | A date written `YYYY-MM-DD` |
+| `{one_of: [...]}` | One of the listed texts |
+| `{rows: {...}, at_most: days}` | A list of rows, each with these fields, no longer than that argument says |
+
+No kind lets free text through. A field that is not listed is dropped, and the outcome line says how many were, never
+their names. A listed field that is missing or of the wrong kind refuses the whole reply in fixed words. A change whose
+reply is refused has already been sent, so its outcome is unknown and the item is blocked until a person resolves it. A
+supplier message gets a fixed reply. The tool server's error text is never passed on, and it is not printed or traced.
+
+The kinds bound what a reply can say, not whether it is true: a tool server can still send a wrong number. Approved
+holds are checked the same way. The check is made by the proxy and the runner, so code that calls `guarded_call` with a
+tool function of its own checks its replies itself. Documents and notes have their own checks.
+
 ## Audit log
 
 Every `guarded_call` writes its decision to the audit log before any tool runs, whatever the verdict. If the line
@@ -521,7 +547,6 @@ that leaves the level unchanged, if the agent or any agent in its team was allow
   note carries the mark instead (see "Notes kept between reviews").
 - A held supplier message does not show which documents were read.
 - A changed SOP raises no alarm by itself. The read is refused and logged.
-- The error text of other reads still reaches the agent.
 - Setting `documents: none` leaves no hours, so earlier outside reads stop counting. Renaming a team does the same for
   its teammates' earlier reads.
 - The log is read back until a line more than an hour older than the window. A clock that was set far back and then
@@ -638,7 +663,7 @@ whatever `_meta` the tool server sent. An agent should act on this status, not o
 | `allowed` | The tool ran |
 | `blocked` | Nothing was done |
 | `held` | Nothing has changed. A person must decide. `supply-chain-guard/hold_id` has the number |
-| `failed` | A read failed, a document or saved notes were refused, or a note may not have been saved. A failed read carries up to 500 characters of the tool server's error, a document or a note never does |
+| `failed` | A read failed, a document or saved notes were refused, or a note may not have been saved. None of them carries the tool server's words |
 | `outcome_unknown` | A change may have gone through. A person must check |
 | `ran_not_logged` | The tool ran, but its outcome could not be logged. A person must check |
 
