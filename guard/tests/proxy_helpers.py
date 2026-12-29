@@ -165,7 +165,7 @@ class CountingTools:
 def mapping_file(tmp_path: Path, name: str = "made-up-writer", change: bool = True, filename: str = "mapping.yaml") -> Path:
     tools = {
         "item_lookup": {"action": "ReadData",
-                        "params": {"dataset": "items", "filters": {"sku": "$sku", "site": "$site", "value": "$value"}}},
+                        "params": {"dataset": "items", "filters": {"sku": "$sku", "site_id": "$site", "value": "$value"}}},
     }
     if change:
         tools["set_buffer"] = {
@@ -193,7 +193,7 @@ def change_args(value: Any = 90) -> dict:
             "reorder_point": helpers.right_reorder_point(value), "reason": "made-up test change"}
 
 
-def read_args(value: Any = 420) -> dict:
+def read_args(value: Any = 42) -> dict:
     return {"sku": helpers.SKU, "site": helpers.SITE, "value": value}
 
 
@@ -263,7 +263,7 @@ def settings_file(tmp_path: Path) -> Path:
         "max_data_age_days": 31, "linked_values": {"reorder_point": "lead_time"},
         "approvers": list(helpers.APPROVERS), "max_hold_age_hours": 24, "approval_valid_hours": 24,
         "label_cutoffs": dict(helpers.LABEL_SETTINGS["label_cutoffs"]),
-        "demand_read": "not_required",
+        "demand_read": "not_required", "read_filters": dict(helpers.LABEL_SETTINGS["read_filters"]),
         "tracing": "not_sent", "documents": "none", "memory": "none",
     }
     path = tmp_path / "client.yaml"

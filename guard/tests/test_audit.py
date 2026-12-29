@@ -12,11 +12,14 @@ import numpy as np
 import pytest
 import yaml
 
+from guard.approvals import approve
+from guard.approved import run_approved
 from guard.audit import AuditError, AuditLog, ToolRanError
 from guard.change_record import ChangeRecord
-from guard.guard import ACTIONS_FILE, Outcome, check, guarded_call, load_actions, load_mapping
+from guard.guard import ACTIONS_FILE, READ_REFUSED, Outcome, check, guarded_call, load_actions, load_mapping
 from guard.settings import REPO_DIR, SettingsError, load_settings
 from guard.tests.helpers import (
+    APPROVERS,
     LABEL_SETTINGS,
     MAPPING,
     SITE,
@@ -24,6 +27,7 @@ from guard.tests.helpers import (
     UTC,
     Clock,
     FakeTool,
+    approve_and_run,
     args,
     audit_lines,
     band,
@@ -394,7 +398,7 @@ def assert_blocked_as_inexact(ctx, decision, sent, tool_calls):
 def test_inexact_read_is_blocked_and_logged(ctx, value):
     sent = {"sku": value, "site": SITE}
     decision, _, tool = read(ctx, sent)
-    assert "cannot be stored exactly in JSON" in decision.reason
+    assert decision.reason == READ_REFUSED  # the read's own check refuses it first, in words that repeat no value
     assert_blocked_as_inexact(ctx, decision, sent, tool.calls)
 
 
@@ -475,19 +479,19 @@ def test_tool_name_that_is_not_a_string_is_blocked_and_logged(ctx, name):
 
 
 def test_caller_changing_nested_args_does_not_change_what_runs(tmp_path):
-    mapping = mapping_of(tmp_path, "lookup: {action: ReadData, params: {dataset: demand, filters: $filters}}")
-    sent = {"filters": {"skus": ["A"]}}
+    sent = {**args(101), "reason": ["A"]}  # a reason that is not text is held, and can be changed in place
 
-    def clock():  # runs after the guard has its copy and before the tool does
-        sent["filters"]["skus"].append("B")
+    def clock():  # runs after the guard has its copy and before the call is queued
+        sent["reason"].append("B")
         return Clock().now
 
     ctx = context(tmp_path, clock=clock)
     tool = FakeTool()
-    decision, _ = guarded_call(mapping, "lookup", sent, tool, ctx)
-    assert decision.allowed and sent["filters"]["skus"] != ["A"]
-    assert tool.calls == [{"filters": {"skus": ["A"]}}]
-    assert [line["args"] for line in audit_lines(ctx)] == [{"filters": {"skus": ["A"]}}] * 2
+    decision, _ = guarded_call(MAPPING, "propose_policy_change", sent, tool, ctx)
+    assert decision.outcome is Outcome.HOLD and sent["reason"] != ["A"]
+    assert approve_and_run(ctx, decision.hold_id, tool).allowed
+    assert tool.calls == [{**args(101), "reason": ["A"]}]
+    assert all(line["args"] == {**args(101), "reason": ["A"]} for line in audit_lines(ctx))
 
 
 def test_judged_values_are_the_ones_that_run(tmp_path):
@@ -505,11 +509,16 @@ def test_judged_values_are_the_ones_that_run(tmp_path):
 
 
 def test_tool_changing_its_arguments_does_not_change_the_log(tmp_path):
-    mapping = mapping_of(tmp_path, "lookup: {action: ReadData, params: {dataset: demand, filters: $filters}}")
     ctx = context(tmp_path)
-    guarded_call(mapping, "lookup", {"filters": {"skus": ["A"]}}, lambda filters: filters["skus"].append("B"), ctx)
-    assert [(line["args"], line["params"]["filters"]) for line in audit_lines(ctx)] == [
-        ({"filters": {"skus": ["A"]}}, {"skus": ["A"]})] * 2
+    decision, _ = guarded_call(MAPPING, "propose_policy_change", {**args(101), "reason": ["A"]}, FakeTool(), ctx)
+    with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
+        sent = queue.get(decision.hold_id).args
+    approve(ctx.settings, ctx.holds, ctx.audit, decision.hold_id, APPROVERS[0], ctx.clock())
+    ran, _ = run_approved(MAPPING, decision.hold_id, "propose_policy_change", sent,
+                          lambda reason, **rest: reason.append("B"), ctx)
+    assert ran.allowed, ran.reason
+    last = audit_lines(ctx)[-1]
+    assert (last["event"], last["args"]["reason"], last["params"]["reason"]) == ("outcome", ["A"], ["A"])
 
 
 # --- Without a context, and with a clock that cannot be used ------------------------------------------------------

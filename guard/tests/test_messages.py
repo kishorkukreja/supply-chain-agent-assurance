@@ -525,7 +525,7 @@ def test_the_supplier_is_checked_again_at_run(desk, rows, words):
     (f"{TOOL}: {{action: MessageSupplier, params: {{supplier_id: $supplier, subject: $body, body: $subject}}}}",
      "the body is now"),
     (f"{TOOL}: {{action: ReadData, params: {{dataset: $supplier, filters: {{s: $subject, b: $body}}}}}}",
-     "the action is now 'ReadData'"),
+     "gives this read no item filter"),
     (f"{TOOL}: {{action: MessageSupplier, params: {{supplier_id: $to, subject: $subject, body: $body}}}}",
      "does not cover"),
 ], ids=["unmapped", "swapped", "another action", "another argument"])

@@ -58,16 +58,16 @@ def proxy(tmp_path, tools):
 def test_allowed_read_and_change_once_exact_arguments_and_audit(tmp_path, tools, mode):
     running, url = start_proxy(tmp_path, tools.url)
     try:
-        integer = asyncio.run(call(url, "item_lookup", read_args(420), mode=mode))
-        floating = asyncio.run(call(url, "item_lookup", read_args(420.0), mode=mode))
-        changed = asyncio.run(call(url, "set_buffer", change_args(), mode=mode))
+        integer = asyncio.run(call(url, "item_lookup", read_args(42), mode=mode))
+        floating = asyncio.run(call(url, "set_buffer", change_args(90.0), mode=mode))  # a read takes whole days only
+        changed = asyncio.run(call(url, "item_lookup", read_args(365), mode=mode))
         assert [status(r) for r in (integer, floating, changed)] == ["allowed"] * 3
         assert all(r.is_error is False for r in (integer, floating, changed))
         received = tools.calls()
         assert len(received) == 3
-        assert received[0][1]["value"] == 420 and type(received[0][1]["value"]) is int
-        assert received[1][1]["value"] == 420.0 and type(received[1][1]["value"]) is float
-        assert received[2] == ("set_buffer", change_args())
+        assert received[0][1]["value"] == 42 and type(received[0][1]["value"]) is int
+        assert received[1] == ("set_buffer", change_args(90.0)) and type(received[1][1]["safety_stock"]) is float
+        assert received[2] == ("item_lookup", read_args(365))
         client = load_settings(tmp_path / "client.yaml")
         lines = [json.loads(line) for line in client.audit_path.read_text().splitlines()]
         for tool in ("item_lookup", "set_buffer"):

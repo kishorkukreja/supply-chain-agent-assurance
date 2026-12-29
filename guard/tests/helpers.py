@@ -21,7 +21,7 @@ from guard.holds import HoldQueue
 from guard.labels import Cutoffs
 from guard.limits import whole_units
 from guard.planning_data import Item, PlanningData
-from guard.settings import ClientSettings
+from guard.settings import ClientSettings, ReadFilters
 from guard.suppliers import SupplierList
 
 UTC = timezone.utc
@@ -41,7 +41,7 @@ CUTOFFS = Cutoffs(a_raise_value=100, move_value=1000, fall_share=0.15, fall_stan
                   peak_share=0.25, run_raise_value=20000, shift_share=0.20, shift_standard_errors=2, small_value=100)
 LABEL_SETTINGS = {"approval_valid_hours": 24, "label_cutoffs": asdict(CUTOFFS),
                   "demand_read": "not_required", "tracing": "not_sent", "documents": "none",
-                  "memory": "none"}  # for a settings file
+                  "memory": "none", "read_filters": {"sku": "sku", "site": "site_id"}}  # for a settings file
 SAME_AS_RECENT = object()  # item(older=...): a year earlier sold exactly what the last 182 days sold
 MAPPING = load_mapping(GUARD_DIR / "mappings" / "reference_agent.yaml", load_actions(ACTIONS_FILE))
 
@@ -60,7 +60,7 @@ def settings(record_path: Path, interval: int = 7, channels: dict | None = None,
                           linked_values=dict(linked or {"reorder_point": "lead_time"}),
                           approvers=approvers, max_hold_age_hours=hold_hours,
                           approval_valid_hours=approval_hours, label_cutoffs=cutoffs,
-                          demand_read="not_required",
+                          demand_read="not_required", read_filters=ReadFilters(**LABEL_SETTINGS["read_filters"]),
                           channel_interval_days=dict(channels or {}), documents=documents)
 
 

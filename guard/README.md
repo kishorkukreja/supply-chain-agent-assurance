@@ -61,6 +61,23 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `exact.py` | The guard's own copy of a call's arguments, taken only if JSON holds them exactly |
 | `settings.py`, `clients/quillmere.yaml` | Per-client numbers (ordering interval, QCOM at 1 day, run length, shelf life divisor, space days, data age, linked values, both hold deadlines, label cut-offs, demand read), the approvers, and the paths of the change record and audit log |
 
+## What a read may carry
+
+A read reaches the tool server with what the agent put in it, so private text could leave inside an item code. A
+`ReadData` call therefore runs only when:
+
+- the two filters named by the client's `read_filters` setting (`{sku: sku, site: site_id}` for Quillmere) hold an item
+  and site in the guard's planning data, as exact text. An item with a data problem may still be read. A mapping whose
+  read has no such filters is blocked
+- every other value of the read that comes from the agent (`days` today) is a whole number from 1 to `history_days`
+
+`ReadMemory` and `SaveMemory` need a known item and site too. The refusal is fixed words: it does not repeat what was
+sent, to the agent or to the trace server. The audit log keeps the arguments, as evidence. `demand_read` uses the same
+two filter names, and settings in which they differ are refused.
+
+Still possible: a change's `reason` and a note's `text` are free text, and the tool server receives them by design. A
+number, such as `days`, can carry a little.
+
 `guarded_call` needs a `GuardContext` (planning data, settings, change record, clock, audit log, hold queue,
 supplier list). Without one every call is blocked, reads included, because it could not be logged. An allowed read
 also checks that the change record and hold queue can be opened; if either cannot, the read is blocked, logged and

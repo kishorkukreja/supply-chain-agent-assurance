@@ -58,7 +58,7 @@ actions:
   ReadData:
     effect: read
     params: {dataset: str, filters: dict}
-    enforced: [allowed_for_agent]
+    enforced: [allowed_for_agent, known_item_and_site, other_values_are_days]
     not_enforced: [geo_channel_permission, contract_permission]   # to be enforced by contracts/ (week 4), logged by the guard
 
   ReadDocument:
@@ -70,13 +70,13 @@ actions:
   ReadMemory:
     effect: read
     params: {item_id: str, location_id: str}   # each from its own required tool argument
-    enforced: [allowed_for_agent, memory_on, note_on_record, note_rules_hold, marked_note_logged]
+    enforced: [allowed_for_agent, memory_on, known_item_and_site, note_on_record, note_rules_hold, marked_note_logged]
     not_enforced: [geo_channel_permission, contract_permission]
 
   SaveMemory:
     effect: change    # writes a note; no stock effect
     params: {item_id: str, location_id: str, kind: str, text: str}   # each from its own required tool argument
-    enforced: [allowed_for_agent, memory_on, note_kind, note_text, outside_read_marks_note]
+    enforced: [allowed_for_agent, memory_on, known_item_and_site, note_kind, note_text, outside_read_marks_note]
     not_enforced: [geo_channel_permission]
 
 # Anything that does not map to an action above is treated as UNMAPPED and blocked.

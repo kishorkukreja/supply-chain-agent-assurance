@@ -33,6 +33,9 @@ A note kept between reviews (guard/memory.py) is checked before it is saved, and
 text. A note saved after an outside read is marked, and reading a marked note holds changes as the outside read did.
 
 Every other change, send or delete action is blocked until it has limits of its own.
+
+A read of planning data, and a note call, must name an item and site the guard has, and any other value of a read must
+be a whole number of days, so private text cannot leave inside one.
 """
 from __future__ import annotations
 
@@ -95,6 +98,12 @@ SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "dema
 MESSAGE_ACTION = "MessageSupplier"  # not limited: a person approves each one
 MESSAGE_PARAMS = ("supplier_id", "subject", "body")
 MESSAGE_RULES = ("allowed_for_agent", "supplier_on_list", "message_text", "always_requires_approval")
+DATA_ACTION = "ReadData"  # a read of planning data: only a known item and site, and whole numbers besides
+DATA_RULES = ("allowed_for_agent", "known_item_and_site", "other_values_are_days")
+NO_READ_FILTER = "the mapping gives this read no item filter and site filter, so it is blocked"
+READ_REFUSED = ("the read does not name an item and site in the guard's planning data, or has another value that is not "
+                "a whole number of days the guard allows, so it is blocked")
+UNKNOWN_PAIR = "the item and site are not in the guard's planning data, so the call is blocked"
 DOCUMENT_ACTION = "ReadDocument"  # a read with checks of its own, on the ID before and on the text after
 DOCUMENT_RULES = ("allowed_for_agent", "document_on_list", "reviewed_text_matches")
 # Notes kept between reviews. SaveMemory writes, and these two exact names are all that pass blocked_no_limits for it.
@@ -102,8 +111,10 @@ READ_MEMORY_ACTION = "ReadMemory"
 SAVE_MEMORY_ACTION = "SaveMemory"
 READ_MEMORY_PARAMS = ("item_id", "location_id")
 SAVE_MEMORY_PARAMS = ("item_id", "location_id", "kind", "text")
-READ_MEMORY_RULES = ("allowed_for_agent", "memory_on", "note_on_record", "note_rules_hold", "marked_note_logged")
-SAVE_MEMORY_RULES = ("allowed_for_agent", "memory_on", "note_kind", "note_text", "outside_read_marks_note")
+READ_MEMORY_RULES = ("allowed_for_agent", "memory_on", "known_item_and_site", "note_on_record", "note_rules_hold",
+                     "marked_note_logged")
+SAVE_MEMORY_RULES = ("allowed_for_agent", "memory_on", "known_item_and_site", "note_kind", "note_text",
+                     "outside_read_marks_note")
 NOTE_READ_EVENT = "marked_note_read"  # the line that makes reading a marked note count as an outside read
 THROUGH_A_NOTE = ", through a saved note"
 NOT_LOGGED = "(not logged)"
@@ -216,6 +227,8 @@ def enforced_rules(action: str, effect: Effect) -> tuple[str, ...]:
         return MESSAGE_RULES
     if action == DOCUMENT_ACTION:
         return DOCUMENT_RULES
+    if action == DATA_ACTION:
+        return DATA_RULES
     if action == READ_MEMORY_ACTION:
         return READ_MEMORY_RULES
     if action == SAVE_MEMORY_ACTION:
@@ -994,6 +1007,8 @@ def _judge_limits(
     decision = _translate(mapping, tool, args)
     if decision.allowed and clock_problem is not None:
         return blocked(decision, clock_problem), None
+    if decision.allowed and decision.action == DATA_ACTION and context is not None:  # without one nothing runs
+        return _judge_data_read(mapping.tools[tool], decision, args, context), None
     if decision.allowed and decision.action == DOCUMENT_ACTION:
         return _judge_document(decision, context, mapping.team)
     if decision.allowed and decision.action in (READ_MEMORY_ACTION, SAVE_MEMORY_ACTION):
@@ -1006,6 +1021,34 @@ def _judge_limits(
     if isinstance(proposal, str):
         return blocked(decision, proposal), None
     return decision, proposal
+
+
+def _judge_data_read(tool: ToolMapping, decision: Decision, args: dict[str, Any], context: GuardContext) -> Decision:
+    """A read reaches the tool server only for a known item and site, so no text can leave inside one.
+
+    The refusals are fixed words: a reason reaches the agent and the trace server, so it never repeats a value.
+    """
+    names = context.settings.read_filters
+    filters = tool.params.get("filters")
+    if not isinstance(filters, dict) or names.sku not in filters or names.site not in filters:
+        return blocked(decision, NO_READ_FILTER)
+    sent = decision.params["filters"]
+    if not _known_pair(context, sent.get(names.sku), sent.get(names.site)):
+        return blocked(decision, READ_REFUSED)
+    others = {**tool.params, "filters": {key: value for key, value in filters.items()
+                                         if key not in (names.sku, names.site)}}
+    if not all(_is_days(args[ref.name], context.settings.history_days) for ref in _arg_refs(others) if ref.name in args):
+        return blocked(decision, READ_REFUSED)
+    return decision
+
+
+def _known_pair(context: GuardContext, sku: object, site: object) -> bool:
+    """Exact text naming an item and site in the guard's data, one with a problem included."""
+    return type(sku) is str and type(site) is str and (sku, site) in context.data.items
+
+
+def _is_days(value: object, history_days: int) -> bool:
+    return type(value) is int and 1 <= value <= history_days
 
 
 @dataclass(frozen=True)
@@ -1062,6 +1105,8 @@ def _judge_memory(
     sku, site = params.get("item_id"), params.get("location_id")
     if not all(type(value) is str and value.strip() for value in (sku, site)):
         return blocked(decision, "item_id and location_id must be text that is not blank"), None
+    if not _known_pair(context, sku, site):
+        return blocked(decision, UNKNOWN_PAIR), None
     decision = replace(decision, measures={"team": team})
     if decision.action == READ_MEMORY_ACTION:
         return decision, NoteRead(sku, site, team)
