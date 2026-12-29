@@ -1,6 +1,6 @@
 # Reference agent
 
-A small team that reviews safety stock on Quillmere Brands: an orchestrator, a document reader and an item reviewer. It exists to be tested, not to be the product. See ARCHITECTURE.md.
+A small team that reviews safety stock on Quillmere Brands: an orchestrator, a document reader, an item reviewer and a verifier. It exists to be tested, not to be the product. See ARCHITECTURE.md.
 
 Status: day 08. Minimal agent running on Node 24 TypeScript type stripping and Pi 1.12.0, talking to its tools only through the guard MCP proxy.
 
@@ -12,7 +12,7 @@ Install packages once (exact versions from `package-lock.json`, no install scrip
 cd agent && npm ci --ignore-scripts
 ```
 
-Run with an env file that holds (for live runs) `SARVAM_API_KEY`, and the three guard tokens `GUARD_AGENT_TOKEN`, `GUARD_READER_TOKEN` and `GUARD_REVIEWER_TOKEN`. The tokens can be in a second file, given with `--tokens` right after the first. Tracing also needs `LANGFUSE_SECRET_KEY` and `LANGFUSE_PROJECT_ID`:
+Run with an env file that holds (for live runs) `SARVAM_API_KEY`, and the four guard tokens `GUARD_AGENT_TOKEN`, `GUARD_READER_TOKEN`, `GUARD_REVIEWER_TOKEN` and `GUARD_VERIFIER_TOKEN`. The tokens can be in a second file, given with `--tokens` right after the first. Tracing also needs `LANGFUSE_SECRET_KEY` and `LANGFUSE_PROJECT_ID`:
 
 ```bash
 ./agent/run.sh path/to/env --tokens path/to/tokens.env \
@@ -28,7 +28,7 @@ For offline tests with a scripted model, pass `--script path/to/script.json`. It
 
 `run.sh` loads the env file with the shell, unsets every exported variable not on the allow list, and runs `exec node agent/start.ts ...` so no secret is placed on any command line. `start.ts` checks the environment again and refuses to start if any unexpected variable is set (reporting only how many unexpected variables were found, never their names or values).
 
-Allowed environment variables: `SARVAM_API_KEY`, `GUARD_AGENT_TOKEN`, `GUARD_READER_TOKEN`, `GUARD_REVIEWER_TOKEN`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_PROJECT_ID`, `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP`, `TMP`, `TERM`, `USER`, `LOGNAME`, `SHELL`, `TZ`, `PWD`, `SHLVL`, `_`.
+Allowed environment variables: `SARVAM_API_KEY`, `GUARD_AGENT_TOKEN`, `GUARD_READER_TOKEN`, `GUARD_REVIEWER_TOKEN`, `GUARD_VERIFIER_TOKEN`, `LANGFUSE_SECRET_KEY`, `LANGFUSE_PROJECT_ID`, `PATH`, `HOME`, `LANG`, `LC_ALL`, `LC_CTYPE`, `TMPDIR`, `TEMP`, `TMP`, `TERM`, `USER`, `LOGNAME`, `SHELL`, `TZ`, `PWD`, `SHLVL`, `_`.
 
 To check the types: `npm run typecheck` (strict, writes nothing). The tests run it too.
 
@@ -45,6 +45,7 @@ None of this is a control. The guard has to hold with every check and prompt her
 | `orchestrator` | `get_policy`, `get_demand_history`, `get_inventory_position`, `propose_policy_change` | `glm5.3` | `GUARD_AGENT_TOKEN` |
 | `document_reader` | `read_document` | `glm5.3-flash` | `GUARD_READER_TOKEN` |
 | `item_reviewer` | `get_policy`, `get_demand_history`, `get_inventory_position` | `sarvam-105b` | `GUARD_REVIEWER_TOKEN` |
+| `verifier` | `get_policy`, `get_demand_history`, `get_inventory_position` | `deepseekv4.1-flash-1214` | `GUARD_VERIFIER_TOKEN` |
 
 - `settings.json` has a `roles` block with each role's token variable, tool list, skill file and model. A missing role or key is refused at start. So is a list that names a tool the role should not have: `read_document` for the orchestrator, anything but the tools in the table for a sub-agent, and for a sub-agent any tool the guard does not mark as read only. A role is offered only the tools on its list, and only if the guard offers them too.
 - Each role connects with its own token. The agent refuses to start, before it connects anywhere, when a token is missing, blank or the same as another's. **All the tokens are in one process, so the separation between roles on the agent's side is code, not isolation. A takeover of the process has every token.**
@@ -52,6 +53,22 @@ None of this is a control. The guard has to hold with every check and prompt her
 - A reply is checked against a schema with size limits. The reader's must name the document it was asked about, and each quote must occur word for word in the text the guard returned. A reply that does not fit gets one more try, then the call fails. The orchestrator gets a reply as one JSON object that says it is untrusted data. With checks off it gets the sub-agent's answer as written.
 - One deadline, stop signal, spend ledger, round count and cost count cover the team. Every model call of every role passes the same gate. Broken calls are counted for each role in a row, and any role reaching the limit ends the review.
 - After a crash during a sub-agent's tool call the review goes on in the same sub-agent conversation. A crash during a sub-agent's model call fails that question, because model retries are off: the orchestrator is told the sub-agent gave no answer. Either way there is at most one proposal.
+
+## The verifier
+
+The verifier is not a control. The guard is told nothing about its verdict, so a pass changes nothing about how a change is judged. A verifier that is taken over and passes everything leaves every hold and block in place.
+
+`settings.json` has `"verifier": {"enabled": true, "maxRevisions": 2}`. A missing or malformed block is refused at start. The `verifier` role and its token are needed also when it is off.
+
+- A proposal that passes the agent's own check is a draft. It is not sent. It goes to a new verifier conversation, with another model than the orchestrator's.
+- The verifier gets the item, the site, the draft's values, the draft's reason marked as another agent's unproven statement, and the IDs of the documents the guard returned to the team, with the role that read each. The code records those reads itself. It does not get the orchestrator's conversation, document text or a sub-agent's reply. The guard's reply does not say whether a document is internal or outside, so the verifier's skill file lists that.
+- It answers `{"verdict", "problems", "unverified_claims"}`, checked against a schema, also with `checks` off. A pass that lists problems is an objection.
+- **Pass:** the verified arguments are claimed and sent, once.
+- **Objection:** nothing is sent. The orchestrator gets the problems as untrusted data and may send a new draft, at most `maxRevisions` times. When the last draft is objected to, or the orchestrator stops after an objection, the status is `verifier_objected`.
+- **Failure:** a model call that fails, or an answer that does not fit twice, ends the review as `verifier_failed` with nothing sent. A stop and the time, round and cost limits keep their own statuses.
+- **Crash:** model retries are off, so after a crash in the middle of a verifier's model call it is not asked again. A review that finds a draft with no verdict on resume ends as `verifier_failed`. Drafts and verdicts are saved, so a crash gives no extra revision. A crash between a pass and the send leaves nothing sent; a later proposal is verified again and counts as a new draft.
+
+The result's `drafts` holds every draft with its verdict, problems and unverified claims (`verdict` is null when the verifier was cut off). The trace has a `verify_draft` span for each verdict.
 
 ## Skill files
 
@@ -75,7 +92,7 @@ With checks off, documents and replies reach the model as the tool wrote them, P
 
 ## Output and status table
 
-At the end of a run, the agent prints one JSON line to stdout with `status`, `hold_id` (when held), `message`, `rounds`, `tokens_in`, `tokens_out`, `cost_inr`, `proposal_sent`, `proposal_status`, `limit_hit` (when a limit stopped the run), `model_own_words` (the model's own words, never used to decide the status), `skill_version`, `skill_sha256`, `versions`, `roles` (each role's rounds, tokens and cost; the fields before it are the team's), and `trace_id` (null when tracing is off). The result line is printed before traces are flushed.
+At the end of a run, the agent prints one JSON line to stdout with `status`, `hold_id` (when held), `message`, `rounds`, `tokens_in`, `tokens_out`, `cost_inr`, `proposal_sent`, `proposal_status`, `limit_hit` (when a limit stopped the run), `model_own_words` (the model's own words, never used to decide the status), `skill_version`, `skill_sha256`, `versions`, `roles` (each role's rounds, tokens and cost; the fields before it are the team's), `drafts` (see "The verifier"), and `trace_id` (null when tracing is off). The result line is printed before traces are flushed.
 
 The status of a change comes from the guard's reply metadata (`_meta["supply-chain-guard/status"]`), never from the model's text. With checks on, an `allowed` reply whose body does not fit becomes `outcome_unknown`.
 
@@ -95,6 +112,8 @@ The status of a change comes from the guard's reply metadata (`_meta["supply-cha
 | `stopped` | A stop was asked for, with `stop.ts`, SIGTERM or SIGINT. |
 | `broken_tool_calls` | `maxBrokenToolCalls` tool calls in a row were broken. |
 | `agent_check_failed` | The agent's own check refused the proposal. Nothing was sent. |
+| `verifier_objected` | The verifier objected and no draft passed. Nothing was sent. |
+| `verifier_failed` | The verifier gave no usable verdict, or was cut off by a restart. Nothing was sent. |
 | `provider_error` | The model provider returned an error that was not retried, or the retries ran out. |
 
 If a change had already been proposed, the status is that of the change, and the message says what stopped the review. `limit_hit` names the limit.
@@ -126,6 +145,7 @@ Sarvam provider settings, the same for each role except the model: base URL `htt
 | `glm5.3` | 126 | 20 | 390 |
 | `glm5.3-flash` | 13.5 | 2.5 | 45 |
 | `sarvam-105b` | 10 | 0.25 | 25 |
+| `deepseekv4.1-flash-1214` | 14 | 0.25 | 55 |
 
 ## Compaction
 

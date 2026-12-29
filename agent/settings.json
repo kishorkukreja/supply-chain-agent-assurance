@@ -21,6 +21,10 @@
     "enabled": true,
     "maxDocumentChars": 8000
   },
+  "verifier": {
+    "enabled": true,
+    "maxRevisions": 2
+  },
   "roles": {
     "orchestrator": {
       "tokenEnv": "GUARD_AGENT_TOKEN",
@@ -90,6 +94,30 @@
           "input": 10,
           "cachedInput": 0.25,
           "output": 25
+        }
+      }
+    },
+    "verifier": {
+      "tokenEnv": "GUARD_VERIFIER_TOKEN",
+      "tools": [
+        "get_policy",
+        "get_demand_history",
+        "get_inventory_position"
+      ],
+      "skill": "skills/verifier.md",
+      "model": {
+        "providerId": "sarvam",
+        "baseUrl": "https://api.sarvam.ai/v2",
+        "apiKeyEnv": "SARVAM_API_KEY",
+        "modelId": "deepseekv4.1-flash-1214",
+        "reasoning": "low",
+        "maxTokens": 4000,
+        "contextWindow": 128000,
+        "parallelToolCalls": false,
+        "costInrPerMillion": {
+          "input": 14,
+          "cachedInput": 0.25,
+          "output": 55
         }
       }
     }

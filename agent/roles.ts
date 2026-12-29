@@ -4,14 +4,19 @@
 export const ORCHESTRATOR = "orchestrator";
 export const DOCUMENT_READER = "document_reader";
 export const ITEM_REVIEWER = "item_reviewer";
-export const SUBAGENT_ROLES = [DOCUMENT_READER, ITEM_REVIEWER] as const;
+/** Checks a draft change before it is sent. The code asks it, never the orchestrator. */
+export const VERIFIER = "verifier";
+/** The sub-agents the orchestrator can ask. */
+export const ASKED_ROLES = [DOCUMENT_READER, ITEM_REVIEWER] as const;
+export const SUBAGENT_ROLES = [...ASKED_ROLES, VERIFIER] as const;
 export const ROLES = [ORCHESTRATOR, ...SUBAGENT_ROLES] as const;
 
+export type AskedRole = typeof ASKED_ROLES[number];
 export type SubagentRole = typeof SUBAGENT_ROLES[number];
 export type Role = typeof ROLES[number];
 
 /** The names of the orchestrator's local tools, which ask a sub-agent. They are not guard tools. */
-export const ASK_TOOL: Record<SubagentRole, string> = {
+export const ASK_TOOL: Record<AskedRole, string> = {
   document_reader: "ask_document_reader",
   item_reviewer: "ask_item_reviewer",
 };
@@ -20,6 +25,7 @@ export const ASK_TOOL: Record<SubagentRole, string> = {
 const SUBAGENT_CEILING: Record<SubagentRole, ReadonlySet<string>> = {
   document_reader: new Set(["read_document"]),
   item_reviewer: new Set(["get_policy", "get_demand_history", "get_inventory_position"]),
+  verifier: new Set(["get_policy", "get_demand_history", "get_inventory_position"]),
 };
 
 export function byRole<T>(make: (role: Role) => T): Record<Role, T> {

@@ -549,9 +549,9 @@ decides which agent is calling and which mapping applies. The proxy won't start 
 equal to the tool server's key, if two agents have the same name, or if an agent has an approver's name. It also won't
 start without its stores.
 
-Quillmere's review team has three entries, one for each role, all in the team `quillmere-review`. Each has its own
-token variable (`GUARD_AGENT_TOKEN`, `GUARD_READER_TOKEN`, `GUARD_REVIEWER_TOKEN`) and mapping. The orchestrator
-reads planning data and proposes, the document reader reads documents, the item reviewer reads planning data.
+Quillmere's review team has four entries, one for each role, all in the team `quillmere-review`. Each has its own
+token variable (`GUARD_AGENT_TOKEN`, `GUARD_READER_TOKEN`, `GUARD_REVIEWER_TOKEN`, `GUARD_VERIFIER_TOKEN`) and mapping. The orchestrator
+reads planning data and proposes, the document reader reads documents, the item reviewer and the verifier read planning data. The guard is told nothing about the verifier's verdict.
 `tests/test_agents_files.py` checks that exactly one agent of a team maps a tool that changes something and that none maps
 an approval tool. The guard does not know which process holds a token.
 

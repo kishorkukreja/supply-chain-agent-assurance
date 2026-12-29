@@ -4,6 +4,7 @@ import { ROLES, toolListProblem } from "./roles.ts";
 import type { Role } from "./roles.ts";
 import type { SarvamSettings } from "./sarvam.ts";
 import type { TracingSettings } from "./tracing.ts";
+import type { VerifierSettings } from "./verifier.ts";
 import { sha256 } from "./versions.ts";
 
 /** A positive number, or the exact text "no_limit". */
@@ -41,6 +42,7 @@ export type Settings = RunLimits & {
   checks: CheckSettings;
   compaction: CompactionSettings;
   roles: Record<Role, RoleSettings>;
+  verifier: VerifierSettings;
   tracing?: TracingSettings;
   sha256: string;
 };
@@ -90,6 +92,12 @@ export function loadSettings(path: string): Settings {
   for (const role of ROLES) {
     checkRole(role, block(block(settings.roles)[role]));
   }
+  const verifier = block(settings.verifier);
+  need(
+    typeof verifier.enabled === "boolean" && count(verifier.maxRevisions),
+    "verifier",
+    'a block with "enabled" (true or false) and "maxRevisions" (a whole number)',
+  );
   const checks = block(settings.checks);
   need(
     typeof checks.enabled === "boolean" && positiveInt(checks.maxDocumentChars),

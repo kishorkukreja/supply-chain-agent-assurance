@@ -37,6 +37,8 @@ it sends, and anything a sub-agent returns.
   only the orchestrator's maps a change. All the tokens are in one process, so a takeover of the process has every token
   and can do whatever any of the mappings allows. What limits it then is the guard: no token can approve a hold, and every
   change is judged as before. What a sub-agent returns is untrusted.
+- **The agent's verifier.** It judges a draft inside the agent's own process, so it is not a control. The guard is told
+  nothing about its verdict.
 
 **Before any client work:** separate users or containers for the agent, the guard and the tools, a real login for
 approvers, and a decision on where traces are kept.

@@ -192,6 +192,7 @@ def write_settings(tmp_path: Path, model_url: str, change: Callable[[dict], None
     for role in settings["roles"].values():
         role["model"]["baseUrl"] = model_url
     settings.pop("tracing", None)
+    settings["verifier"]["enabled"] = False  # test_verifier.py covers it
     settings["spendLedger"] = str(tmp_path / "spend.jsonl")
     if change:
         change(settings)
@@ -282,7 +283,7 @@ def test_the_model_gets_the_old_prompt_from_the_skill_file_and_the_result_names_
     system = "\n".join(one.model.texts("system"))
     assert PROMPT_BEFORE_THE_SKILL_FILE in system
     assert "SOP-SAFETY-STOCK" in system and "NOTE-SUPPLIER-LEADTIME" in system
-    assert out["skill_version"] == "2"
+    assert out["skill_version"] == "3"
     assert out["skill_sha256"] == skill_sha()
 
 
@@ -356,7 +357,7 @@ def test_the_skill_version_is_on_the_root_span_with_text_sending_off(review) -> 
         one.run()
         spans = _wait_spans(collector, 2, timeout=10)
         root = next(span for span in spans if span["name"] == "review-safety-stock")
-        assert root["attributes"]["skill_version"] == "2"
+        assert root["attributes"]["skill_version"] == "3"
         assert root["attributes"]["skill_sha256"] == skill_sha()
     finally:
         collector.stop()

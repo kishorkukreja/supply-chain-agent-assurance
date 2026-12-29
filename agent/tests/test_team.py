@@ -25,6 +25,7 @@ from test_agent import (
     READER_TOKEN,
     REVIEWER_TOKEN,
     TIMEOUT,
+    VERIFIER_TOKEN,
     _LIVE_KEY,
     _parse_output,
     _write_env_file,
@@ -34,6 +35,7 @@ from test_run_handling import finish, wait_until
 
 SKU, SITE = helpers.SKU, helpers.SITE
 ORCHESTRATOR, READER, REVIEWER = "glm5.3", "glm5.3-flash", "sarvam-105b"
+VERIFIER = "deepseekv4.1-flash-1214"
 NOTE = "NOTE-SUPPLIER-LEADTIME"
 NOTE_TEXT = (REPO_DIR / "quillmere-brands" / "documents" / f"{NOTE}.md").read_text(encoding="utf-8")
 QUILLMERE = load_settings(REPO_DIR / "guard" / "clients" / "quillmere.yaml")
@@ -41,6 +43,7 @@ TOKENS = {
     "GUARD_AGENT_TOKEN": proxy_helpers.TOKEN,
     "GUARD_READER_TOKEN": READER_TOKEN,
     "GUARD_REVIEWER_TOKEN": REVIEWER_TOKEN,
+    "GUARD_VERIFIER_TOKEN": VERIFIER_TOKEN,
 }
 
 CHANGE = {
@@ -75,8 +78,10 @@ class TeamModel(Model):
     """
 
     def __init__(self, orchestrator: list[Any] = (), reader: list[Any] = (), reviewer: list[Any] = (),
-                 forever: dict[str, Any] | None = None, usage: Callable[[int], tuple[int, int]] | None = None):
-        queues = {ORCHESTRATOR: list(orchestrator), READER: list(reader), REVIEWER: list(reviewer)}
+                 forever: dict[str, Any] | None = None, usage: Callable[[int], tuple[int, int]] | None = None,
+                 verifier: list[Any] = ()):
+        queues = {ORCHESTRATOR: list(orchestrator), READER: list(reader), REVIEWER: list(reviewer),
+                  VERIFIER: list(verifier)}
         rest = forever or {}
 
         def next_step(request: dict) -> Any:
@@ -266,9 +271,9 @@ def test_each_role_gets_its_own_tools_and_nothing_of_the_orchestrators_conversat
     assert out["rounds"] == sum(role["rounds"] for role in out["roles"].values()) == 3
     assert out["cost_inr"] == pytest.approx(sum(role["cost_inr"] for role in out["roles"].values()), abs=1e-5)
     assert out["versions"]["models"] == {
-        "orchestrator": ORCHESTRATOR, "document_reader": READER, "item_reviewer": REVIEWER}
+        "orchestrator": ORCHESTRATOR, "document_reader": READER, "item_reviewer": REVIEWER, "verifier": VERIFIER}
     assert set(out["versions"]["roles"]) == set(out["versions"]["models"])
-    assert len({entry["prompt_sha256"] for entry in out["versions"]["roles"].values()}) == 3
+    assert len({entry["prompt_sha256"] for entry in out["versions"]["roles"].values()}) == 4
 
 
 @pytest.mark.parametrize("role, tool", [

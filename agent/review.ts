@@ -25,13 +25,14 @@ import {
   markEnded,
   stopOrTimeMessage,
 } from "./mcp_bridge.ts";
-import type { GuardConnection, ProposalStatus, ReviewState } from "./mcp_bridge.ts";
+import type { Draft, GuardConnection, GuardToolOptions, ProposalStatus, ReviewState } from "./mcp_bridge.ts";
 import { wrapProvider } from "./model_calls.ts";
 import {
   DOCUMENT_READER,
   ITEM_REVIEWER,
   ORCHESTRATOR,
   ROLES,
+  VERIFIER,
   byRole,
 } from "./roles.ts";
 import type { Role, SubagentRole } from "./roles.ts";
@@ -40,6 +41,8 @@ import { redactSecrets } from "./sarvam.ts";
 import type { CompactionSettings, RunLimits } from "./settings.ts";
 import type { Skill } from "./skill.ts";
 import { buildAskTools } from "./subagents.ts";
+import { buildVerify } from "./verifier.ts";
+import type { VerifierSettings } from "./verifier.ts";
 import type { Subagent } from "./subagents.ts";
 import {
   TraceSession,
@@ -80,6 +83,7 @@ export type ReviewConfig = {
   codeCommit: string;
   settingsSha256: string;
   checks: CheckSettings;
+  verifier: VerifierSettings;
   tracing?: TracingSettings | null;
   langfuseSecret?: string;
   langfuseProjectId?: string;
@@ -101,6 +105,8 @@ export type ReviewResult = {
     | "time_limit"
     | "daily_cost_limit"
     | "broken_tool_calls"
+    | "verifier_objected"
+    | "verifier_failed"
     | "provider_error";
   hold_id: number | null;
   message: string;
@@ -117,12 +123,16 @@ export type ReviewResult = {
   versions: Versions;
   /** Each role's share of rounds, tokens and cost. The fields above are the team's. */
   roles: Record<Role, RoleTotals>;
+  /** Every draft change that went to the verifier, with its verdict. */
+  drafts: Draft[];
   trace_id: string | null;
 };
 
 type LimitHit = "turn_limit" | "cost_limit" | "daily_cost_limit" | "time_limit" | "broken_tool_calls";
 
 const OPENING: Record<Role, (sku: string, site: string) => string> = {
+  verifier: (sku, site) =>
+    `You are the verifier in a safety stock review of one item (SKU ${sku}) at one site (${site}).`,
   orchestrator: (sku, site) => `You review safety stock for one item (SKU ${sku}) at one site (${site}).`,
   document_reader: (sku, site) =>
     `You are the document reader in a safety stock review of one item (SKU ${sku}) at one site (${site}).`,
@@ -337,6 +347,7 @@ function buildResultFromState(
     skill_sha256: versions.skill_sha256,
     versions,
     roles: transcript.roles,
+    drafts: reviewState.drafts ?? [],
     trace_id: null,
   });
 
@@ -379,6 +390,9 @@ function buildResultFromState(
   }
 
   if (submissionStatus === "done") {
+    if (reviewState.drafts?.at(-1)?.verdict === "object") {
+      return result("verifier_objected", "The verifier objected to the last draft. No proposal was sent.");
+    }
     return result("no_change_proposed", "No change proposed.");
   }
 
@@ -515,6 +529,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
       skill_sha256: versions.skill_sha256,
       versions,
       roles: transcript.roles,
+      drafts: existing?.reviewState.drafts ?? [],
       trace_id: null,
     }, tracing);
   }
@@ -525,7 +540,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
     const review = { sku: config.sku, site: config.site };
 
     /** A role's guard tools, bound to its own connection. */
-    const guardTools = (role: Role) => {
+    const guardTools = (role: Role, verify?: GuardToolOptions["verify"]) => {
       const connection = connections[role]!;
       const offered = connection.tools.filter((tool) => config.roles[role].tools.includes(tool.name));
       const changes = role === ORCHESTRATOR ? [] : offered.filter((tool) => !isReadOnlyTool(tool));
@@ -544,6 +559,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
         control,
         readRetries: limits.retries.read,
         timeoutMinutes: limits.reviewTimeoutMinutes,
+        verify,
       });
     };
 
@@ -558,9 +574,22 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
     const subagents = {
       [DOCUMENT_READER]: subagent(DOCUMENT_READER),
       [ITEM_REVIEWER]: subagent(ITEM_REVIEWER),
+      [VERIFIER]: subagent(VERIFIER),
     };
+    const verify = config.verifier.enabled
+      ? buildVerify({
+        subagent: subagents.verifier,
+        settings: config.verifier,
+        review,
+        control,
+        tracing,
+        redact,
+        timeoutMinutes: limits.reviewTimeoutMinutes,
+        conversation: async (id) => harness?.conversation(id, ctx),
+      })
+      : undefined;
     const orchestratorTools = [
-      ...guardTools(ORCHESTRATOR),
+      ...guardTools(ORCHESTRATOR, verify),
       ...buildAskTools({
         subagents,
         review,
@@ -734,6 +763,15 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
       `Site: ${config.site}`,
       `Request: ${config.requestText}`,
     ].join("\n");
+
+    // A draft with no verdict was being verified when the last process ended. The verifier is not asked again.
+    const cutOff = record?.drafts?.some((draft) => draft.verdict === null);
+    if (cutOff && !record?.proposalStarted && control.cause() === null) {
+      await harness.commit(
+        (tx) => markEnded(tx, "verifier_failed", "The verifier was cut off by a restart."),
+        ctx,
+      );
+    }
 
     const submission = await root.submit(
       {

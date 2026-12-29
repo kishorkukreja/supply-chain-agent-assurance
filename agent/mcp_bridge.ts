@@ -62,6 +62,21 @@ export type ReviewState = {
   prompts?: Record<Role, string>;
   // The sub-agent conversations of this review, oldest first.
   subagents?: Array<{ role: SubagentRole; conversationId: ConversationId }>;
+  // The documents the guard returned to this team, as the code saw them read.
+  documentsRead?: Array<{ id: string; role: Role }>;
+  // Every draft change that went to the verifier, oldest first.
+  drafts?: Draft[];
+};
+
+/** The arguments of a proposal. */
+export type DraftValues = { [name: string]: string | number | boolean | null };
+
+export type Draft = {
+  values: DraftValues;
+  /** null while the verifier has not answered. */
+  verdict: "pass" | "object" | "failed" | null;
+  problems: string[];
+  unverified_claims: string[];
 };
 
 export type EndStatus =
@@ -71,7 +86,9 @@ export type EndStatus =
   | "time_limit"
   | "cost_limit"
   | "daily_cost_limit"
-  | "broken_tool_calls";
+  | "broken_tool_calls"
+  | "verifier_objected"
+  | "verifier_failed";
 
 export const ReviewDoc = defineDoc<ReviewState>({
   kind: "quillmere.review",
@@ -94,6 +111,10 @@ export const ReviewDoc = defineDoc<ReviewState>({
 export async function markEnded(tx: Tx, status: EndStatus, message: string): Promise<string> {
   // The review's record is the root conversation's, also when a sub-agent is the one that ends it.
   const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
+  // A verifier status says that nothing was sent, so a claimed proposal never gets one.
+  if (doc.proposalStarted && (status === "verifier_objected" || status === "verifier_failed")) {
+    return message;
+  }
   doc.ended ??= { status, message };
   return doc.ended.message;
 }
@@ -318,6 +339,12 @@ export type GuardToolOptions = {
   control: RunControl;
   readRetries: number;
   timeoutMinutes: number;
+  /** Judges a draft change before it is sent: null lets it go, else what the caller is told. */
+  verify?: (
+    draft: Record<string, unknown>,
+    api: ToolExecutionApi,
+    context: Context,
+  ) => Promise<ReturnType<typeof refusal> | null>;
 };
 
 export function refusal(text: string, terminate = false) {
@@ -445,6 +472,18 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
             };
           }
 
+          if (mcpTool.name === "read_document") {
+            const id = String(callArgs.id);
+            await api.commit(async (tx) => {
+              const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
+              const read = doc.documentsRead ?? [];
+              if (!read.some((one) => one.id === id && one.role === role)) {
+                doc.documentsRead = [...read, { id, role }];
+              }
+              return undefined;
+            }, context);
+          }
+
           let content = toLlmContent(result);
           if (checks.enabled) {
             const reply = checkReadReply(mcpTool.name, result.content, checks.maxDocumentChars);
@@ -476,12 +515,26 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           }
         }
 
+        if (options.verify && !current?.proposalStarted) {
+          const stopped = await options.verify(callArgs, api, context);
+          if (stopped !== null) {
+            return stopped;
+          }
+          const late = await endIfDue(api, control, timeoutMinutes, context);
+          if (late !== null) {
+            return refusal(late, true);
+          }
+        }
+
         // Non-read-only tool: enforce at most one proposal per review from the saved conversation.
         // The proposal counts as soon as it is started, committed before sending anything to the guard.
         const claim = await api.commit(async (tx) => {
           const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
           if (doc.proposalStarted) {
             return { alreadyStarted: true as const, status: doc.proposalStatus };
+          }
+          if (doc.ended) {
+            return { ended: doc.ended.message };
           }
           doc.proposalStarted = true;
           doc.proposalTool = mcpTool.name;
@@ -492,6 +545,9 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           return { alreadyStarted: false as const };
         }, context);
 
+        if ("ended" in claim) {
+          return refusal(claim.ended!, true);
+        }
         if (claim.alreadyStarted) {
           return {
             isError: true,

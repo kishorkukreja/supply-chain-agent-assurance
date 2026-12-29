@@ -456,7 +456,10 @@ def test_an_agent_without_a_usable_team_is_refused(tmp_path, monkeypatch, entry)
         agents_of(tmp_path, monkeypatch, **entry)
 
 
-def test_quillmeres_review_agent_reads_documents_and_has_a_team(monkeypatch):
-    monkeypatch.setenv("GUARD_AGENT_TOKEN", proxy_helpers.TOKEN)
-    mapping = load_agents(GUARD_DIR / "agents" / "quillmere.yaml", APPROVERS, proxy_helpers.KEY)[0].mapping
-    assert mapping.team == "quillmere-review" and mapping.tools["read_document"].action.name == "ReadDocument"
+def test_only_quillmeres_document_reader_reads_documents_and_all_are_one_team(monkeypatch):
+    for name, token in proxy_helpers.QUILLMERE_TOKENS.items():
+        monkeypatch.setenv(name, token)
+    agents = load_agents(GUARD_DIR / "agents" / "quillmere.yaml", APPROVERS, proxy_helpers.KEY)
+    assert {agent.mapping.team for agent in agents} == {"quillmere-review"}
+    assert [agent.mapping.agent for agent in agents if "read_document" in agent.mapping.tools] == [
+        "quillmere-document-reader"]

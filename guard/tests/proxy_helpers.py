@@ -36,6 +36,13 @@ TOKEN = "made-up-agent-token-abcdef0123456789abcdef012345"
 OTHER_TOKEN = "made-up-other-token-abcdef0123456789abcdef01234"
 AGENT_ENV = "GUARD_TEST_AGENT_TOKEN"
 OTHER_ENV = "GUARD_TEST_OTHER_TOKEN"
+# Quillmere's agents file needs one token for each role. TOKEN is the orchestrator's.
+QUILLMERE_TOKENS = {
+    "GUARD_AGENT_TOKEN": TOKEN,
+    "GUARD_READER_TOKEN": "made-up-reader-token-abcdef0123456789abcdef0123",
+    "GUARD_REVIEWER_TOKEN": "made-up-reviewer-token-abcdef0123456789abcdef01",
+    "GUARD_VERIFIER_TOKEN": "made-up-verifier-token-abcdef0123456789abcdef01",
+}
 
 
 class ThreadApp:

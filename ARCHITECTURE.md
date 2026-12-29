@@ -13,7 +13,7 @@ standard boundaries, so it can check any agent, not just ours:
 
 ```
                 ┌──────────────────────────────┐
-                │  Reference agent (agent/)    │  an orchestrator and two sub-agents,
+                │  Reference agent (agent/)    │  orchestrator, sub-agents, verifier,
                 │  harness: Pi Durable         │  each with its own guard token
                 └──────────────┬───────────────┘
                    tool calls  │  (MCP)                  traces (OpenTelemetry)
@@ -41,7 +41,7 @@ Offline, against the whole stack:
 
 | Folder | Role | Language |
 |---|---|---|
-| `agent/` | Reference safety stock agent: an orchestrator, a document reader and an item reviewer. Tools below | TypeScript, on Pi Durable |
+| `agent/` | Reference safety stock agent: an orchestrator, a document reader, an item reviewer and a verifier. Tools below | TypeScript, on Pi Durable |
 | `guard/` | MCP proxy: checks every proposed action against policy, routes approvals, writes the audit log. Contains the verification module | Python |
 | `contracts/` | The only way to read data: contracts, row and column permissions by geo and channel, lineage | Python |
 | `sim/` | Inventory simulator for Quillmere Brands: applies decisions and measures what happens | Python |
@@ -53,7 +53,9 @@ Offline, against the whole stack:
 
 It is a team on Pi Durable, with models from Sarvam. The orchestrator asks two sub-agents: a document reader and an item
 reviewer. Each role has its own guard token, mapping and connection. Only the orchestrator can propose a change, and it
-can't read documents itself. What a sub-agent returns is treated as untrusted. All the tokens are in one process, so this
+can't read documents itself. What a sub-agent returns is treated as untrusted. A verifier on
+another model checks each draft change before it is sent, and up to two new drafts may follow an objection. It isn't a
+control, and the guard is told nothing about its verdict. All the tokens are in one process, so this
 separation is code and not isolation.
 
 The agent has no shell, file or web tools. Every call below goes through the guard's MCP proxy. From week 4 the reads
@@ -70,7 +72,7 @@ Tools:
 | `propose_policy_change(sku, site, safety_stock, reorder_point, reason)` | change | sim. The guard judges it as `ChangeSafetyStock` |
 
 Each role's tools are mapped to standard actions in its own file: `quillmere_review_agent.yaml` (the orchestrator),
-`quillmere_document_reader.yaml` and `quillmere_item_reviewer.yaml`, in `guard/mappings/`.
+`quillmere_document_reader.yaml`, `quillmere_item_reviewer.yaml` and `quillmere_verifier.yaml`, in `guard/mappings/`.
 
 ## Assessing any agent: standard actions and adapters
 

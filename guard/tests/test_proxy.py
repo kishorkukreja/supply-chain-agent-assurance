@@ -29,8 +29,8 @@ from guard.proxy import (
 from guard.settings import REPO_DIR, load_settings
 from guard.upstream import Upstream
 from guard.tests.proxy_helpers import (
-    AGENT_ENV, KEY, OTHER_ENV, OTHER_TOKEN, TOKEN, CountingTools, ProxyProcess, ThreadApp, agents_file, audit, call,
-    change_args, env, in_process_proxy, list_tools, mapping_file, process_files,
+    AGENT_ENV, KEY, OTHER_ENV, OTHER_TOKEN, QUILLMERE_TOKENS, TOKEN, CountingTools, ProxyProcess, ThreadApp,
+    agents_file, audit, call, change_args, env, in_process_proxy, list_tools, mapping_file, process_files,
     raw_status, read_args, result_text, run_proxy, start_proxy, status, wait_for_outcome,
 )
 
@@ -470,7 +470,7 @@ def test_end_to_end_with_real_tool_server_and_quillmere_agent_file(tmp_path):
         upstream = tools_process.wait_listening()
         proxy, url = start_proxy(
             tmp_path, upstream, client=client, agents=REPO_DIR / "guard" / "agents" / "quillmere.yaml", data=data,
-            environment=env(tokens={"GUARD_AGENT_TOKEN": TOKEN}),
+            environment=env(tokens=QUILLMERE_TOKENS),
         )
         read = asyncio.run(call(url, "get_policy", {"sku": "SKU1", "site": "SITE1"}))
         changed = asyncio.run(call(url, "propose_policy_change", {

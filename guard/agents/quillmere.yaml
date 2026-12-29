@@ -8,3 +8,6 @@ agents:
   - token_env: GUARD_REVIEWER_TOKEN
     mapping: guard/mappings/quillmere_item_reviewer.yaml
     team: quillmere-review
+  - token_env: GUARD_VERIFIER_TOKEN
+    mapping: guard/mappings/quillmere_verifier.yaml
+    team: quillmere-review

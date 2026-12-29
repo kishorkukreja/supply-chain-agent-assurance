@@ -36,6 +36,7 @@ TIMEOUT = 30
 HOLD_TIMEOUT = 15
 READER_TOKEN = "made-up-reader-token-abcdef0123456789abcdef0123"
 REVIEWER_TOKEN = "made-up-reviewer-token-abcdef0123456789abcdef01"
+VERIFIER_TOKEN = "made-up-verifier-token-abcdef0123456789abcdef01"
 
 
 @pytest.fixture(autouse=True)
@@ -50,7 +51,8 @@ def _require_node_modules() -> None:
 def _write_env_file(tmp_path: Path, token: str = proxy_helpers.TOKEN, extra: dict[str, str] | None = None,
                     name: str = "agent.env") -> Path:
     lines = [f"GUARD_AGENT_TOKEN={token}", f"GUARD_READER_TOKEN={READER_TOKEN}",
-             f"GUARD_REVIEWER_TOKEN={REVIEWER_TOKEN}"]
+             f"GUARD_REVIEWER_TOKEN={REVIEWER_TOKEN}",
+             f"GUARD_VERIFIER_TOKEN={VERIFIER_TOKEN}"]
     if extra:
         for key, value in extra.items():
             lines.append(f"{key}={value}")
@@ -64,6 +66,7 @@ def _base_settings(tmp_path: Path) -> dict[str, Any]:
     because these tests use made-up tools."""
     settings = json.loads((AGENT_DIR / "settings.json").read_text(encoding="utf-8"))
     settings["checks"]["enabled"] = False
+    settings["verifier"]["enabled"] = False  # tests/test_verifier.py covers it
     settings["roles"]["orchestrator"]["tools"] += ["item_lookup", "set_buffer", "unhinted_op"]
     settings.update(maxTurns=10, maxCostInr=10, spendLedger=str(tmp_path / "spend.jsonl"))
     return settings
@@ -182,6 +185,7 @@ def _team_agents(tmp_path: Path, writer: Any) -> list[Any]:
         Agent(proxy_helpers.AGENT_ENV, proxy_helpers.TOKEN, writer),
         Agent("GUARD_TEST_READER", READER_TOKEN, reader("made-up-document-reader")),
         Agent("GUARD_TEST_REVIEWER", REVIEWER_TOKEN, reader("made-up-item-reviewer")),
+        Agent("GUARD_TEST_VERIFIER", VERIFIER_TOKEN, reader("made-up-verifier")),
     ]
 
 
@@ -704,6 +708,7 @@ def test_env_allowlist_and_direct_refusal(tmp_path: Path) -> None:
             "GUARD_AGENT_TOKEN": proxy_helpers.TOKEN,
             "GUARD_READER_TOKEN": READER_TOKEN,
             "GUARD_REVIEWER_TOKEN": REVIEWER_TOKEN,
+            "GUARD_VERIFIER_TOKEN": VERIFIER_TOKEN,
             "TOOL_SERVER_KEY": proxy_helpers.KEY,
         }
         direct = subprocess.run(
@@ -756,7 +761,7 @@ def test_read_document_is_listed_and_blocked_without_a_reviewed_list(tmp_path: P
     )
 
     tokens = {"GUARD_AGENT_TOKEN": proxy_helpers.TOKEN, "GUARD_READER_TOKEN": READER_TOKEN,
-              "GUARD_REVIEWER_TOKEN": REVIEWER_TOKEN}
+              "GUARD_REVIEWER_TOKEN": REVIEWER_TOKEN, "GUARD_VERIFIER_TOKEN": VERIFIER_TOKEN}
     with mock.patch.dict(os.environ, tokens):
         agents = load_agents(REPO_DIR / "guard" / "agents" / "quillmere.yaml", settings.approvers, proxy_helpers.KEY)
 
@@ -1221,7 +1226,7 @@ def _agent_tracing_settings(tmp_path: Path, endpoint: str, send_text: bool = Tru
 
 def _team_env() -> dict[str, str]:
     return {proxy_helpers.AGENT_ENV: proxy_helpers.TOKEN, "GUARD_TEST_READER": READER_TOKEN,
-            "GUARD_TEST_REVIEWER": REVIEWER_TOKEN}
+            "GUARD_TEST_REVIEWER": REVIEWER_TOKEN, "GUARD_TEST_VERIFIER": VERIFIER_TOKEN}
 
 
 def _team_entries(tmp_path: Path) -> list[dict[str, str]]:
@@ -1231,7 +1236,8 @@ def _team_entries(tmp_path: Path) -> list[dict[str, str]]:
             tmp_path, name=name, change=change, filename=f"{name}.yaml")), "team": "made-up-team"}
         for env_name, name, change in ((proxy_helpers.AGENT_ENV, "made-up-writer", True),
                                        ("GUARD_TEST_READER", "made-up-document-reader", False),
-                                       ("GUARD_TEST_REVIEWER", "made-up-item-reviewer", False))
+                                       ("GUARD_TEST_REVIEWER", "made-up-item-reviewer", False),
+                                       ("GUARD_TEST_VERIFIER", "made-up-verifier", False))
     ]
 
 

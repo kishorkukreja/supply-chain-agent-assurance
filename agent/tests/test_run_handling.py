@@ -468,7 +468,8 @@ def test_the_version_record_is_saved_at_the_start_and_unchanged_after_a_restart(
         assert versions["code_commit"] == git("rev-parse", "HEAD") + changed
         assert versions["skill_version"] == "3" and versions["skill_sha256"] == skill_sha(skill)
         assert versions["models"] == {
-            "orchestrator": "glm5.3", "document_reader": "glm5.3-flash", "item_reviewer": "sarvam-105b"}
+            "orchestrator": "glm5.3", "document_reader": "glm5.3-flash", "item_reviewer": "sarvam-105b",
+            "verifier": "deepseekv4.1-flash-1214"}
         assert len(versions["prompt_sha256"]) == len(versions["settings_sha256"]) == 64
 
         root = next(s for s in _wait_spans(collector, 2, timeout=10) if s["name"] == "review-safety-stock")
