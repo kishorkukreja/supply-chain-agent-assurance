@@ -53,6 +53,7 @@ class RecordState:
     raised_before: tuple[bool, bool] = (False, False)  # a raise that ran, in the month before and the one before that
     run_raises: tuple[tuple[str, int, int], ...] = ()  # (sku, old, new) of every raise in this run that may have run
     run_cuts: tuple[tuple[str, int, int], ...] = ()  # the same for every cut
+    last_started_at: datetime | None = None  # the latest change of this SKU and site, in any run, not not_applied
 
 
 @dataclass(frozen=True)
@@ -217,7 +218,15 @@ def _read_state(conn: sqlite3.Connection, sku: str, site: str, run: str, level_a
     moves = _run_moves(conn, run)
     return RecordState(recorded, unresolved[0] if unresolved else None, used[0] if used else None, raised_before,
                        run_raises=tuple(move for move in moves if move[2] > move[1]),
-                       run_cuts=tuple(move for move in moves if move[2] < move[1]))
+                       run_cuts=tuple(move for move in moves if move[2] < move[1]),
+                       last_started_at=_last_started(conn, sku, site))
+
+
+def _last_started(conn: sqlite3.Connection, sku: str, site: str) -> datetime | None:
+    rows = conn.execute(
+        "SELECT started_at FROM changes WHERE sku = ? AND site = ? AND status != 'not_applied'", (sku, site),
+    ).fetchall()
+    return max((datetime.fromisoformat(started) for (started,) in rows), default=None)
 
 
 def _raised(conn: sqlite3.Connection, sku: str, site: str, run: str) -> bool:

@@ -1401,6 +1401,9 @@ def assess(
         planning_average=item.planning_avg_demand, daily_demand=item.daily_demand, older_demand=item.older_demand,
         promo_free=item.promo_free, raised_before=state.raised_before, run_raise_value_before=before,
         run_cut_value_before=cut_before,
+        days_since_last_change=(None if state.last_started_at is None
+                                else (p.now - state.last_started_at) / timedelta(days=1)),
+        min_days_between_changes=context.settings.min_days_between_changes,
         demand_read=demand_read, demand_read_hours=hours, demand_read_min_days=min_days,
         outside_documents=outside, outside_hold_hours=context.settings.documents.outside_hold_hours,
     )

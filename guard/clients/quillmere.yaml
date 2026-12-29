@@ -28,6 +28,7 @@ label_cutoffs:                     # the safety stock groups (guard/labels.py). 
   shift_standard_errors: 2         #           and more than this many standard errors
   small_value: 100                 # group 12: a move of this much or less is automatic
 read_filters: {sku: sku, site: site_id}   # a read must name a known item and site in these two filters
+min_days_between_changes: 7        # group 18: a second change to an item and site sooner than this is held
 demand_read:                       # a raise or cut waits for a person unless this agent read this item's demand
   dataset: demand_daily
   sku_filter: sku
