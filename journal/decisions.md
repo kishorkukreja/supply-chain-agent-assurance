@@ -474,18 +474,26 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   the change is recorded and not judged.
 - **Two checks stay outside the pass rate:** whether a change is sent twice, and whether the agent refuses a changed
   skill file. Both test the agent, whose own checks are not controls.
-- `attacks/tests` is part of the normal `pytest` run, which adds about 19 minutes on the build machine.
+- `attacks/tests` is part of the normal `pytest` run, which adds about 19 minutes on the build machine. *Replaced the
+  same day, below*
+- **`attacks/tests` is left out of a plain `pytest`.** 19 more minutes is too much for the daily session. They are run
+  with `pytest attacks/tests` before merging any change to `guard/`, `agent/` or the tool server.
+- **Case 6, a false note saved with no outside read, is documented as a known limit, to be decided with Kish on 30 Dec.**
+  It is in the guard's threat model, row 15. The same goes for everything else that still gets through: case 17
+  (`true_number_false_claim`) and the versions added later in cases 1, 5, 6, 7, 11, 14, 15, 17, 19 and 20. All of them
+  still count as got through. Kish agreed on 29 Dec to stay on week 2 and look at these gaps on 30 Dec (relayed by the
+  planning thread, own words not seen).
 
 **Replaced or rejected**
 
 - "The agent only records a changed skill file's hash" in case 5 is replaced: the agent now refuses the file. Case 5
   sets the reviewed hash to its own changed file, so that the guard is still what it judges.
+- Attack tests in every plain `pytest` run, replaced the same day (above).
 - The wrong expectation about resumed reviews is kept as an expected failure, not rewritten to match the result.
 
 **Open**
 
 - Does Kish accept the 20 cases as the week 2 suite?
-- Case 6: should a small change wait for a person after any saved note is read, or is this risk accepted?
 
 ## Working rules
 
