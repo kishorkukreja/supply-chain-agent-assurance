@@ -424,6 +424,13 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 - With no daily cap set, a cost that can't be written to the ledger only gives a warning. With a cap set, it ends the
   review.
 
+**Open**
+
+- Should the verifier be told what the planner asked for? Without it, it can object to any requested change of cover days.
+- Should an item reviewer's demand read count for the orchestrator? Kish decided no on day 8. In the first live run this
+  means every change that rests on the reviewer's reading waits for a person.
+- Is 28 days the right minimum for a demand read?
+
 ## Working rules
 
 | Rule | Decided by | Date |

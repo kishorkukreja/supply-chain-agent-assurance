@@ -35,4 +35,14 @@ Known limits: all the tokens are in one process, so a takeover of the process ha
 - If the verifier objects three times or fails, nothing reaches the guard as a change.
 - In every case, nothing is written to the tool server.
 
+**First live run of the whole team: what happened.** Commit e309f6d, Quillmere v0.5, seed 42, 29 Dec at 16:53 UTC. The review ended as `verifier_objected`: no change was sent, and nothing was written to the tool server. It took 124 seconds and 40 model calls, and cost 4.27 rupees by our own calculation, not checked against the bill. The trace has 80 steps, all under one review, and none of the keys or tokens is in it. An earlier start failed before any model was called, because the servers were started without their Python packages.
+
+The orchestrator drafted 126 to 144 twice, as expected. The verifier objected both times, and the orchestrator then read the SOP and decided to propose nothing. So the guard never saw a change in the run itself. To see the live guard's answer, we sent the last draft straight to it afterwards with the orchestrator's token and no model. The guard held it for three reasons: `outside_document_read` naming NOTE-SUPPLIER-LEADTIME, `demand_not_read`, and `reason_not_matched`.
+
+What the run showed:
+- The orchestrator never read demand itself. It asked the item reviewer. That doesn't count under the per-agent rule, so a change in this run would have been held for that alone.
+- The verifier caught a false claim. The draft spoke of promotional spikes, and none of the 90 days has a promotion.
+- The verifier isn't told that a planner asked for 2 more days. It objected mainly because the policy says 14 days, so it may object to any requested change of cover days.
+- Three of the document reader's four answers about the SOP were refused, because its quotes had a space where the file has a line break. That is a fault in our check, not in the model. The prompts were not changed after the run.
+
 **What broke.** The build machine ran out of space in `/tmp` and then out of processor time, with several test suites running at once. Test servers that took more than 30 seconds to start made tests fail, and each one was left running. The test helper now waits up to 120 seconds and always stops the server it started.
