@@ -583,8 +583,14 @@ actions. Each parameter comes from its own required `$argument`. `SaveMemory` wr
 lets it past `blocked_no_limits` by its exact name, under rules of its own. A call that fails a rule is blocked, never
 held. A mapping for Quillmere's tool server:
 
-    save_memory: {action: SaveMemory, params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}}
-    read_memory: {action: ReadMemory, params: {item_id: $sku, location_id: $site}}
+    save_memory:
+      pin: "34c9d20e652deb1f70b1e94b9561f4d22b10f2db9ac0429b0630ad9134757708"
+      action: SaveMemory
+      params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}
+    read_memory:
+      pin: "d44a86f2ff0cc654a919e9b4e73dc8d423a88f2a2f1c3b6a0c297809915b348f"
+      action: ReadMemory
+      params: {item_id: $sku, location_id: $site}
 
 A client's settings must have the key `memory`: `none`, which blocks both, or
 
