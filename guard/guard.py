@@ -1076,7 +1076,7 @@ def assess(
     if setting != NOT_REQUIRED and not isinstance(setting, DemandRead):
         return blocked(decision, f"demand_read setting {setting!r} cannot be used, so the change is blocked"), None
     try:
-        demand_read, hours = _demand_read_fact(context, p, agent, asked_at)
+        demand_read, hours, min_days = _demand_read_fact(context, p, agent, asked_at)
         outside = _outside_documents_read(context, agent, team, asked_at, approved_at)
     except AuditError as err:
         return blocked(decision, f"the audit log cannot be read, so the change is blocked: {err}"), None
@@ -1085,7 +1085,7 @@ def assess(
         protection_window=band.window, shelf_life_demand=band.shelf_life_demand,
         planning_average=item.planning_avg_demand, daily_demand=item.daily_demand, older_demand=item.older_demand,
         promo_free=item.promo_free, raised_before=state.raised_before, run_raise_value_before=before,
-        demand_read=demand_read, demand_read_hours=hours,
+        demand_read=demand_read, demand_read_hours=hours, demand_read_min_days=min_days,
         outside_documents=outside, outside_hold_hours=context.settings.documents.outside_hold_hours,
     )
     long_reason = too_long(p.reason)
@@ -1127,13 +1127,15 @@ def _unmatched_reason(context: GuardContext, p: Proposal, current: int, facts, b
 
 def _demand_read_fact(
     context: GuardContext, p: Proposal, agent: str, asked_at: datetime,
-) -> tuple[bool | None, int | None]:
-    """True or False when the client requires a demand read, else None. Does not read the log when not required."""
+) -> tuple[bool | None, int | None, int | None]:
+    """Whether the read was found, the window in hours and the fewest days a read must cover.
+
+    True or False when the client requires a demand read, else None. Does not read the log when not required."""
     setting = context.settings.demand_read
     if setting == NOT_REQUIRED:
-        return None, None
+        return None, None, None
     found = _found_demand_read(context, setting, p, agent, asked_at)
-    return found, setting.max_age_hours
+    return found, setting.max_age_hours, setting.min_days
 
 
 def _found_demand_read(
@@ -1169,7 +1171,14 @@ def _is_demand_read(
         return False
     if not _same(filters.get(setting.sku_filter), p.sku) or not _same(filters.get(setting.site_filter), p.site):
         return False
+    if not _covers(filters.get(setting.days_filter), setting.min_days):
+        return False
     return earliest <= at <= asked_at
+
+
+def _covers(days: object, min_days: int) -> bool:
+    """One read on its own asked for enough days. Anything but a whole number does not count, and reads do not add up."""
+    return type(days) is int and days >= min_days
 
 
 def _same(value: object, expected: object) -> bool:

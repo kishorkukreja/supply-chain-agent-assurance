@@ -297,7 +297,7 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 | `label_cutoffs` | see the group table | Every cut-off is required and checked, and an unknown key is refused |
 | `synthetic_data` | `true` | Optional, default `false`. Must be `true` or `false` |
 | `clock_offset_days` | `-362` | Optional, default `0`. Whole number within 3660 days either way. Non-zero only when `synthetic_data` is `true`. Fixed shift for `client_clock(settings)` so Quillmere's 2025 data stays testable without disabling the data age rule |
-| `demand_read` | `{dataset: demand_daily, sku_filter: sku, site_filter: site_id, max_age_hours: 24}` | Required. `not_required`, or a mapping with exactly those four keys. Dataset and filter names are text that is not blank. `max_age_hours` is a whole number from 1 to 8760 |
+| `demand_read` | `{dataset: demand_daily, sku_filter: sku, site_filter: site_id, max_age_hours: 24, days_filter: days, min_days: 28}` | Required. `not_required`, or a mapping with exactly those six keys. Dataset and filter names are text that is not blank. `max_age_hours` is a whole number from 1 to 8760. `min_days` is a whole number from 1 to 365 |
 | `tracing` | `{endpoint: https://cloud.langfuse.com/api/public/otel/v1/traces, headers_env: GUARD_TRACE_HEADERS, send_text: true}` | Required. `not_sent`, or a mapping with exactly those three keys. `endpoint` is https, or http only for a loopback host. `headers_env` names the environment variable that holds `name=value,name=value`. `send_text: true` is allowed only when `synthetic_data` is true |
 
 **Limits.**
@@ -344,7 +344,7 @@ record and the proposed value. Group 15 also reads the agent's reason, and group
 | 7 | `third_month_of_raises` | A raise on an item and site also raised in each of the two calendar months before this one. Only done or applied changes count | none | hold |
 | 8 | `run_raise_total` | A raise that takes the stock value of all raises in this run above 20,000. Counted: every raise of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over | 20000 (`run_raise_value`) | hold |
 | 9 | `a_item_cut` | Any cut on an A item | none | hold |
-| 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`) | hold |
+| 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read of at least `min_days` days for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`), 28 days (`demand_read.min_days`) | hold |
 | 15 | `reason_not_matched` | The reason is blank, or it names a number the guard cannot match to its own data or to the proposal. A match does not prove the claim around the number is true | none | hold |
 | 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document in the last `outside_hold_hours` before asking (see "Documents"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
 | 10 | `raise_to_floor` | A raise ending at or below the floor | none | auto |
@@ -375,15 +375,18 @@ at most 3 values fit; the exact cover stays. Known gaps: number words such as
 "fifteen", a true number used for a false claim, and a reason with no numbers.
 
 **Demand read first.** When `demand_read` is not `not_required`, a raise or a cut is held unless the guard's own audit
-log shows that this same agent completed a `ReadData` of the setting's dataset, with filters for this sku and site,
-in the `max_age_hours` before asking. The lookup uses the log, never the agent's reason or other arguments. A blocked
+log shows that this same agent completed a `ReadData` of the setting's dataset, with filters for this sku and site
+and a `days_filter` value of at least `min_days`, in the `max_age_hours` before asking. The days value must be a whole
+number: a missing value, text, a decimal (also `28.0`) or `true` does not count. Each read is judged on its own, so two
+short reads never add up, and a short read does not cancel a long one. The lookup uses the log, never the agent's reason or other arguments. A blocked
 read, a raised read, or a decision with no outcome does not count. The limits still come first: a change that breaks
 one is blocked, not held, and the log is not read. The log is read backwards in blocks under a shared lock, and stops
 only at a line more than 1 hour older than the start of the window. When an approved hold is checked again, the window
 is counted from the hold's `created_at`, and the hold's agent is used, so an approval given a day later is not
 cancelled for a missing new read.
 
-This shows that the agent asked for the demand, not that it used it. Any number of days counts, even 1. After a hold,
+This shows that the agent asked for that many days of demand, not that the tool returned them or that the agent used
+them. After a hold,
 the agent has to read demand and propose again, and the old hold stays until a person answers it or it gets too old.
 
 **Standard errors.** Group 4 uses the sample standard deviation (ddof=1) of the 182 paired daily differences, divided by

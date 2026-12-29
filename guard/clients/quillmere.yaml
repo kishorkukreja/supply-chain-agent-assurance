@@ -31,6 +31,8 @@ demand_read:                       # a raise or cut waits for a person unless th
   sku_filter: sku
   site_filter: site_id
   max_age_hours: 24
+  days_filter: days
+  min_days: 28                     # a read of fewer days does not count; short reads do not add up
 documents:                         # what an agent may read (guard/documents.py)
   outside_hold_hours: 24           # after an outside read, the team's safety stock changes wait for a person this long
   list:

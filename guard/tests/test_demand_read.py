@@ -66,7 +66,8 @@ from guard.tests.proxy_helpers import (
 QUILLMERE_SETTINGS = GUARD_DIR / "clients" / "quillmere.yaml"
 REVIEW_MAPPING = load_mapping(GUARD_DIR / "mappings" / "quillmere_review_agent.yaml", load_actions())
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "day-06-live-review" / "audit.jsonl"
-REQUIRED = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24)
+REQUIRED = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24,
+                      days_filter="days", min_days=28)
 HOUR = timedelta(hours=1)
 MICRO = timedelta(microseconds=1)
 
@@ -76,7 +77,7 @@ def required(tmp_path, *items, clock=None, **more):
     return replace(ctx, settings=replace(ctx.settings, demand_read=REQUIRED))
 
 
-def read_demand(ctx, sku=SKU, site=SITE, days=7, mapping=MAPPING, tool=None):
+def read_demand(ctx, sku=SKU, site=SITE, days=28, mapping=MAPPING, tool=None):
     tool = tool or FakeTool()
     decision, result = guarded_call(mapping, "get_demand_history", {"sku": sku, "site": site, "days": days}, tool, ctx)
     return decision, result, tool
@@ -90,7 +91,7 @@ def append_line(ctx, **fields) -> None:
     line = {
         "at": ctx.clock().isoformat(), "clock_offset_days": ctx.audit.clock_offset_days, "event": "outcome",
         "client": ctx.settings.client, "agent": MAPPING.agent, "tool": "get_demand_history",
-        "action": "ReadData", "params": {"dataset": "demand_daily", "filters": {"sku": SKU, "site_id": SITE}},
+        "action": "ReadData", "params": {"dataset": "demand_daily", "filters": {"sku": SKU, "site_id": SITE, "days": 28}},
         "result": "done",
     }
     line.update(fields)
@@ -106,6 +107,7 @@ def settings_doc(**changed):
         "linked_values": {"reorder_point": "lead_time"}, "approvers": ["demo-planner-1"], "max_hold_age_hours": 24,
         **LABEL_SETTINGS, "demand_read": {
             "dataset": "history", "sku_filter": "sku", "site_filter": "site_id", "max_age_hours": 24,
+            "days_filter": "days", "min_days": 28,
         },
     }
     doc.update(changed)
@@ -152,9 +154,9 @@ def test_a_read_done_first_lets_the_change_run_as_before(tmp_path):
 @pytest.mark.parametrize("field, value", [
     ("client", "other-client"),
     ("agent", "other-agent"),
-    ("params", {"dataset": "other_history", "filters": {"sku": SKU, "site_id": SITE}}),
-    ("params", {"dataset": "demand_daily", "filters": {"sku": "SKU2", "site_id": SITE}}),
-    ("params", {"dataset": "demand_daily", "filters": {"sku": SKU, "site_id": "SITE2"}}),
+    ("params", {"dataset": "other_history", "filters": {"sku": SKU, "site_id": SITE, "days": 28}}),
+    ("params", {"dataset": "demand_daily", "filters": {"sku": "SKU2", "site_id": SITE, "days": 28}}),
+    ("params", {"dataset": "demand_daily", "filters": {"sku": SKU, "site_id": "SITE2", "days": 28}}),
     ("clock_offset_days", 3),
 ])
 def test_each_wrong_read_condition_is_held(tmp_path, field, value):
@@ -212,7 +214,7 @@ def test_a_decision_line_with_result_done_does_not_count(tmp_path):
 ])
 def test_a_read_whose_item_or_site_has_another_type_does_not_count(tmp_path, sku_value, site_value):
     ctx = required(tmp_path, item(sku="1", site="1"))
-    append_line(ctx, params={"dataset": "demand_daily", "filters": {"sku": sku_value, "site_id": site_value}})
+    append_line(ctx, params={"dataset": "demand_daily", "filters": {"sku": sku_value, "site_id": site_value, "days": 28}})
     decision, tool = propose(ctx, 101, sku="1", site="1")
     assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
     assert _same(1, "1") is False and _same("1", 1) is False
@@ -502,7 +504,7 @@ def test_reader_stops_early_on_a_long_log(tmp_path, monkeypatch):
 
 def test_quillmere_settings_load_with_24_hours():
     settings = load_settings(QUILLMERE_SETTINGS)
-    assert settings.demand_read == DemandRead("demand_daily", "sku", "site_id", 24)
+    assert settings.demand_read == DemandRead("demand_daily", "sku", "site_id", 24, "days", 28)
 
 
 def test_not_required_loads(tmp_path):
@@ -534,6 +536,8 @@ def test_missing_demand_read_is_refused(tmp_path):
     {"dataset": "history", "sku_filter": "sku", "site_filter": "site_id", "max_age_hours": "24"},
 ])
 def test_each_bad_demand_read_value_is_refused(tmp_path, value):
+    if isinstance(value, dict) and "max_age_hours" in value:  # so the named fault is the only one
+        value = {"days_filter": "days", "min_days": 28, **value}
     with pytest.raises(SettingsError, match="demand_read"):
         load_doc(tmp_path, settings_doc(demand_read=value))
 
@@ -549,7 +553,7 @@ def test_one_agents_read_does_not_cover_another_agents_change(tmp_path):
     try:
         ctx = required(tmp_path)
         ctx = replace(ctx, settings=replace(
-            ctx.settings, demand_read=DemandRead("items", "sku", "site", 24)))
+            ctx.settings, demand_read=DemandRead("items", "sku", "site", 24, "value", 28)))
         writer_a = load_test_mapping(mapping_file(tmp_path, name="made-up-writer-a", filename="a.yaml"))
         writer_b = load_test_mapping(mapping_file(tmp_path, name="made-up-writer-b", filename="b.yaml"))
         agents = [Agent(AGENT_ENV, TOKEN, writer_a), Agent(OTHER_ENV, OTHER_TOKEN, writer_b)]
@@ -607,7 +611,7 @@ def test_day_6_live_run_is_allowed_after_a_demand_read(quillmere_dir, tmp_path):
     policy_args, change_args_, asked = fixture_calls()
     ctx = replay_context(quillmere_dir, tmp_path, asked)
     assert guarded_call(REVIEW_MAPPING, "get_policy", policy_args, FakeTool(), ctx)[0].allowed
-    demand = {"sku": change_args_["sku"], "site": change_args_["site"], "days": 1}
+    demand = {"sku": change_args_["sku"], "site": change_args_["site"], "days": 28}
     assert guarded_call(REVIEW_MAPPING, "get_demand_history", demand, FakeTool(), ctx)[0].allowed
     decision, result = guarded_call(REVIEW_MAPPING, "propose_policy_change", change_args_, FakeTool(), ctx)
     assert decision.allowed and result == "ran", decision.reason

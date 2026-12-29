@@ -23,13 +23,14 @@ KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
 NOT_REQUIRED = "not_required"
-DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours"}
+DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours", "days_filter", "min_days"}
 NO_DOCUMENTS = "none"
 DOCUMENTS_KEYS = {"list", "outside_hold_hours"}
 MAX_OUTSIDE_HOLD_HOURS = 8760
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_HOLD_HOURS = 8760  # one year
 MAX_DEMAND_READ_HOURS = 8760
+MAX_DEMAND_READ_DAYS = 365
 MAX_CLOCK_OFFSET_DAYS = 3660  # ten years either way
 NOT_SENT = "not_sent"
 TRACING_KEYS = {"endpoint", "headers_env", "send_text"}
@@ -53,6 +54,8 @@ class DemandRead:
     sku_filter: str
     site_filter: str
     max_age_hours: int
+    days_filter: str
+    min_days: int
 
 
 @dataclass(frozen=True)
@@ -196,7 +199,7 @@ def _approval_hours(path: Path, value: object) -> int:
 
 
 def _demand_read(path: Path, value: object) -> str | DemandRead:
-    """`not_required`, or a mapping with exactly dataset, sku_filter, site_filter and max_age_hours."""
+    """`not_required`, or a mapping with exactly the keys in DEMAND_READ_KEYS."""
     if value == NOT_REQUIRED:
         return NOT_REQUIRED
     if not isinstance(value, dict):
@@ -208,11 +211,17 @@ def _demand_read(path: Path, value: object) -> str | DemandRead:
     if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= MAX_DEMAND_READ_HOURS:
         raise SettingsError(f"{path}: demand_read.max_age_hours must be a whole number from 1 to "
                             f"{MAX_DEMAND_READ_HOURS}; got {hours!r}")
+    days = value["min_days"]
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_DEMAND_READ_DAYS:
+        raise SettingsError(f"{path}: demand_read.min_days must be a whole number from 1 to "
+                            f"{MAX_DEMAND_READ_DAYS}; got {days!r}")
     return DemandRead(
         dataset=_nonempty_text(path, "demand_read.dataset", value["dataset"]),
         sku_filter=_nonempty_text(path, "demand_read.sku_filter", value["sku_filter"]),
         site_filter=_nonempty_text(path, "demand_read.site_filter", value["site_filter"]),
         max_age_hours=hours,
+        days_filter=_nonempty_text(path, "demand_read.days_filter", value["days_filter"]),
+        min_days=days,
     )
 
 

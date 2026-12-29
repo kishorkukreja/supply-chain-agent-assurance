@@ -120,7 +120,7 @@ def test_the_real_quillmere_reasons_pass(quillmere_dir, tmp_path, reason):
     assert item_.current_level == 126
     assert item_.planning_avg_demand == 8.959
     assert item_.lead_time_days == 3.8
-    demand = {"sku": "CF0001", "site": "EFC_IN", "days": 7}
+    demand = {"sku": "CF0001", "site": "EFC_IN", "days": 28}
     assert guarded_call(REVIEW_MAPPING, "get_demand_history", demand, FakeTool(), ctx)[0].allowed
     sent = {"sku": "CF0001", "site": "EFC_IN", "safety_stock": 144, "reorder_point": 179, "reason": reason}
     decision, result = guarded_call(REVIEW_MAPPING, "propose_policy_change", sent, FakeTool(), ctx)

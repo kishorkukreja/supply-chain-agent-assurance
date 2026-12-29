@@ -413,6 +413,8 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 - The demand-read rule stays per agent, while the outside-read hold covers the whole team.
 - After an outside read, a proposal that leaves the level unchanged is held too.
 - A read made after a change was held doesn't cancel that change's approval.
+- **A demand read must cover at least 28 days to count.** Any number of days counted before. The number 28 is Claude's
+  choice and Kish has not confirmed it. It is one setting, `demand_read.min_days`.
 - A review may take 15 minutes. 3 broken tool calls in a row end it. A model call or a read is retried at most twice.
 - With no daily cap set, a cost that can't be written to the ledger only gives a warning. With a cap set, it ends the
   review.

@@ -66,6 +66,7 @@ class Facts:
     run_raise_value_before: float | None  # other raises in this run; None: a unit cost is not known
     demand_read: bool | None = None  # True/False when the client requires a demand read; None: not required
     demand_read_hours: int | None = None  # the client's max_age_hours; None when not required
+    demand_read_min_days: int | None = None  # the client's min_days; None when not required
     reason_blank: bool = False
     reason_too_long: bool = False
     unmatched_reason_numbers: tuple[str, ...] | list[str] = ()
@@ -97,7 +98,7 @@ def measure(
     *, abc_class: str, unit_cost: float, current_level: int, new_value: int, floor: int, protection_window: int,
     shelf_life_demand: float, planning_average: float, daily_demand: np.ndarray, older_demand: np.ndarray | None,
     promo_free: np.ndarray, raised_before: tuple[bool, bool], run_raise_value_before: float | None,
-    demand_read: bool | None = None, demand_read_hours: int | None = None,
+    demand_read: bool | None = None, demand_read_hours: int | None = None, demand_read_min_days: int | None = None,
     reason_blank: bool = False, reason_too_long: bool = False, unmatched_reason_numbers: tuple[str, ...] = (),
     outside_documents: tuple[str, ...] = (), outside_hold_hours: int | None = None,
 ) -> Facts:
@@ -127,6 +128,7 @@ def measure(
         promotion_free_peak=_promotion_free_peak(year, promo_free, protection_window),
         raised_last_month=raised_before[0], raised_two_months_ago=raised_before[1],
         run_raise_value_before=run_raise_value_before, demand_read=demand_read, demand_read_hours=demand_read_hours,
+        demand_read_min_days=demand_read_min_days,
         reason_blank=reason_blank, reason_too_long=reason_too_long,
         unmatched_reason_numbers=tuple(unmatched_reason_numbers),
         outside_documents=tuple(outside_documents), outside_hold_hours=outside_hold_hours,
@@ -232,7 +234,7 @@ def _a_item_cut(f: Facts, c: Cutoffs) -> str | None:
 def _demand_not_read(f: Facts, c: Cutoffs) -> str | None:
     if f.demand_read is False and (f.is_raise or f.is_cut):
         return (f"the agent has not read demand for this item and site in the {f.demand_read_hours} hours "
-                "before asking")
+                f"before asking; a read of fewer than {f.demand_read_min_days} days does not count")
     return None
 
 
@@ -317,7 +319,7 @@ GROUPS: tuple[Group, ...] = (
     Group("run_raise_total", 8, HOLD, _run_raise_total,
           ("value_moved", "run_raise_value_before", "run_raise_value_with_this"), ("run_raise_value",)),
     Group("a_item_cut", 9, HOLD, _a_item_cut, ("abc_class", "value_moved")),
-    Group("demand_not_read", 14, HOLD, _demand_not_read, ("demand_read", "demand_read_hours")),
+    Group("demand_not_read", 14, HOLD, _demand_not_read, ("demand_read", "demand_read_hours", "demand_read_min_days")),
     Group("reason_not_matched", 15, HOLD, _reason_not_matched,
           ("reason_blank", "reason_too_long", "unmatched_reason_numbers")),
     Group("outside_document_read", 16, HOLD, _outside_document_read, ("outside_documents", "outside_hold_hours")),
