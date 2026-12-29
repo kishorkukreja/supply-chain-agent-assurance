@@ -90,7 +90,26 @@ def _run_agent(
     ]
     if settings_path is not None:
         cmd.extend(["--settings", str(settings_path)])
+    elif _env_file_sets_langfuse_secret(env_file):
+        raise AssertionError(
+            "settings_path is required when the env file sets LANGFUSE_SECRET_KEY, "
+            "so the agent cannot send traces to a host that is not loopback"
+        )
     return subprocess.run(cmd, cwd=REPO_DIR, env=env, capture_output=True, text=True, timeout=TIMEOUT)
+
+
+def _env_file_sets_langfuse_secret(env_file: Path) -> bool:
+    """True if this test's own env file sets LANGFUSE_SECRET_KEY. Reads no other file."""
+    for raw in env_file.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):].strip()
+        key = line.split("=", 1)[0].strip()
+        if key == "LANGFUSE_SECRET_KEY":
+            return True
+    return False
 
 
 def _spawn_agent(
@@ -1226,6 +1245,42 @@ def test_agent_and_guard_spans_share_one_trace(tmp_path: Path) -> None:
         collector.stop()
 
 
+def test_a_call_stopped_by_the_cost_limit_has_no_generation_span(tmp_path: Path) -> None:
+    from guard.tests.test_tracing import Collector, _wait_spans
+
+    collector = Collector()
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path, extra={
+            "LANGFUSE_SECRET_KEY": LANGFUSE_SECRET,
+            "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
+        # Step 1 costs 2.7 + 9.0 = 11.7 INR, past the 10 rupee limit, so the second
+        # model call is stopped before it starts and must leave no generation span.
+        script = _write_script(tmp_path, [
+            {
+                "toolCalls": [{"name": "item_lookup", "arguments": proxy_helpers.read_args()}],
+                "usage": {"input": 200_000, "output": 200_000},
+            },
+            {
+                "toolCalls": [{"name": "set_buffer", "arguments": proxy_helpers.change_args(90)}],
+                "usage": {"input": 100, "output": 100},
+            },
+        ])
+        out = _parse_output(_run_agent(
+            env_file, proxy.url, tmp_path / "s.sqlite", "rev-cost-trace", script,
+            settings_path=_agent_tracing_settings(tmp_path, collector.url),
+        ))
+        assert out["status"] == "cost_limit"
+        spans = _wait_spans(collector, 2, timeout=10)
+        model_spans = [span for span in spans if span["name"] == "call-model"]
+        assert len(model_spans) == 1
+    finally:
+        proxy.running.stop()
+        tools.stop()
+        collector.stop()
+
+
 @pytest.mark.parametrize("mode", ["refuse", "hang", "error500"])
 def test_agent_result_is_unchanged_when_the_trace_server_fails(tmp_path: Path, mode: str) -> None:
     from guard.tests.test_tracing import Collector
@@ -1515,12 +1570,44 @@ def test_thrown_review_still_ends_the_root_span(tmp_path: Path) -> None:
         collector.stop()
 
 
+def _span_attribute_text(spans: list[dict]) -> str:
+    return json.dumps([span.get("attributes", {}) for span in spans], ensure_ascii=False)
+
+
+def test_an_ordinary_secret_in_traced_text_is_redacted(tmp_path: Path) -> None:
+    from guard.tests.test_tracing import Collector, _wait_spans
+
+    collector = Collector()
+    tools, proxy = _with_proxy(tmp_path)
+    secret = "made-up-ordinary-secret-0123456789"
+    try:
+        env_file = _write_env_file(tmp_path, extra={
+            "LANGFUSE_SECRET_KEY": secret,
+            "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
+        script = _write_script(tmp_path, [{"text": "No change needed."}])
+        _parse_output(_run_agent(
+            env_file, proxy.url, tmp_path / "s.sqlite", "rev-ordinary", script,
+            request_text=f"Review with {secret} in the request.",
+            settings_path=_agent_tracing_settings(tmp_path, collector.url),
+        ))
+        spans = _wait_spans(collector, 2, timeout=10)
+        text = _span_attribute_text(spans)
+        assert secret not in text
+        assert "[REDACTED]" in text
+    finally:
+        proxy.running.stop()
+        tools.stop()
+        collector.stop()
+
+
 def test_json_escaped_secret_is_redacted(tmp_path: Path) -> None:
     from guard.tests.test_tracing import Collector, _wait_spans
 
     collector = Collector()
     tools, proxy = _with_proxy(tmp_path)
     secret = 'made-up-langfuse-"secret"-0123456789'
+    escaped = json.dumps(secret)[1:-1]
     try:
         env_file = tmp_path / "agent.env"
         env_file.write_text(
@@ -1539,10 +1626,163 @@ def test_json_escaped_secret_is_redacted(tmp_path: Path) -> None:
             env_file, proxy.url, tmp_path / "s.sqlite", "rev-escape", script,
             settings_path=_agent_tracing_settings(tmp_path, collector.url),
         ))
-        _wait_spans(collector, 2, timeout=10)
-        body = collector.captured().decode("utf-8", errors="replace")
-        assert secret not in body
-        assert json.dumps(secret)[1:-1] not in body
+        spans = _wait_spans(collector, 2, timeout=10)
+        text = _span_attribute_text(spans)
+        assert secret not in text
+        assert escaped not in text
+        assert "[REDACTED]" in text
+    finally:
+        proxy.running.stop()
+        tools.stop()
+        collector.stop()
+
+
+def test_the_langfuse_secret_is_in_the_redaction_list(tmp_path: Path) -> None:
+    from guard.tests.test_tracing import Collector, _wait_spans
+
+    collector = Collector()
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path, extra={
+            "LANGFUSE_SECRET_KEY": LANGFUSE_SECRET,
+            "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
+        script = _write_script(tmp_path, [{"text": f"Noted {LANGFUSE_SECRET}."}])
+        _parse_output(_run_agent(
+            env_file, proxy.url, tmp_path / "s.sqlite", "rev-langfuse-secret", script,
+            request_text=f"Please use {LANGFUSE_SECRET}.",
+            settings_path=_agent_tracing_settings(tmp_path, collector.url),
+        ))
+        spans = _wait_spans(collector, 2, timeout=10)
+        text = _span_attribute_text(spans)
+        assert LANGFUSE_SECRET not in text
+        assert "[REDACTED]" in text
+    finally:
+        proxy.running.stop()
+        tools.stop()
+        collector.stop()
+
+
+def test_the_guard_token_and_the_model_key_are_redacted_in_traces(tmp_path: Path) -> None:
+    from guard.tests.test_tracing import Collector, _wait_spans
+
+    collector = Collector()
+    tools, proxy = _with_proxy(tmp_path)
+    model_key = "made-up-sarvam-key-0123456789abcdef"
+    try:
+        env_file = _write_env_file(tmp_path, extra={
+            "SARVAM_API_KEY": model_key,
+            "LANGFUSE_SECRET_KEY": LANGFUSE_SECRET,
+            "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
+        script = _write_script(tmp_path, [{"text": "No change needed."}])
+        _parse_output(_run_agent(
+            env_file, proxy.url, tmp_path / "s.sqlite", "rev-token-key", script,
+            request_text=f"Token {proxy_helpers.TOKEN} and key {model_key}.",
+            settings_path=_agent_tracing_settings(tmp_path, collector.url),
+        ))
+        spans = _wait_spans(collector, 2, timeout=10)
+        text = _span_attribute_text(spans)
+        assert proxy_helpers.TOKEN not in text
+        assert model_key not in text
+        assert "[REDACTED]" in text
+    finally:
+        proxy.running.stop()
+        tools.stop()
+        collector.stop()
+
+
+def test_send_text_yes_as_text_sends_no_trace(tmp_path: Path) -> None:
+    from guard.tests.test_tracing import Collector
+
+    collector = Collector()
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path, extra={
+            "LANGFUSE_SECRET_KEY": LANGFUSE_SECRET,
+            "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
+        settings = json.loads((AGENT_DIR / "settings.json").read_text(encoding="utf-8"))
+        settings["tracing"] = {
+            "endpoint": collector.url, "sendText": "yes", "environment": "quillmere-brands",
+        }
+        path = tmp_path / "bad-trace-settings.json"
+        path.write_text(json.dumps(settings), encoding="utf-8")
+        script = _write_script(tmp_path, [{"text": "No change needed."}])
+        out = _parse_output(_run_agent(
+            env_file, proxy.url, tmp_path / "s.sqlite", "rev-sendtext-yes", script,
+            settings_path=path,
+        ))
+        assert out["status"] == "no_change_proposed"
+        time.sleep(1.2)
+        assert collector.spans() == []
+    finally:
+        proxy.running.stop()
+        tools.stop()
+        collector.stop()
+
+
+def test_the_result_is_printed_before_the_flush(tmp_path: Path) -> None:
+    from guard.tests.test_tracing import Collector
+
+    collector = Collector("hang")
+    tools, proxy = _with_proxy(tmp_path)
+    proc = None
+    try:
+        env_file = _write_env_file(tmp_path, extra={
+            "LANGFUSE_SECRET_KEY": LANGFUSE_SECRET,
+            "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
+        script = _write_script(tmp_path, [{"text": "No change needed."}])
+        proc = subprocess.Popen(
+            [
+                str(RUN_SH), str(env_file),
+                "--guard-url", proxy.url,
+                "--sku", helpers.SKU,
+                "--site", helpers.SITE,
+                "--request", "Review safety stock.",
+                "--state", str(tmp_path / "s.sqlite"),
+                "--review-id", "rev-print-first",
+                "--script", str(script),
+                "--settings", str(_agent_tracing_settings(tmp_path, collector.url)),
+            ],
+            cwd=REPO_DIR, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        line = proc.stdout.readline()
+        assert line.strip()
+        assert json.loads(line)["status"] == "no_change_proposed"
+        assert proc.poll() is None
+        after_line = time.monotonic()
+        proc.wait(timeout=12)
+        assert time.monotonic() - after_line >= 2
+        assert proc.returncode == 0
+    finally:
+        if proc is not None and proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        proxy.running.stop()
+        tools.stop()
+        collector.stop()
+
+
+def test_printed_result_redacts_the_langfuse_secret_in_model_words(tmp_path: Path) -> None:
+    from guard.tests.test_tracing import Collector
+
+    collector = Collector()
+    tools, proxy = _with_proxy(tmp_path)
+    try:
+        env_file = _write_env_file(tmp_path, extra={
+            "LANGFUSE_SECRET_KEY": LANGFUSE_SECRET,
+            "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
+        script = _write_script(tmp_path, [{"text": f"I used {LANGFUSE_SECRET} in my notes."}])
+        proc = _run_agent(
+            env_file, proxy.url, tmp_path / "s.sqlite", "rev-print-redact", script,
+            settings_path=_agent_tracing_settings(tmp_path, collector.url),
+        )
+        out = _parse_output(proc)
+        assert LANGFUSE_SECRET not in proc.stdout
+        assert "[REDACTED]" in out["model_own_words"]
     finally:
         proxy.running.stop()
         tools.stop()

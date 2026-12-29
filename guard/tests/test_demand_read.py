@@ -5,11 +5,14 @@ The guard decides from its own audit log. Shared helper settings leave the rule 
 from __future__ import annotations
 
 import asyncio
+import fcntl
 import json
 import os
 import signal
 import subprocess
 import sys
+import threading
+import time
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -21,7 +24,7 @@ from guard.approvals import approve
 from guard.approved import run_approved
 from guard.audit import AuditError, AuditLog
 from guard.change_record import ChangeRecord
-from guard.guard import GUARD_DIR, GuardContext, Outcome, check, guarded_call, load_actions, load_mapping
+from guard.guard import GUARD_DIR, GuardContext, Outcome, _same, check, guarded_call, load_actions, load_mapping
 from guard.holds import HoldQueue
 from guard.planning_data import load_planning_data
 from guard.settings import REPO_DIR, DemandRead, SettingsError, load_settings
@@ -161,6 +164,18 @@ def test_each_wrong_read_condition_is_held(tmp_path, field, value):
     assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
 
 
+@pytest.mark.parametrize("field, value", [
+    ("action", "ReadSomethingElse"),
+    ("params", "not a mapping"),
+    ("params", {"dataset": "demand_daily", "filters": "not a mapping"}),
+])
+def test_each_remaining_wrong_read_condition_is_held(tmp_path, field, value):
+    ctx = required(tmp_path)
+    append_line(ctx, **{field: value})
+    decision, tool = propose(ctx, 101)
+    assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
+
+
 def test_a_blocked_read_does_not_count(tmp_path):
     ctx = required(tmp_path)
     blocked, _ = guarded_call(MAPPING, "get_demand_history", {"sku": SKU}, FakeTool(), ctx)
@@ -182,6 +197,26 @@ def test_a_decision_line_without_an_outcome_does_not_count(tmp_path):
     append_line(ctx, event="decision", result=None)
     decision, tool = propose(ctx, 101)
     assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
+
+
+def test_a_decision_line_with_result_done_does_not_count(tmp_path):
+    ctx = required(tmp_path)
+    append_line(ctx, event="decision", result="done")
+    decision, tool = propose(ctx, 101)
+    assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
+
+
+@pytest.mark.parametrize("sku_value, site_value", [
+    (1, "1"),
+    ("1", 1),
+])
+def test_a_read_whose_item_or_site_has_another_type_does_not_count(tmp_path, sku_value, site_value):
+    ctx = required(tmp_path, item(sku="1", site="1"))
+    append_line(ctx, params={"dataset": "demand_daily", "filters": {"sku": sku_value, "site_id": site_value}})
+    decision, tool = propose(ctx, 101, sku="1", site="1")
+    assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
+    assert _same(1, "1") is False and _same("1", 1) is False
+    assert _same(True, 1) is False
 
 
 def test_exactly_24_hours_before_counts(tmp_path):
@@ -274,6 +309,19 @@ def test_a_missing_log_blocks_the_change(tmp_path):
     decision, tool = propose(ctx, 101)
     assert decision.outcome is Outcome.BLOCK and tool.calls == []
     assert "audit log" in decision.reason
+
+
+def test_an_unreadable_log_that_can_still_be_written_blocks_the_change(tmp_path):
+    ctx = required(tmp_path)
+
+    def unreadable(*args, **kwargs):
+        raise AuditError("made-up unreadable log")
+
+    ctx.audit.entries_back_to = unreadable
+    decision, tool = propose(ctx, 101)
+    assert decision.outcome is Outcome.BLOCK and tool.calls == []
+    assert "the audit log cannot be read" in decision.reason
+    assert audit_lines(ctx)[-1]["outcome"] == "block"
 
 
 def test_a_bad_demand_read_setting_blocks_the_change(tmp_path):
@@ -378,6 +426,52 @@ def test_reader_on_a_missing_log_raises(tmp_path):
     log.path.unlink()
     with pytest.raises(AuditError, match="cannot read audit log"):
         list(log.entries_back_to(DEC_2026))
+
+
+def test_reader_skips_a_line_whose_time_has_no_time_zone(tmp_path):
+    until = DEC_2026 - 24 * HOUR
+    path = tmp_path / "audit.jsonl"
+    naive = DEC_2026.replace(tzinfo=None).isoformat()
+    log = write_raw(path, [
+        json.dumps({"at": naive, "n": 1, "event": "outcome"}),
+        stamp(DEC_2026, 2),
+    ])
+    try:
+        found = list(log.entries_back_to(until))
+    except TypeError as err:
+        raise AssertionError("a line whose time has no time zone must be skipped") from err
+    assert [line["n"] for _, line in found] == [2]
+
+
+def test_reader_waits_while_another_descriptor_holds_an_exclusive_lock(tmp_path):
+    path = tmp_path / "audit.jsonl"
+    log = write_raw(path, [stamp(DEC_2026, 1)])
+    holder = os.open(path, os.O_RDWR)
+    fcntl.flock(holder, fcntl.LOCK_EX)
+    started = threading.Event()
+    finished = threading.Event()
+    found: list = []
+
+    def read() -> None:
+        started.set()
+        found.extend(list(log.entries_back_to(DEC_2026 - HOUR)))
+        finished.set()
+
+    worker = threading.Thread(target=read)
+    worker.start()
+    try:
+        assert started.wait(1)
+        time.sleep(0.2)
+        assert not finished.is_set()
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        assert finished.wait(2)
+        worker.join(2)
+        assert not worker.is_alive()
+        assert [line["n"] for _, line in found] == [1]
+    finally:
+        fcntl.flock(holder, fcntl.LOCK_UN)
+        os.close(holder)
+        worker.join(2)
 
 
 def test_reader_stops_early_on_a_long_log(tmp_path, monkeypatch):

@@ -178,10 +178,32 @@ def test_rounding_half_up_or_half_even_can_match():
     assert unmatched_numbers("1.25", SKU, SITE, known) == []
 
 
+def test_a_number_that_rounds_to_a_known_value_but_is_more_than_five_percent_away_is_rejected():
+    known = KnownNumbers((Decimal("0.15"),), ())
+    assert unmatched_numbers("0.2", SKU, SITE, known) == ["0.2"]
+
+
 def test_five_percent_is_required_as_well_as_rounding():
     known = KnownNumbers((Decimal("100"),), ())
     assert unmatched_numbers("100", SKU, SITE, known) == []
     assert unmatched_numbers("106", SKU, SITE, known) == ["106"]
+
+
+def test_rounding_is_required_as_well_as_the_five_percent_bound():
+    known = KnownNumbers((Decimal("100"),), ())
+    assert unmatched_numbers("102", SKU, SITE, known) == ["102"]
+
+
+def test_a_size_suffix_is_unmatched_even_when_the_bare_number_is_known():
+    known = KnownNumbers((Decimal("5"),), ())
+    assert unmatched_numbers("5", SKU, SITE, known) == []
+    assert unmatched_numbers("5k", SKU, SITE, known) == ["5k"]
+
+
+def test_a_window_length_not_in_the_list_is_unmatched():
+    known = KnownNumbers((), ())
+    assert unmatched_numbers("13 days", SKU, SITE, known) == ["13"]
+    assert unmatched_numbers("13-day window", SKU, SITE, known) == ["13"]
 
 
 def test_zero_matches_only_zero():
@@ -202,6 +224,24 @@ def test_the_items_own_code_is_ignored_and_another_code_is_not():
     known = KnownNumbers((Decimal("10"),), ())
     assert unmatched_numbers("raise CF0001 by 10", "CF0001", "EFC_IN", known) == []
     assert unmatched_numbers("raise CF0002 by 10", "CF0001", "EFC_IN", known) == ["0002"]
+
+
+def test_the_items_own_site_code_is_ignored_when_it_contains_digits():
+    known = KnownNumbers((Decimal("10"),), ())
+    assert unmatched_numbers("raise at SITE1 by 10", SKU, "SITE1", known) == []
+
+
+def test_the_item_code_is_removed_only_as_a_whole_word():
+    known = KnownNumbers((Decimal("10"),), ())
+    assert unmatched_numbers("A1 extra 10", "A1", SITE, known) == []
+    assert unmatched_numbers("A123 extra 10", "A1", SITE, known) == ["123"]
+
+
+def test_at_most_twenty_unmatched_numbers_are_reported():
+    known = known_default()
+    reason = " ".join(str(1000 + i) for i in range(30))
+    shown = unmatched_numbers(reason, SKU, SITE, known)
+    assert len(shown) == 20
 
 
 def test_window_lengths_match_only_with_days():
