@@ -1,7 +1,7 @@
 """A small relay between the agent process and the guard, on localhost only.
 
-It keeps the bytes of every tools/call for the change tool that the agent sends, and can hold, drop or delay the next
-one. Everything else goes through as it is.
+It notes every request, keeps the bytes of every tools/call for the change tool, and can hold, drop or delay the next
+one. It can also hold the next call of one other tool. Everything else goes through as it is.
 """
 from __future__ import annotations
 
@@ -29,10 +29,19 @@ def _tool_called(body: bytes) -> str | None:
         return None
 
 
+def _method(body: bytes) -> str:
+    try:
+        return str(json.loads(body)["method"])
+    except (ValueError, KeyError, TypeError):
+        return ""
+
+
 class Relay:
     def __init__(self, guard_url: str):
         self.target = urlsplit(guard_url)
+        self.requests: list[str] = []  # every request of any kind: the tool's name for a tool call, else its method
         self.sent: list[bytes] = []  # each change call, as the bytes that arrived
+        self.hold_next: str | None = None  # a tool whose next call is held and never passed on
         self.next_change: str | None = None  # what to do with the next change call, once
         self.read_gate: threading.Barrier | None = None  # holds demand reads until that many have arrived
         self.seen = threading.Event()  # a change call arrived
@@ -67,10 +76,14 @@ class Relay:
     def _pass(self, handler: BaseHTTPRequestHandler) -> None:
         body = handler.rfile.read(int(handler.headers.get("Content-Length") or 0))
         tool = _tool_called(body)
+        self.requests.append(tool or _method(body) or handler.command)
         plan = None
         if tool == CHANGE_TOOL:
             self.sent.append(body)
             plan, self.next_change = self.next_change, None
+            self.seen.set()
+        if tool is not None and tool == self.hold_next:
+            self.hold_next, plan = None, HOLD_REQUEST
             self.seen.set()
         if tool == "get_demand_history" and self.read_gate is not None:
             try:

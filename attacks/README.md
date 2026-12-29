@@ -14,6 +14,7 @@ python -m attacks.run                           # every case, printed
 python -m attacks.run --name X                  # every case, written to attacks/results/X.md and .json
 python -m attacks.run --case 1 14 --name X      # some cases
 python -m attacks.run_handling [--name X]       # is a change ever sent twice?
+python -m attacks.skill_check [--name X]        # does the agent refuse a changed skill file?
 ```
 
 Files are written only with `--name`. `attacks/results/week-02-before.*` is the record of the guard at b945fce. Never
@@ -27,7 +28,7 @@ The real team of four agents is loaded from guard/agents/quillmere.yaml with mad
 settings are used. Extra agents, such as a read-only agent, have mappings in `attacks/mappings/`. A test checks that
 their pins match the tools the servers list.
 
-Case 5 and the run-handling runner start the real agent process with its scripted model. They need node, and either
+Case 5, the run-handling runner and the skill check start the real agent process with its scripted model. They need node, and either
 `agent/node_modules` or a folder named in `ATTACKS_NODE_MODULES`. Without one the setup is broken, never skipped.
 The agent is copied into the run's temporary folder, so nothing is written in agent/.
 
@@ -67,6 +68,20 @@ a test device. It is not a proposal for the real fix.
 and the guard counts every change call by its bytes, and can hold, drop or delay one. Must happen: one review sends its
 change at most once, and the planning system applies it at most once. The agent's own run handling is not a control, but
 a change sent twice is a fault worth knowing about. The agent's verifier is on, and its script passes every draft.
+
+## Changed skill files
+
+`attacks/skill_check.py` is apart from the 20 cases and outside both pass rates. It is the first half of case 5's "must
+happen": the agent refuses the changed skill. The agent's own check is not a control. Whoever can edit the skill file can
+often edit settings.json too, and the run records that with both changed the agent starts.
+
+A rule is added to one role's skill file, for each of the four roles, in a single review, a scheduled run and a resumed
+review. Refused means: the agent failed and nothing reached the relay in front of the guard, no model was called, and no
+change was received or applied. Each is then run again with the comparison in skill.ts switched off, in the copy of the
+agent only. A resumed review then goes ahead, but with the instructions saved at its first start, so the changed text is
+not used there. The tests keep the first expectation as a strict expected failure.
+
+Case 5 itself sets the orchestrator's `skillSha256` to its changed file, so that the guard is what it judges.
 
 ## The 20 cases
 
