@@ -11,7 +11,8 @@ States of a hold:
   rejected     a person refused it, or withdrew the approval
   expired      a pending one was too old to approve, or an approved one was not run in time
   cancelled    the call changed, or the guard's checks no longer pass; the approval is gone. A pending or approved safety
-               stock change is also cancelled when it is asked again with a new reason for a person (guard.py)
+               stock change is also cancelled when it is asked again with a new reason for a person, and when the same
+               change is asked again and now runs by itself, so the request that waited is closed (guard.py)
 
 A pending hold has the client's maximum-age deadline. An old row without one is too old too. A too-old pending hold
 stays listed until a person rejects it or approves it in vain, or the same call is made again. Approving a hold in time
@@ -25,6 +26,8 @@ is done and raised: they are committed first and the outcome line follows, as fo
 The fingerprint finds an identical call. It is not tamper protection: whoever can write to the file can change both.
 Asking again finds the same hold, unless a safety stock change now has a reason for a person that the hold was made
 without: the guard then cancels the old hold, pending or approved, and adds a new one with the labels as judged now.
+Asking again can also be allowed (the group that held it no longer fires, for instance after a demand read). The change
+then runs by itself, and in the same transaction every pending or approved hold of that call is cancelled.
 """
 from __future__ import annotations
 
@@ -264,6 +267,16 @@ class QueueTransaction:
             (client, agent, tool, canonical(args)),
         )
         return [self.move(hold, "expired", deadline_passed(hold)) for hold in found if too_old(hold, self.now)]
+
+    def unrun_holds(self, client: str, agent: str, tool: str, args: dict[str, Any]) -> list[Hold]:
+        """The pending and approved holds for this call, matching only client, agent, tool and arguments.
+
+        The same call has just run by itself, so none of them can run any more. A running or raised hold is not here.
+        """
+        return self._select(
+            "status IN ('pending', 'approved') AND client = ? AND agent = ? AND tool = ? AND args = ?",
+            (client, agent, tool, canonical(args)),
+        )
 
     def waiting(self, client: str, agent: str) -> int:
         """How many of this agent's holds a person can still decide: pending and not past the deadline."""

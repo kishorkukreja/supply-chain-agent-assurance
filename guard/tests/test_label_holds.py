@@ -1076,6 +1076,12 @@ def play(folder: Path, steps, costs: dict, cutoff: float, seen: Counter) -> None
                 seen.update(want)
             else:
                 assert decision.allowed and len(tool.calls) == 1, decision.reason
+                # The same call that waited for a person has now run by itself: its request is closed, not left waiting.
+                call = (sku, model.levels[sku], new)
+                for hold_id in [hold_id for hold_id, held_one in waiting.items() if held_one[:3] == call]:
+                    assert hold_of(ctx, hold_id).status == "cancelled"
+                    del waiting[hold_id]
+                    seen["cancelled by its own repeat"] += 1
                 model.ran(sku, new)
                 seen["automatic"] += 1
         elif waiting:

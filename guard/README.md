@@ -267,12 +267,33 @@ a new automatic one, is not a new reason. For a new reason, in the one transacti
   stays as it is.
 - The agent's reply to a hold is the same as before: the number of the new hold and nothing else.
 
+**Asked again, and now it runs by itself.** An agent may ask for a change before it read demand and be held, then read
+demand and ask the identical change again. The repeat is judged afresh and may now be allowed. It is not held, and
+nothing waits for a person. In the one transaction that reserves the change's run, every pending or approved hold with
+the same client, agent, tool and arguments is cancelled, whatever current level it was judged from, because after this
+change it can no longer run.
+
+- The `cancelled` line comes before the decision line and says the same change was asked again and runs by itself as
+  change #N. For an approved hold it also says the approval is gone. The decision line names the closed holds.
+- Holds of another agent, client or tool, and holds with any other argument (another reason text, another item), stay
+  as they are. A hold that is running or raised is not touched.
+- A pending hold's place of the 20 is free again. An approved hold took no place.
+- Within the same run `one_change_per_run` would already stop an approved hold at run time, so for that case this is
+  housekeeping with a clearer reason, and the runner no longer finds it. In a later run, if the data still shows the
+  old level, only the days between changes stood in the approved hold's way before.
+- If the commit fails, nothing stands: no change row, no cancellation. The `block` line says that the change was not
+  committed and that the cancellation of the hold was not committed either. If the tool raises, the holds stay
+  cancelled and the change row is `raised`, as for any change.
+- The agent's reply to an allowed change is the tool's own, and says nothing of the closed holds. A message is always
+  held, so nothing changes for messages.
+
 **At most 20 wait at once.** `max_waiting_holds` is required: a whole number above 0, and 20 for Quillmere. Changes and
 messages count together, per agent. A call that would need a new hold while its agent already has that many pending
 holds inside their deadline is blocked and logged, and no hold is added. It is judged the same as any other block, so
 the agent may ask again once a person has answered one or one has passed its deadline. An identical call still finds
 the hold it already has, unless it has a new reason for a person (see above): the old pending hold's place is then used
-again for the new hold. A pending hold past its deadline cannot be approved, so it does not count. Nor does an
+again for the new hold. A pending hold closes, and gives its place back, when the same change is asked again and runs
+by itself. A pending hold past its deadline cannot be approved, so it does not count. Nor does an
 approved, running or raised one. The count and the new hold are one transaction, so two calls cannot both take the last
 place. Only the orchestrator maps an action that can be held, so one count per agent is one count for the review team.
 
@@ -280,8 +301,8 @@ place. Only the orchestrator maps an action that can be held, so one count per a
 
 | State | Meaning | Can become |
 |---|---|---|
-| `pending` | Waits for a person. At its deadline it is too old to approve but stays listed until answered or replaced | approved, rejected, expired, and cancelled when the same change is asked again with a new reason for a person |
-| `approved` | A person approved exactly these contents. The approval runs out after `approval_valid_hours` | running, rejected (withdrawn), cancelled, expired |
+| `pending` | Waits for a person. At its deadline it is too old to approve but stays listed until answered or replaced | approved, rejected, expired, and cancelled when the same change is asked again with a new reason for a person, or asked again and run by itself |
+| `approved` | A person approved exactly these contents. The approval runs out after `approval_valid_hours` | running, rejected (withdrawn), cancelled (also when the same change is asked again and runs by itself), expired |
 | `running` | Claimed by `run_approved`. The tool may be running or may have run | done, raised, applied, not_applied, and cancelled only when the tool never started |
 | `raised` | The tool raised. The call may have gone through | applied, not_applied |
 | `done`, `applied`, `not_applied`, `rejected`, `cancelled`, `expired` | Finished | nothing |
@@ -594,7 +615,7 @@ run is on a SKU whose unit cost the guard does not have, because group 8 cannot 
   or while it is approved, and a new hold label applies (or one more outside document), the old hold is cancelled and
   a new hold is made with the labels as judged now, so `list` and `show` show the new reason, and an old approval
   cannot run. A repeat with nothing new finds the same hold. After the pending deadline the old hold closes and the
-  fresh call gets fresh labels.
+  fresh call gets fresh labels. If the repeat no longer needs a person, it runs and the old hold is cancelled with it.
 - A person approves labels, not totals. Group 8's total can have grown between approval and run, and the change still
   runs, because the label is the same.
 - Nothing learned from the log changes a rule by itself. A person approves any new group or cut-off.

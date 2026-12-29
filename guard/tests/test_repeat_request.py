@@ -3,6 +3,9 @@
 The earlier request waits (pending) or was approved. In between the agent read an outside document, or a review
 closed. Asking again must show the approver the new reason, and an old approval must not run: the old hold is
 cancelled in the same transaction that adds a new one. Everything here uses made-up items and documents.
+
+The other way round: the agent asks a held change again after it read demand, the change now runs by itself, and the
+request that waited is cancelled in the same transaction as the change's own row.
 """
 from __future__ import annotations
 
@@ -17,13 +20,14 @@ import pytest
 from guard import guard as guard_module
 from guard.approvals import approve, details
 from guard.approved import run_approved
-from guard.guard import Decision, Effect, Outcome
+from guard.guard import Decision, Effect, Outcome, guarded_call
 from guard.holds import HoldRequest
 from guard.labels import new_hold_labels
 from guard.reviews import add_table
-from guard.tests import helpers
+from guard.tests import helpers, proxy_helpers
 from guard.tests.helpers import APPROVERS, DEC_2026, MAPPING, SKU, SITE, FakeTool, args, audit_lines, context, held_for
-from guard.tests.test_demand_read_days import RULE as DEMAND
+from guard.tests.quillmere_world import open_world
+from guard.tests.test_demand_read_days import RULE as DEMAND, logged_read
 from guard.tests.test_outside_read import HOUR, RULE, SKUS, ctx_of, propose, read, read_line
 from guard.tests.test_outside_review import an_a_item, closed, opened
 from guard.tests.test_runner import FakeUpstream, running, status, wait_until
@@ -382,6 +386,168 @@ def test_asked_again_after_its_review_closed_the_approver_sees_outside_review(tm
     old_tool = FakeTool()
     ran, _ = run_approved(MAPPING, 1, "propose_policy_change", sent, old_tool, ctx)
     assert not ran.allowed and old_tool.calls == []
+
+
+# --- Asked again after a demand read: the change runs by itself and the request that waited is closed -------------------
+
+HOLD_ID = "supply-chain-guard/hold_id"
+
+
+def change_rows(ctx):
+    with sqlite3.connect(ctx.record.path) as conn:
+        return conn.execute("SELECT id, sku, status FROM changes ORDER BY id").fetchall()
+
+
+def closed_reason(ctx, hold_id):
+    with sqlite3.connect(ctx.holds.path) as conn:
+        return conn.execute("SELECT closed_reason FROM holds WHERE id = ?", (hold_id,)).fetchone()[0]
+
+
+def read_demand_later(ctx, sku=SKU):
+    """An hour later the agent reads demand for the item; an hour after that it is time to ask again."""
+    ctx.clock.now += HOUR
+    logged_read(ctx, sku=sku, days=28)
+    ctx.clock.now += HOUR
+
+
+def add_open_hold(ctx, **changed):
+    """A pending hold like hold 1 with one thing changed: another agent, client or tool."""
+    with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
+        old = queue.get(1)
+        request = HoldRequest(old.client, old.agent, old.tool, old.args, old.effect, old.action, old.params, old.resolved,
+                              old.labels)
+        return queue.find_or_add(replace(request, **changed), 24)[0].id
+
+
+def test_asked_again_after_a_demand_read_the_change_runs_once_and_its_waiting_request_is_closed(tmp_path):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    assert held_for(first) == ["demand_not_read"] and rows(ctx) == [(1, "pending")]
+    read_demand_later(ctx)
+    again, tool = propose(ctx)
+    assert again.outcome is Outcome.ALLOW and len(tool.calls) == 1, again.reason
+    assert rows(ctx) == [(1, "cancelled")] and change_rows(ctx) == [(1, SKU, "done")]
+    assert "hold #1" in again.reason and "runs by itself" in again.reason
+    assert "hold #1 is cancelled" in closed_reason(ctx, 1) and "runs by itself as change #1" in closed_reason(ctx, 1)
+    assert "approval is gone" not in closed_reason(ctx, 1)
+    shown_lines = [(line["event"], line["outcome"], line.get("hold_id")) for line in audit_lines(ctx)
+                   if line["event"] in ("cancelled", "decision")]
+    assert shown_lines[-2:] == [("cancelled", "block", 1), ("decision", "allow", None)]
+    propose(ctx)  # asking a third time is a new change, and cannot reopen anything
+    assert rows(ctx) == [(1, "cancelled")]
+
+
+def test_through_the_proxy_two_repeats_run_and_the_waiting_places_are_free_again(tmp_path):
+    with open_world(tmp_path, items=[{"sku": f"SKU{n}"} for n in (1, 2, 3)], max_waiting_holds=2) as world:
+        ids = []
+        for sku in ("SKU1", "SKU2"):
+            reply = world.change(101, sku=sku)
+            assert proxy_helpers.status(reply) == "held"
+            ids.append(reply.meta[HOLD_ID])
+        assert proxy_helpers.status(world.change(101, sku="SKU3")) == "blocked"  # both places are taken
+        for sku in ("SKU1", "SKU2"):
+            world.read_demand(sku=sku)
+        world.later(minutes=1)
+        again = [proxy_helpers.status(world.change(101, sku=sku)) for sku in ("SKU1", "SKU2")]
+        assert again == ["allowed", "allowed"] and len(world.sent()) == 2
+        assert [world.hold(hold_id).status for hold_id in ids] == ["cancelled", "cancelled"]
+        assert proxy_helpers.status(world.change(101, sku="SKU3")) == "held"  # a place again
+
+
+def test_an_approved_request_is_closed_by_its_own_repeat_and_the_runner_never_sends_it(tmp_path):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    approved(ctx, first.hold_id)
+    read_demand_later(ctx)
+    again, tool = propose(ctx)
+    assert again.allowed and len(tool.calls) == 1, again.reason
+    assert rows(ctx) == [(1, "cancelled")]
+    assert "hold #1 is cancelled and its approval is gone" in closed_reason(ctx, 1)
+    assert "runs by itself as change #1" in closed_reason(ctx, 1) and "approval is gone" in again.reason
+    upstream = FakeUpstream()
+    with running(ctx, upstream):
+        time.sleep(0.3)
+    assert upstream.calls == [] and status(ctx, 1) == "cancelled"
+    ran, old_tool = run_old(ctx)
+    assert not ran.allowed and old_tool.calls == [] and "hold #1 is cancelled, not approved" in ran.reason
+
+
+@pytest.mark.parametrize("changed", [{"agent": "someone-else"}, {"client": "another-client"}, {"tool": "another_tool"}])
+def test_the_hold_of_another_agent_client_or_tool_is_left_alone(tmp_path, changed):
+    ctx = required(tmp_path)
+    propose(ctx)
+    other = add_open_hold(ctx, **changed)
+    read_demand_later(ctx)
+    again, _ = propose(ctx)
+    assert again.allowed, again.reason
+    assert rows(ctx) == [(1, "cancelled"), (other, "pending")]
+
+
+def test_a_hold_with_another_reason_text_or_another_item_is_left_alone(tmp_path):
+    ctx = required(tmp_path)
+    propose(ctx)
+    other_reason = {**args(101), "reason": "Change safety stock to 101 units, as the supplier is late."}
+    held_again, _ = guarded_call(MAPPING, "propose_policy_change", other_reason, FakeTool(), ctx)
+    assert held_again.outcome is Outcome.HOLD and held_again.hold_id == 2, held_again.reason
+    assert propose(ctx, sku="SKU2")[0].hold_id == 3
+    read_demand_later(ctx)
+    again, tool = propose(ctx)
+    assert again.allowed and len(tool.calls) == 1, again.reason
+    assert rows(ctx) == [(1, "cancelled"), (2, "pending"), (3, "pending")]
+
+
+def test_a_hold_judged_from_another_level_with_the_same_arguments_is_closed_too(tmp_path):
+    ctx = required(tmp_path)
+    propose(ctx)  # judged from level 100
+    lower = replace(ctx, data=helpers.planning(*(helpers.item(sku=sku, level=99) for sku in SKUS)))
+    with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
+        assert queue.get(1).resolved["current_level"] == 100
+    read_demand_later(lower)
+    again, tool = propose(lower)  # the same call, now judged from level 99
+    assert again.allowed and len(tool.calls) == 1, again.reason
+    assert rows(ctx) == [(1, "cancelled")]
+
+
+def test_a_repeat_that_is_held_again_or_held_for_a_new_reason_does_not_close_it_as_run_by_itself(tmp_path):
+    ctx = required(tmp_path)
+    propose(ctx)
+    ctx.clock.now += HOUR
+    same, _ = propose(ctx)  # demand is still unread: the same hold
+    assert same.hold_id == 1 and rows(ctx) == [(1, "pending")]
+    assert "cancelled" not in [line["event"] for line in audit_lines(ctx)]
+    again, _ = read_then_ask_again(ctx)  # an outside read: held, for a new reason
+    assert again.outcome is Outcome.HOLD and rows(ctx) == [(1, "cancelled"), (2, "pending")]
+    assert "runs by itself" not in closed_reason(ctx, 1) and "runs by itself" not in again.reason
+
+
+@pytest.mark.parametrize("is_approved", [False, True])
+def test_a_failed_commit_leaves_the_waiting_request_and_no_change_and_the_block_says_what_does_not_stand(
+        tmp_path, monkeypatch, is_approved):
+    ctx = required(tmp_path)
+    propose(ctx)
+    if is_approved:
+        approved(ctx, 1)
+    read_demand_later(ctx)
+    before = rows(ctx)
+    fail_commits(monkeypatch)
+    again, tool = propose(ctx)
+    monkeypatch.undo()
+    assert again.outcome is Outcome.BLOCK and tool.calls == [] and rows(ctx) == before
+    assert change_rows(ctx) == []
+    assert "change #1 was not committed" in again.reason
+    assert "the cancellation of hold #1 was not committed either" in again.reason
+    lines = audit_lines(ctx)[-3:]
+    assert [(line["event"], line["outcome"]) for line in lines] == [
+        ("cancelled", "block"), ("decision", "allow"), ("decision", "block")]
+
+
+def test_when_the_tool_raises_on_the_repeat_the_waiting_request_stays_closed_and_the_change_is_raised(tmp_path):
+    ctx = required(tmp_path)
+    propose(ctx)
+    read_demand_later(ctx)
+    with pytest.raises(TimeoutError):
+        propose(ctx, tool=FakeTool(error=TimeoutError()))
+    assert rows(ctx) == [(1, "cancelled")] and change_rows(ctx) == [(1, SKU, "raised")]
 
 
 # --- The shared rule ----------------------------------------------------------------------------------------------------

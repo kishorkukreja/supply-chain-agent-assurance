@@ -852,9 +852,31 @@ def _change(
         if not judged.allowed:
             return judged, None, None
         change_id = start_change(queue.conn, p.sku, p.site, p.run, current, p.new_value, judged.tool, p.now)
-        return judged, change_id, f"change #{change_id} was not committed, so the line that allowed it does not stand"
+        closed = _close_repeated(queue, context, trail, judged.tool, change_id)
+        lost = f"change #{change_id} was not committed, so the line that allowed it does not stand"
+        if closed:
+            gone = "; ".join(_cancelled(old) for old in closed)
+            judged = replace(judged, reason=f"{judged.reason}; {gone}, because the same change was asked again and runs "
+                                            "by itself")
+            ids = ", ".join(f"#{old.id}" for old in closed)
+            lost += f"; the cancellation of hold{'s' if len(closed) > 1 else ''} {ids} was not committed either"
+        return judged, change_id, lost
 
     return _in_one_transaction(context, decision, trail, proposal.now, step, _cannot_judge)
+
+
+def _close_repeated(queue: QueueTransaction, context: GuardContext, trail: Trail, tool: str, change_id: int) -> list[Hold]:
+    """Cancel the pending and approved holds of a change that has just been allowed to run by itself.
+
+    They are the same call, so a person would be asked about something that has happened, and an old approval could
+    run it a second time. A running or raised hold is not touched. Returns the holds as they were before.
+    """
+    olds = queue.unrun_holds(context.settings.client, trail.agent, tool, trail.args)
+    trace_id = trail.trace_id if isinstance(trail.trace_id, str) else None
+    for old in olds:
+        queue.move(replace(old, trace_id=trace_id), "cancelled",
+                   f"{_cancelled(old)}: the same change was asked again and runs by itself as change #{change_id}")
+    return olds
 
 
 def _hold_change(
