@@ -907,7 +907,8 @@ Limits of this control:
 - The server can change a tool between the list and the call. The window is the length of one call.
 - The pin covers the name, description and input form. It does not cover what the tool does.
 - A hold that was approved before the tool changed waits: the runner leaves it approved and unsent, with one `run` line
-  for each version of the tool seen while the proxy runs, and runs it once the reviewed tool is back. The approval still
+  for each tool and version seen while the proxy runs, written in one transaction after a second look at the hold (one that
+  a person rejected or that ran out meanwhile is refused as that, never as staying approved), and runs it once the reviewed tool is back. The approval still
   runs out at its deadline, after which the agent has to ask again.
 - A repeat that the check refuses is not judged, so it cancels no earlier request for the same change. An old approval
   then stays until it runs, runs out, or a later repeat that is judged cancels it.

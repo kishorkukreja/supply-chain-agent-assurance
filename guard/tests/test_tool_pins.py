@@ -15,7 +15,7 @@ import mcp.types as types
 import pytest
 import yaml
 
-from guard.approvals import approve
+from guard.approvals import approve, reject
 from guard.approved import run_approved
 from guard.audit import AuditError
 from guard.guard import GUARD_DIR, MappingError, Outcome, guarded_call, load_actions, load_mapping
@@ -333,7 +333,7 @@ def test_check_pins_makes_no_list_request_for_a_tool_that_is_not_mapped():
 
 def test_check_pins_names_a_read_back_tool_that_is_missing():
     problem = check_pins(REVIEW_MAPPING, CHANGE_TOOL, listing(reviewed(CHANGE_TOOL)))
-    assert problem == PinProblem("the tool 'get_policy' is not listed, so the call is refused", NOT_LISTED)
+    assert problem == PinProblem("the tool 'get_policy' is not listed, so the call is refused", NOT_LISTED, "get_policy")
 
 
 def test_check_pins_gives_only_the_error_type_of_a_list_that_fails_or_is_not_a_list():
@@ -343,7 +343,7 @@ def test_check_pins_gives_only_the_error_type_of_a_list_that_fails_or_is_not_a_l
     for fetch, kind in ((failing, "ConnectionError"), (lambda: object(), "AttributeError"),
                         (lambda: types.ListToolsResult.model_construct(tools=[object()]), "AttributeError")):
         problem = check_pins(REVIEW_MAPPING, "get_policy", fetch)
-        assert problem == PinProblem(f"the tool list could not be read ({kind}), so the call is refused", kind)
+        assert problem == PinProblem(f"the tool list could not be read ({kind}), so the call is refused", kind, "get_policy")
 
 
 def test_check_pins_says_which_version_was_seen():
@@ -384,7 +384,7 @@ def test_guarded_call_checks_once_with_no_transaction_open_and_only_with_a_conte
 def test_a_problem_the_check_finds_blocks_with_one_line_and_changes_nothing_else(tmp_path):
     ctx = helpers.context(tmp_path, helpers.item(daily=helpers.steady_demand(), level=10, abc="A", cost=10.0))
     tool = helpers.FakeTool()
-    problem = PinProblem("made-up fixed words", "made-up")
+    problem = PinProblem("made-up fixed words", "made-up", "propose_policy_change")
     held = guarded_call(helpers.MAPPING, "propose_policy_change", helpers.args(21), tool, ctx, pin_check=lambda: problem)
     allowed = guarded_call(helpers.MAPPING, "get_policy", PAIR, tool, ctx, pin_check=lambda: problem)
     assert [d.outcome for d, _ in (held, allowed)] == [Outcome.BLOCK, Outcome.BLOCK] and tool.calls == []
@@ -400,7 +400,7 @@ def test_a_call_the_guard_blocks_anyway_keeps_its_own_reason(tmp_path):
     ctx = helpers.context(tmp_path)
     wrong = helpers.args(101, reorder_point=1)
     decision, _ = guarded_call(helpers.MAPPING, "propose_policy_change", wrong, helpers.FakeTool(), ctx,
-                               pin_check=lambda: PinProblem("made-up fixed words", "made-up"))
+                               pin_check=lambda: PinProblem("made-up fixed words", "made-up", "propose_policy_change"))
     assert not decision.allowed and "made-up fixed words" not in decision.reason
 
 
@@ -564,3 +564,82 @@ def test_the_guards_own_process_prints_no_server_text(tmp_path):
         got = subprocess.run([sys.executable, "-c", code, world.upstream.url, proxy_helpers.KEY],
                              capture_output=True, text=True)
         assert got.returncode == 0 and "PLEASE_APPROVE_QZX" in got.stdout and "QZX" not in got.stderr, got.stderr
+
+
+# --- The line about a refused check says what is so ----------------------------------------------------------------------
+
+PROBLEM = PinProblem("made-up fixed words", "made-up", "propose_policy_change")
+
+
+def test_a_hold_rejected_during_the_check_is_refused_as_rejected_and_never_said_to_stay_approved(tmp_path):
+    ctx, hold_id, tool = approved_hold(tmp_path)
+    logged = set()
+
+    def rejected_meanwhile():
+        reject(ctx.settings, ctx.holds, ctx.audit, hold_id, helpers.APPROVERS[0], "made-up reason", ctx.clock())
+        return PROBLEM
+
+    decision = run(ctx, hold_id, tool, pin_check=rejected_meanwhile, pin_logged=logged)
+    assert not decision.allowed and tool.calls == [] and hold_status(ctx, hold_id) == "rejected" and logged == set()
+    assert f"hold #{hold_id} is rejected, not approved, so nothing runs" in decision.reason
+    [last] = helpers.audit_lines(ctx)[-1:]
+    assert (last["event"], last["outcome"], last["hold_id"]) == ("run", "block", hold_id)
+    assert all("stays approved" not in line["reason"] for line in helpers.audit_lines(ctx))
+
+
+def test_a_hold_that_runs_out_during_the_check_is_refused_as_expired_and_never_said_to_stay_approved(tmp_path):
+    ctx, hold_id, tool = approved_hold(tmp_path)
+    logged = set()
+
+    def late():
+        ctx.clock.now += timedelta(hours=25)
+        return PROBLEM
+
+    decision = run(ctx, hold_id, tool, pin_check=late, pin_logged=logged)
+    assert not decision.allowed and tool.calls == [] and hold_status(ctx, hold_id) == "expired" and logged == set()
+    assert f"hold #{hold_id} is expired, not approved, so nothing runs" in decision.reason
+    assert [line["event"] for line in helpers.audit_lines(ctx)[-2:]] == ["expired", "run"]
+    assert all("stays approved" not in line["reason"] for line in helpers.audit_lines(ctx))
+
+
+def test_a_hold_that_stays_approved_has_its_line_written_once_and_remembered_after_the_commit(tmp_path, monkeypatch):
+    ctx, hold_id, tool = approved_hold(tmp_path)
+    logged = set()
+    commits = []
+    connect = sqlite3.connect
+
+    class SecondCommitFails(sqlite3.Connection):
+        def execute(self, sql, *each):
+            if sql == "COMMIT":
+                commits.append(1)
+                if len(commits) == 2:  # the first look commits, then the second look
+                    raise sqlite3.OperationalError("database or disk is full")
+            return super().execute(sql, *each)
+
+    monkeypatch.setattr("guard.change_record.sqlite3.connect", lambda *a, **k: connect(*a, factory=SecondCommitFails, **k))
+    refused = run(ctx, hold_id, tool, pin_check=lambda: PROBLEM, pin_logged=logged)
+    monkeypatch.undo()
+    assert not refused.allowed and logged == set() and hold_status(ctx, hold_id) == "approved"
+    for _ in range(2):
+        refused = run(ctx, hold_id, tool, pin_check=lambda: PROBLEM, pin_logged=logged)
+    assert logged == {(hold_id, "propose_policy_change", "made-up")} and hold_status(ctx, hold_id) == "approved"
+    stays = [line for line in helpers.audit_lines(ctx) if "stays approved and nothing runs" in line["reason"]
+             and line["outcome"] == "block" and line["event"] == "run" and "made-up fixed words" in line["reason"]]
+    assert len(stays) == 2  # one before the commit that failed, one that stood; none for the third try
+    assert tool.calls == []
+
+
+def test_two_missing_tools_one_after_the_other_each_get_a_line(tmp_path):
+    with changing_world(tmp_path) as (world, tools):
+        hold_id, runner = approved_change(world)
+        saved = copy.deepcopy(spec(tools))
+        not_listed(tools)
+        runner._poll()
+        tools.append(saved)
+        not_listed(tools, "get_policy")
+        runner._poll()
+        runner._poll()
+        assert world.sent() == [] and hold_status(world.ctx, hold_id) == "approved"
+        first, second = (line["reason"] for line in run_lines(world))
+        assert f"the tool {CHANGE_TOOL!r} is not listed" in first
+        assert "the tool 'get_policy' is not listed" in second

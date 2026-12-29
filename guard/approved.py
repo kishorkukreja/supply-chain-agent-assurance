@@ -52,7 +52,7 @@ from guard.tool_pins import PinProblem
 def run_approved(
     mapping: AgentMapping, hold_id: int, tool: str, args: dict[str, Any], tool_fn: Callable[..., Any],
     context: GuardContext, trace_id: str | None = None, pin_check: Callable[[], PinProblem | None] | None = None,
-    pin_logged: set[tuple[int, str]] | None = None,
+    pin_logged: set[tuple[int, str, str]] | None = None,
 ) -> tuple[Decision, Any]:
     """Run hold `hold_id` if it is approved and `tool` and `args` are what was approved. Else (decision, None).
 
@@ -64,8 +64,10 @@ def run_approved(
 
     `pin_check` checks the hold's tool (guard/tool_pins.py). It runs once, outside any transaction, after a first look at
     the hold and before the clock is read again for the claim, so an approval that runs out meanwhile is expired and not
-    run. A problem leaves the hold approved and unsent. Its line is written once for each (hold id, seen) in `pin_logged`,
-    which the caller keeps from one try to the next. None means the caller does not check the tool, and it is not covered.
+    run. A problem leaves the hold approved and unsent, after a second look at the hold in one transaction: one that is
+    no longer approved is refused as that. Its line is written in that transaction once for each (hold id, tool, seen) in
+    `pin_logged`, which the caller keeps from one try to the next, and the key is added only after the commit. None means
+    the caller does not check the tool, and it is not covered.
     """
     args, inexact = own_args(args)
     number = hold_id if type(hold_id) is int else None
@@ -141,7 +143,7 @@ def _in_queue(
 
 def _pin_step(
     context: GuardContext, now: datetime, hold_id: int, call: Trail, asked: Decision, trace_id: str | None,
-    pin_check: Callable[[], PinProblem | None], pin_logged: set[tuple[int, str]] | None,
+    pin_check: Callable[[], PinProblem | None], pin_logged: set[tuple[int, str, str]] | None,
 ) -> Decision | None:
     """The refusal, or None when the hold is the caller's, still approved, and its tool is as reviewed."""
 
@@ -154,23 +156,36 @@ def _pin_step(
     problem = pin_check()
     if problem is None:
         return None
-    return _pin_refusal(context, hold, problem, trace_id, pin_logged)
+    return _pin_refusal(context, now, hold_id, call, asked, trace_id, problem, pin_logged)
 
 
 def _pin_refusal(
-    context: GuardContext, hold: Hold, problem: PinProblem, trace_id: str | None, pin_logged: set[tuple[int, str]] | None,
+    context: GuardContext, now: datetime, hold_id: int, call: Trail, asked: Decision, trace_id: str | None,
+    problem: PinProblem, pin_logged: set[tuple[int, str, str]] | None,
 ) -> Decision:
-    """The hold stays approved. Its line is written once for each version of the tool seen, and only then remembered."""
-    refused = blocked(_decision_of(hold), f"hold #{hold.id} stays approved and nothing runs: {problem.reason}")
-    key = (hold.id, problem.seen)
-    if pin_logged is not None and key in pin_logged:
-        return refused
-    try:
-        _trail(context, hold, _own_trace(trace_id)).write(refused, read_clock(context)[0], event="run")
-    except AuditError as err:
-        return unlogged(refused, err)
-    if pin_logged is not None:
-        pin_logged.add(key)
+    """Look at the hold again, in one transaction, now that the check has found a problem.
+
+    A hold that is no longer approved (a person rejected it, or it ran out during the check) is refused as that, with
+    its own line, and never described as staying approved. Otherwise the hold stays approved, and the line that says so
+    is written in the same transaction, once for each tool and version seen. It is remembered only after the commit.
+    """
+    key = (hold_id, problem.tool, problem.seen)
+    wrote = False
+
+    def refuse(queue: QueueTransaction, hold: Hold) -> tuple[Decision, Hold]:
+        nonlocal wrote
+        gone = _refused_as_it_is(queue, hold, trace_id)
+        if gone is not None:
+            return gone, hold
+        refused = blocked(_decision_of(hold), f"hold #{hold.id} stays approved and nothing runs: {problem.reason}")
+        if pin_logged is None or key not in pin_logged:
+            queue.line(_with_trace(hold, trace_id), "run", "block", refused.reason)
+            wrote = True
+        return refused, hold
+
+    refused, hold = _in_queue(context, now, hold_id, call, asked, trace_id, refuse)
+    if wrote and hold is not None and pin_logged is not None:
+        pin_logged.add(key)  # the transaction committed: `_in_queue` gives no hold back when it failed
     return refused
 
 

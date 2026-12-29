@@ -55,7 +55,7 @@ class Runner:
         self._thread: threading.Thread | None = None
         self._next_try: dict[int, float] = {}
         self._noted: set[str] = set()
-        self._pin_logged: set[tuple[int, str]] = set()  # (hold id, what was seen) of a changed tool, already on the log
+        self._pin_logged: set[tuple[int, str, str]] = set()  # (hold id, tool, what was seen) of a changed tool, on the log
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="guard-runner", daemon=True)
