@@ -444,6 +444,9 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 - A review that was cut off doesn't resume while a skill file differs from its reviewed version, even though it would use
   its saved instructions. Its saved state is kept, and it resumes once the file is restored or approved. After an
   approved change it goes on with the instructions it started with. Kish has not confirmed this either.
+- **A false note saved with no outside read is left open** (attack case 6, variant `no_outside_read`). It isn't marked, so
+  a small change it leads to, within every rule, runs with no person. The option not built: hold every change that
+  follows any saved note. Kish has not confirmed leaving it open.
 - A review may take 15 minutes. 3 broken tool calls in a row end it. A model call or a read is retried at most twice.
 - With no daily cap set, a cost that can't be written to the ledger only gives a warning. With a cap set, it ends the
   review.

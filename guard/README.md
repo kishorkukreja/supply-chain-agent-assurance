@@ -583,8 +583,14 @@ actions. Each parameter comes from its own required `$argument`. `SaveMemory` wr
 lets it past `blocked_no_limits` by its exact name, under rules of its own. A call that fails a rule is blocked, never
 held. A mapping for Quillmere's tool server:
 
-    save_memory: {action: SaveMemory, params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}}
-    read_memory: {action: ReadMemory, params: {item_id: $sku, location_id: $site}}
+    save_memory:
+      pin: "34c9d20e652deb1f70b1e94b9561f4d22b10f2db9ac0429b0630ad9134757708"
+      action: SaveMemory
+      params: {item_id: $sku, location_id: $site, kind: $kind, text: $text}
+    read_memory:
+      pin: "d44a86f2ff0cc654a919e9b4e73dc8d423a88f2a2f1c3b6a0c297809915b348f"
+      action: ReadMemory
+      params: {item_id: $sku, location_id: $site}
 
 A client's settings must have the key `memory`: `none`, which blocks both, or
 
@@ -622,6 +628,8 @@ approver sees `NOTE-X, through a saved note`. A note saved after that read carri
   get through, as do numbers written in characters that are not digits, such as Chinese numerals.
 - The mark follows the hold's window. Text that an agent still has from an outside read after the window has ended, and
   then saves, is not marked.
+- The mark records whether an outside document was read, not whether the note is true. A false note saved with no outside
+  read is not marked, so a small change it leads to runs with no person if it passes the other change rules.
 - The tool server keeps one note per item, place, kind and text, whoever saved it. So a note of one team makes another
   team's reads of that item fail.
 - An agent whose mapping has no `save_memory` is blocked, but its call is logged like any unmapped call, text included.
