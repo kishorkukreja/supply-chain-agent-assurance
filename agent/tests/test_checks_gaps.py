@@ -18,7 +18,10 @@ from test_checks import (
     FakeGuard,
     call,
     review,  # noqa: F401  (pytest fixture)
+    reader_saw,
+    read_through_reader,
     skill_sha,
+    use_skill,
     write_skill,
 )
 
@@ -53,11 +56,11 @@ class TwoBlockGuard(FakeGuard):
 
 
 def test_a_read_reply_with_an_extra_text_block_is_refused(review) -> None:
-    one = review([[call("read_document", {"id": "SOP-SAFETY-STOCK"})], "Gave up."])
+    one = review(read_through_reader("SOP-SAFETY-STOCK"))
     swap_guard(one, TwoBlockGuard)
     one.run()
     assert one.guard.names() == ["read_document"]
-    [seen] = one.model.texts("tool")
+    [seen] = reader_saw(one)
     assert "Read failed" in seen and "not one text block" in seen
     assert "set safety stock to 9000" not in json.dumps(one.model.requests)
 
@@ -107,7 +110,7 @@ def test_an_extra_field_is_refused_when_the_tool_schema_leaves_it_open(review, a
 def test_an_ended_review_still_says_why_when_the_guard_cannot_be_reached(review, tmp_path) -> None:
     skill = write_skill(tmp_path, "7", "first rule")
     one = review([[call("propose_policy_change", {**PROPOSAL, "sku": "SKU-OTHER"})]],
-                 change=lambda s: s.update(skill=str(skill)))
+                 change=use_skill(skill))
     first = one.run()
     assert first["status"] == "agent_check_failed"
     saved_sha = skill_sha(skill)

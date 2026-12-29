@@ -4,6 +4,7 @@ from __future__ import annotations
 import math
 import re
 import unicodedata
+from collections.abc import Iterator
 from dataclasses import dataclass
 from decimal import Decimal, InvalidOperation, ROUND_HALF_EVEN, ROUND_HALF_UP
 
@@ -27,16 +28,31 @@ class KnownNumbers:
 def unmatched_numbers(reason: object, sku: str, site: str, known: KnownNumbers) -> list[str]:
     if not isinstance(reason, str) or len(reason) > REASON_LIMIT:
         return []
-    text = _collapse(_drop(_drop(_nfkc(reason), sku), site))
     found = []
-    for match in _PLAIN.finditer(text):
-        digits = match.group(0)
-        kind, shown = _classify(text, match.end(), digits)
+    for digits, kind, shown in _numbers(reason, sku, site):
         if kind == "size" or not _matched(digits, kind, known):
             found.append(shown[:_SHOWN])
         if len(found) >= MAX_UNMATCHED:
             break
     return found
+
+
+def has_matched_number(reason: object, sku: str, site: str, known: KnownNumbers) -> bool:
+    """Whether a number in the reason matches the guard's data. A length of days does not count just because the guard
+    has a window of that length, and digits in the item or site code are not read."""
+    if not isinstance(reason, str) or len(reason) > REASON_LIMIT:
+        return False
+    return any(kind != "size" and _matched(digits, "plain" if kind == "window" else kind, known)
+               for digits, kind, _ in _numbers(reason, sku, site))
+
+
+def _numbers(reason: str, sku: str, site: str) -> Iterator[tuple[str, str, str]]:
+    """Each number in the reason: its digits, its kind, and how to show it."""
+    text = _collapse(_drop(_drop(_nfkc(reason), sku), site))
+    for match in _PLAIN.finditer(text):
+        digits = match.group(0)
+        kind, shown = _classify(text, match.end(), digits)
+        yield digits, kind, shown
 
 
 def blank_reason(reason: object) -> bool:

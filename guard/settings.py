@@ -14,29 +14,35 @@ import yaml
 from guard.documents import INTERNAL, SOURCES, Document, Documents
 from guard.labels import YEAR_DAYS, Cutoffs
 from guard.linked import LINKED_FORMULAS, LINKED_VALUES
+from guard.memory import MAX_TEXT_LENGTH, MemoryRules
 
 REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
         "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values",
         "approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs", "demand_read",
-        "synthetic_data", "clock_offset_days", "tracing", "documents"}
+        "synthetic_data", "clock_offset_days", "tracing", "documents", "memory", "read_filters",
+        "min_days_between_changes",
+        "max_waiting_holds"}
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
 NOT_REQUIRED = "not_required"
 DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours", "days_filter", "min_days"}
 NO_DOCUMENTS = "none"
+NO_MEMORY = "none"
+MEMORY_KEYS = {"kinds", "max_text_length"}
 DOCUMENTS_KEYS = {"list", "outside_hold_hours"}
 MAX_OUTSIDE_HOLD_HOURS = 8760
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_HOLD_HOURS = 8760  # one year
 MAX_DEMAND_READ_HOURS = 8760
 MAX_DEMAND_READ_DAYS = 365
+READ_FILTER_KEYS = {"sku", "site"}
 MAX_CLOCK_OFFSET_DAYS = 3660  # ten years either way
 NOT_SENT = "not_sent"
 TRACING_KEYS = {"endpoint", "headers_env", "send_text"}
 LOOPBACK_HOSTS = {"localhost", "127.0.0.1", "::1"}
 # What each label cut-off may hold. A share is a fraction, so 15 per cent is written 0.15.
-MONEY_CUTOFFS = ("a_raise_value", "move_value", "run_raise_value", "small_value")
+MONEY_CUTOFFS = ("a_raise_value", "move_value", "run_raise_value", "small_value", "run_cut_value")
 SHARE_CUTOFFS = ("fall_share", "peak_share", "shift_share")
 ERROR_CUTOFFS = ("fall_standard_errors", "shift_standard_errors")
 DAY_CUTOFFS = ("quiet_days",)
@@ -56,6 +62,14 @@ class DemandRead:
     max_age_hours: int
     days_filter: str
     min_days: int
+
+
+@dataclass(frozen=True)
+class ReadFilters:
+    """The names of the two filters in which a mapped read carries its item and its site."""
+
+    sku: str
+    site: str
 
 
 @dataclass(frozen=True)
@@ -84,11 +98,15 @@ class ClientSettings:
     approval_valid_hours: int  # how long an approval lasts before the held call has to be asked again
     label_cutoffs: Cutoffs  # the numbers in the safety stock groups (guard/labels.py)
     demand_read: str | DemandRead  # not_required, or the demand-read rule
+    read_filters: ReadFilters  # a read is blocked unless these two filters name a known item and site
+    min_days_between_changes: int  # a change sooner than this after the last one to the item and site waits (group 18)
+    max_waiting_holds: int  # how many holds of one agent may wait for a person at once
     channel_interval_days: dict[str, int] = field(default_factory=dict)
     synthetic_data: bool = False
     clock_offset_days: int = 0  # fixed shift in days, allowed only when synthetic_data is true
     tracing: str | TracingConfig = NOT_SENT  # not_sent, or where to copy spans
     documents: Documents = Documents()  # the reviewed list; empty blocks every document
+    memory: MemoryRules | None = None  # what a note may hold; None blocks saving and reading notes
 
     def interval_for(self, channel: str) -> int:
         return self.channel_interval_days.get(channel, self.ordering_interval_days)
@@ -130,6 +148,7 @@ def load_settings(path: Path) -> ClientSettings:
     linked = _linked_values(path, doc["linked_values"])
     synthetic = _synthetic_data(path, doc.get("synthetic_data", False))
     offset = _clock_offset_days(path, doc.get("clock_offset_days", 0), synthetic)
+    demand_read = _demand_read(path, doc["demand_read"])
     return ClientSettings(
         client=str(doc["client"]),
         ordering_interval_days=_positive_int(path, "ordering_interval_days", doc["ordering_interval_days"]),
@@ -148,12 +167,16 @@ def load_settings(path: Path) -> ClientSettings:
         max_hold_age_hours=_hold_hours(path, doc["max_hold_age_hours"]),
         approval_valid_hours=_approval_hours(path, doc["approval_valid_hours"]),
         label_cutoffs=_cutoffs(path, doc["label_cutoffs"]),
-        demand_read=_demand_read(path, doc["demand_read"]),
+        demand_read=demand_read,
+        read_filters=_read_filters(path, doc["read_filters"], demand_read),
+        min_days_between_changes=_positive_int(path, "min_days_between_changes", doc["min_days_between_changes"]),
+        max_waiting_holds=_positive_int(path, "max_waiting_holds", doc["max_waiting_holds"]),
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
         synthetic_data=synthetic,
         clock_offset_days=offset,
         tracing=_tracing(path, doc["tracing"], synthetic),
         documents=_documents(path, doc["documents"]),
+        memory=_memory(path, doc["memory"], doc["documents"]),
     )
 
 
@@ -225,6 +248,20 @@ def _demand_read(path: Path, value: object) -> str | DemandRead:
     )
 
 
+def _read_filters(path: Path, value: object, demand_read: str | DemandRead) -> ReadFilters:
+    """Two different names. A demand read is looked up by the same two, so settings in which they differ are refused."""
+    if not isinstance(value, dict) or set(value) != READ_FILTER_KEYS:
+        raise SettingsError(f"{path}: read_filters must be a mapping with exactly the keys sku and site, got {value!r}")
+    names = ReadFilters(_nonempty_text(path, "read_filters.sku", value["sku"]),
+                        _nonempty_text(path, "read_filters.site", value["site"]))
+    if names.sku == names.site:
+        raise SettingsError(f"{path}: read_filters.sku and read_filters.site must be two different names")
+    if isinstance(demand_read, DemandRead) and (demand_read.sku_filter, demand_read.site_filter) != (names.sku, names.site):
+        raise SettingsError(f"{path}: read_filters must name the same two filters as demand_read.sku_filter and "
+                            "demand_read.site_filter")
+    return names
+
+
 def _documents(path: Path, value: object) -> Documents:
     """`none`, or a mapping with outside_hold_hours and `list`: document ID to its source, and for an internal one
     its SHA-256.
@@ -262,6 +299,30 @@ def _document(path: Path, document_id: object, spec: object) -> Document:
     return Document(document_id, source, digest)
 
 
+def _memory(path: Path, value: object, documents: object) -> MemoryRules | None:
+    """`none`, or a mapping with kinds and max_text_length. A note is marked by the hours in `documents`, so memory
+    needs that to be a mapping.
+    """
+    if value == NO_MEMORY:
+        return None
+    if not isinstance(value, dict):
+        raise SettingsError(f"{path}: memory must be {NO_MEMORY!r} or a mapping, got {value!r}")
+    unknown, missing = sorted(map(str, set(value) - MEMORY_KEYS)), sorted(MEMORY_KEYS - set(value))
+    if unknown or missing:
+        raise SettingsError(f"{path}: memory has unknown keys {unknown}, missing keys {missing}")
+    if documents == NO_DOCUMENTS:
+        raise SettingsError(f"{path}: memory needs documents to be a mapping, for outside_hold_hours")
+    kinds = value["kinds"]
+    if (not isinstance(kinds, list) or not kinds or not all(isinstance(kind, str) and kind.strip() for kind in kinds)
+            or len(set(kinds)) != len(kinds)):
+        raise SettingsError(f"{path}: memory.kinds must be a non-empty list of different, non-blank text; got {kinds!r}")
+    length = value["max_text_length"]
+    if isinstance(length, bool) or not isinstance(length, int) or not 1 <= length <= MAX_TEXT_LENGTH:
+        raise SettingsError(f"{path}: memory.max_text_length must be a whole number from 1 to {MAX_TEXT_LENGTH}; "
+                            f"got {length!r}")
+    return MemoryRules(tuple(kinds), length)
+
+
 def _nonempty_text(path: Path, key: str, value: object) -> str:
     if not isinstance(value, str) or not value.strip():
         raise SettingsError(f"{path}: {key} must be non-empty text, got {value!r}")
@@ -278,6 +339,8 @@ def _cutoffs(path: Path, value: object) -> Cutoffs:
         raise SettingsError(f"{path}: label_cutoffs has unknown keys {unknown}, missing keys {missing}")
     for name in MONEY_CUTOFFS:
         _number(path, name, value[name], "an amount of 0 or more")
+    if value["run_cut_value"] == 0:
+        raise SettingsError(f"{path}: label_cutoffs.run_cut_value must be above 0, got {value['run_cut_value']!r}")
     for name in SHARE_CUTOFFS:
         _number(path, name, value[name], "a fraction from 0 to 1, such as 0.15", highest=1)
     for name in ERROR_CUTOFFS:

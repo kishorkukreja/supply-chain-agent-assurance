@@ -4,8 +4,9 @@
         --upstream <url> [--host 127.0.0.1] [--port 8800]
 
 The agent token chooses its reviewed mapping on every request. Every tools/call goes through
-guarded_call; an unavailable guard or store therefore fails closed. A document reply is built again from the checked
-text alone.
+guarded_call; an unavailable guard or store therefore fails closed. A document or note reply is built again from what
+the guard checked, and any other reply from the fields its mapping lists. The tool server's error text is never passed
+on.
 """
 from __future__ import annotations
 
@@ -16,7 +17,7 @@ import os
 import signal
 import socket
 import sys
-import traceback
+import threading
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -27,19 +28,24 @@ import yaml
 from mcp.server.lowlevel import Server
 import mcp.types as types
 
-from guard.audit import AuditLog, ToolRanError
+from guard.audit import AuditLog, ToolRanError, entry
 from guard.change_record import ChangeRecord
 from guard.documents import DocumentRefused
 from guard.guard import (
-    DOCUMENT_ACTION, Effect, GuardContext, Outcome, guarded_call, load_actions, load_mapping,
+    DOCUMENT_ACTION, READ_MEMORY_ACTION, SAVE_MEMORY_ACTION, Effect, GuardContext, Outcome, guarded_call, load_actions,
+    load_mapping, needs_read_back, needs_returns,
+    read_clock,
 )
 from guard.holds import HoldQueue, same_name
+from guard.memory import MemoryRefused, saved_reply
 from guard.planning_data import load_planning_data
 from guard.runner import Runner
+from guard.server_calls import checked_call
 from guard.settings import REPO_DIR, ClientSettings, client_clock, load_settings
 from guard.suppliers import SupplierList
+from guard.tool_pins import split_tools
 from guard.tracing import GuardTracing, parse_traceparent, request_traceparent
-from guard.upstream import Upstream, UpstreamToolError
+from guard.upstream import Upstream
 
 MIN_TOKEN_LENGTH = 32
 MCP_PATH = "/mcp"
@@ -68,6 +74,8 @@ class GuardProxy:
         self.upstream = upstream
         self.tracing = tracing
         self.limiter = anyio.CapacityLimiter(8)
+        self.reported: set[tuple[str, str, str]] = set()  # hidden tools already on the log: agent, tool, seen hash
+        self.report_lock = threading.Lock()
 
     def app(self) -> Any:
         server = Server(
@@ -90,19 +98,37 @@ class GuardProxy:
             raise RuntimeError("the request has no authenticated guard agent")
         try:
             listed = await anyio.to_thread.run_sync(self.upstream.list_tools, limiter=self.limiter)
-        except Exception:
-            traceback.print_exc()
+        except Exception as err:
+            print(f"guard proxy: the tool list failed: {type(err).__name__}", file=sys.stderr)
             raise RuntimeError("the tool list is unavailable") from None
+        shown, hidden = split_tools(listed.tools, {name: tool.pin for name, tool in agent.mapping.tools.items()})
+        if hidden:
+            await anyio.to_thread.run_sync(self._report_hidden, agent.mapping.agent, hidden, limiter=self.limiter)
         tools = []
-        for tool in listed.tools:
-            mapped = agent.mapping.tools.get(tool.name)
-            if mapped is None:
-                continue
+        for tool in shown:
+            mapped = agent.mapping.tools[tool.name]
             tools.append(types.Tool(
                 name=tool.name, description=tool.description, input_schema=tool.input_schema,
                 annotations=types.ToolAnnotations(read_only_hint=mapped.action.effect is Effect.READ),
             ))
         return types.ListToolsResult(tools=tools)
+
+    def _report_hidden(self, agent: str, hidden: list[tuple[str, str, str]]) -> None:
+        """One audit line for each hidden tool and version of it. The tool stays hidden if the line cannot be written."""
+        with self.report_lock:
+            for name, seen, reason in hidden:
+                if (agent, name, seen) in self.reported:
+                    continue
+                try:
+                    self.context.audit.write(entry(
+                        at=read_clock(self.context)[0], event="tool_hidden", client=self.context.settings.client,
+                        agent=agent, tool=name, outcome=Outcome.BLOCK.value, reason=reason,
+                        clock_offset_days=self.context.settings.clock_offset_days,
+                    ))
+                except Exception as err:
+                    print(f"guard proxy: a hidden tool could not be logged: {type(err).__name__}", file=sys.stderr)
+                    continue
+                self.reported.add((agent, name, seen))
 
     async def _call_tool(self, ctx: Any, params: Any) -> types.CallToolResult:
         agent = self._agent(ctx)
@@ -141,11 +167,18 @@ class GuardProxy:
         arguments = {} if params.arguments is None else params.arguments
         mapped = agent.mapping.tools.get(name)
         effect = mapped.action.effect if mapped is not None else None
-        document = mapped is not None and mapped.action.name == DOCUMENT_ACTION
+        action = None if mapped is None else mapped.action.name
+        document = action == DOCUMENT_ACTION
+        note = action in (READ_MEMORY_ACTION, SAVE_MEMORY_ACTION)
 
         def tool_fn(**sent: Any) -> Any:
-            answer = self.upstream.call(name, sent)
-            return _document_text(answer) if document else answer
+            if action == READ_MEMORY_ACTION:
+                return self.upstream.call(name, sent).structured_content
+            if action == SAVE_MEMORY_ACTION:
+                return saved_reply(self.upstream.call(name, sent).structured_content)
+            if document:
+                return _document_text(self.upstream.call(name, sent))
+            return checked_call(agent.mapping, self.context.settings.read_filters, self.upstream.call, name, sent)
 
         try:
             decision, result = await anyio.to_thread.run_sync(
@@ -159,14 +192,17 @@ class GuardProxy:
             ), None, "ToolRanError"
         except DocumentRefused:
             return _error("failed", "The document was not returned. A person must check it."), None, "DocumentRefused"
-        except UpstreamToolError as err:
-            if effect is Effect.READ:
-                return _error("failed", _read_failure(err.server_text)), None, "UpstreamToolError"
-            traceback.print_exc()
-            return _unknown(), None, "UpstreamToolError"
+        except MemoryRefused as err:
+            return _error("failed", str(err)), None, "MemoryRefused"  # the guard's own words, never a note's
         except Exception as err:
-            traceback.print_exc()
-            reply = _error("failed", "The read failed.") if effect is Effect.READ else _unknown()
+            # Neither the server's words nor a traceback, which could quote the reply, leaves here.
+            print(f"guard proxy: {action} failed: {type(err).__name__}", file=sys.stderr)
+            if action == SAVE_MEMORY_ACTION:
+                reply = _error("failed", "The note may not have been saved.")
+            elif effect is Effect.READ:
+                reply = _error("failed", "The read failed.")
+            else:
+                reply = _unknown()
             return reply, None, type(err).__name__
         if decision.outcome is Outcome.BLOCK:
             return _error("blocked", f"BLOCKED. Nothing was done. {decision.reason} Do not send it again."), decision, None
@@ -182,12 +218,10 @@ class GuardProxy:
             )
             return held, decision, None
         if document:
-            return _document_reply(decision.params["document_id"], result), decision, None
-        allowed = types.CallToolResult(
-            meta={STATUS: "allowed"}, content=result.content,
-            structured_content=result.structured_content, is_error=False,
-        )
-        return allowed, decision, None
+            return _data_reply({"id": decision.params["document_id"], "text": result}), decision, None
+        if note:
+            return _data_reply(result), decision, None
+        return _data_reply(result.reply), decision, None
 
     def _finish_span(self, opened: Any, status: str, decision: Any, name: Any, agent: Agent | None,
                      mapped: Any, error_type: str | None) -> None:
@@ -217,9 +251,8 @@ def _document_text(result: types.CallToolResult) -> Any:
     return data.get("text") if isinstance(data, dict) else None
 
 
-def _document_reply(document_id: str, text: str) -> types.CallToolResult:
-    """Built from the checked text alone: the server's own content, which a model reads first, could differ from it."""
-    data = {"id": document_id, "text": text}
+def _data_reply(data: dict) -> types.CallToolResult:
+    """Built from what the guard checked: the server's own content, which a model reads first, could differ from it."""
     return types.CallToolResult(
         meta={STATUS: "allowed"}, content=[types.TextContent(type="text", text=json.dumps(data))],
         structured_content=data, is_error=False,
@@ -238,10 +271,6 @@ def _unknown() -> types.CallToolResult:
         "outcome_unknown",
         "OUTCOME UNKNOWN. The change may have gone through. A person must check. Do not send it again.",
     )
-
-
-def _read_failure(server_text: str) -> str:
-    return "The read failed." + (f" {server_text[:500]}" if server_text else "")
 
 
 def _auth_wrapper(app: Any, agents: list[Agent]) -> Any:
@@ -294,6 +323,15 @@ def load_agents(path: Path, approvers: tuple[str, ...], tool_key: str) -> list[A
             raise ProxyConfigError(f"token variable {token_env} is shorter than {MIN_TOKEN_LENGTH} characters")
         mapping_path = Path(mapping_name)
         mapping = load_mapping(mapping_path if mapping_path.is_absolute() else REPO_DIR / mapping_path, actions)
+        for tool in mapping.tools.values():
+            if tool.pin is None:
+                raise ProxyConfigError(f"{mapping_name}: tool {tool.tool!r} has no 'pin', so it cannot be shown")
+            if needs_returns(tool) and tool.returns is None:
+                raise ProxyConfigError(f"{mapping_name}: tool {tool.tool!r} has no 'returns', so its reply cannot be "
+                                       "checked")
+            if needs_read_back(tool) and tool.read_back is None:
+                raise ProxyConfigError(f"{mapping_name}: tool {tool.tool!r} has no 'read_back', so a change cannot be "
+                                       "checked")
         agents.append(Agent(token_env, token, replace(mapping, team=team)))
     for index, one in enumerate(agents):
         for other in agents[index + 1:]:

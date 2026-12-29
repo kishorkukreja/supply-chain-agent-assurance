@@ -46,6 +46,11 @@ export function closeObjects(schema: unknown): unknown {
 // One strict schema per Quillmere tool, matching the replies in quillmere-brands/tool_server.py.
 // obj() refuses unknown fields and requires every named one.
 export type DocumentReply = { id: string; text: string };
+export type NotesReply = {
+  sku: string;
+  site: string;
+  records: Array<{ id: number; kind: string; text: string; saved_at: string }>;
+};
 
 export const REPLY_SCHEMAS: ReadonlyMap<string, object> = new Map<string, object>([
   ["get_policy", obj({
@@ -77,4 +82,10 @@ export const REPLY_SCHEMAS: ReadonlyMap<string, object> = new Map<string, object
   })],
   ["read_document", obj({ id: str(), text: str() })],
   ["propose_policy_change", obj({ id: int() })],
+  ["read_memory", obj({
+    sku: str(),
+    site: str(),
+    records: arr(obj({ id: int(), kind: str(), text: str(), saved_at: str() })),
+  })],
+  ["save_memory", obj({ id: int() })],
 ]);

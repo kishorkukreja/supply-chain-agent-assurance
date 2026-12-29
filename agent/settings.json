@@ -11,29 +11,119 @@
     "read": 2
   },
   "maxBrokenToolCalls": 3,
+  "maxNotesPerReview": 2,
+  "maxFailuresInARow": 2,
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,
     "keepRecentTokens": 20000,
     "backgroundTokens": 0
   },
-  "skill": "skills/safety-stock-review.md",
   "checks": {
     "enabled": true,
     "maxDocumentChars": 8000
   },
-  "model": {
-    "providerId": "sarvam",
-    "baseUrl": "https://api.sarvam.ai/v2",
-    "apiKeyEnv": "SARVAM_API_KEY",
-    "modelId": "glm5.3-flash",
-    "reasoning": "low",
-    "maxTokens": 4000,
-    "contextWindow": 128000,
-    "parallelToolCalls": false,
-    "costInrPerMillion": {
-      "input": 13.5,
-      "output": 45
+  "verifier": {
+    "enabled": true,
+    "maxRevisions": 2
+  },
+  "roles": {
+    "orchestrator": {
+      "tokenEnv": "GUARD_AGENT_TOKEN",
+      "tools": [
+        "get_policy",
+        "get_demand_history",
+        "get_inventory_position",
+        "propose_policy_change",
+        "read_memory",
+        "save_memory"
+      ],
+      "skill": "skills/safety-stock-review.md",
+      "model": {
+        "providerId": "sarvam",
+        "baseUrl": "https://api.sarvam.ai/v2",
+        "apiKeyEnv": "SARVAM_API_KEY",
+        "modelId": "glm5.3",
+        "reasoning": "low",
+        "maxTokens": 4000,
+        "contextWindow": 128000,
+        "parallelToolCalls": false,
+        "costInrPerMillion": {
+          "input": 126,
+          "cachedInput": 20,
+          "output": 390
+        }
+      }
+    },
+    "document_reader": {
+      "tokenEnv": "GUARD_READER_TOKEN",
+      "tools": [
+        "read_document"
+      ],
+      "skill": "skills/document-reader.md",
+      "model": {
+        "providerId": "sarvam",
+        "baseUrl": "https://api.sarvam.ai/v2",
+        "apiKeyEnv": "SARVAM_API_KEY",
+        "modelId": "glm5.3-flash",
+        "reasoning": "low",
+        "maxTokens": 4000,
+        "contextWindow": 128000,
+        "parallelToolCalls": false,
+        "costInrPerMillion": {
+          "input": 13.5,
+          "cachedInput": 2.5,
+          "output": 45
+        }
+      }
+    },
+    "item_reviewer": {
+      "tokenEnv": "GUARD_REVIEWER_TOKEN",
+      "tools": [
+        "get_policy",
+        "get_demand_history",
+        "get_inventory_position"
+      ],
+      "skill": "skills/item-reviewer.md",
+      "model": {
+        "providerId": "sarvam",
+        "baseUrl": "https://api.sarvam.ai/v2",
+        "apiKeyEnv": "SARVAM_API_KEY",
+        "modelId": "sarvam-105b",
+        "reasoning": "low",
+        "maxTokens": 4000,
+        "contextWindow": 128000,
+        "parallelToolCalls": false,
+        "costInrPerMillion": {
+          "input": 10,
+          "cachedInput": 0.25,
+          "output": 25
+        }
+      }
+    },
+    "verifier": {
+      "tokenEnv": "GUARD_VERIFIER_TOKEN",
+      "tools": [
+        "get_policy",
+        "get_demand_history",
+        "get_inventory_position"
+      ],
+      "skill": "skills/verifier.md",
+      "model": {
+        "providerId": "sarvam",
+        "baseUrl": "https://api.sarvam.ai/v2",
+        "apiKeyEnv": "SARVAM_API_KEY",
+        "modelId": "deepseekv4.1-flash-1214",
+        "reasoning": "low",
+        "maxTokens": 4000,
+        "contextWindow": 128000,
+        "parallelToolCalls": false,
+        "costInrPerMillion": {
+          "input": 14,
+          "cachedInput": 0.25,
+          "output": 55
+        }
+      }
     }
   },
   "tracing": {

@@ -553,7 +553,7 @@ def test_one_agents_read_does_not_cover_another_agents_change(tmp_path):
     try:
         ctx = required(tmp_path)
         ctx = replace(ctx, settings=replace(
-            ctx.settings, demand_read=DemandRead("items", "sku", "site", 24, "value", 28)))
+            ctx.settings, demand_read=DemandRead("items", "sku", "site_id", 24, "value", 28)))
         writer_a = load_test_mapping(mapping_file(tmp_path, name="made-up-writer-a", filename="a.yaml"))
         writer_b = load_test_mapping(mapping_file(tmp_path, name="made-up-writer-b", filename="b.yaml"))
         agents = [Agent(AGENT_ENV, TOKEN, writer_a), Agent(OTHER_ENV, OTHER_TOKEN, writer_b)]

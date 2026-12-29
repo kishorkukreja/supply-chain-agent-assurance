@@ -203,7 +203,7 @@ def test_the_days_argument_reaches_the_log_as_a_number_and_decides(world, days, 
     read = asyncio.run(proxy_helpers.call(url, "get_demand_history", {"sku": SKU, "site": SITE, "days": days}))
     change = asyncio.run(proxy_helpers.call(url, "propose_policy_change", {
         "sku": SKU, "site": SITE, "safety_stock": 101, "reorder_point": helpers.right_reorder_point(101),
-        "reason": "made-up test change",
+        "reason": helpers.true_reason(101),
     }))
     assert proxy_helpers.status(read) == "allowed"
     assert proxy_helpers.status(change) == expected, proxy_helpers.result_text(change)

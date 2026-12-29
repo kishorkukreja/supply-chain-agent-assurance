@@ -29,6 +29,7 @@ from guard.guard import load_actions, load_mapping
 from guard.holds import HoldQueue
 from guard.settings import REPO_DIR
 from guard.tests import helpers
+from guard.tool_pins import tool_pin
 from guard.upstream import Upstream
 
 KEY = "made-up-tool-key-0123456789abcdef0123456789"
@@ -36,6 +37,13 @@ TOKEN = "made-up-agent-token-abcdef0123456789abcdef012345"
 OTHER_TOKEN = "made-up-other-token-abcdef0123456789abcdef01234"
 AGENT_ENV = "GUARD_TEST_AGENT_TOKEN"
 OTHER_ENV = "GUARD_TEST_OTHER_TOKEN"
+# Quillmere's agents file needs one token for each role. TOKEN is the orchestrator's.
+QUILLMERE_TOKENS = {
+    "GUARD_AGENT_TOKEN": TOKEN,
+    "GUARD_READER_TOKEN": "made-up-reader-token-abcdef0123456789abcdef0123",
+    "GUARD_REVIEWER_TOKEN": "made-up-reviewer-token-abcdef0123456789abcdef01",
+    "GUARD_VERIFIER_TOKEN": "made-up-verifier-token-abcdef0123456789abcdef01",
+}
 
 
 class ThreadApp:
@@ -76,6 +84,7 @@ class CountingTools:
         self.received: list[tuple[str, dict]] = []
         self.listings = 0
         self.behaviour: dict[str, Any] = {}
+        self.levels: dict[tuple, dict] = {}  # what the last set_buffer of each item and site wrote
         self.lock = threading.Lock()
         self.app_server: ThreadApp | None = None
         server = Server("counting-tools", on_list_tools=self._list, on_call_tool=self._call)
@@ -130,6 +139,12 @@ class CountingTools:
         args = dict(params.arguments or {})
         with self.lock:
             self.received.append((name, args))
+        if name == "set_buffer":
+            self.levels[(args["sku"], args["site"])] = args
+        if name == "level_read":
+            wrote = self.levels.get((args["sku"], args["site"]), {})
+            data = {**args, **{field: int(wrote.get(field, 0)) for field in ("safety_stock", "reorder_point")}}
+            return types.CallToolResult(content=[], structured_content=data)
         behaviour = self.behaviour.get(name)
         if behaviour == "drop":
             assert self.app_server is not None
@@ -148,7 +163,7 @@ class CountingTools:
                 content=[types.TextContent(type="text", text="made-up tool error " + "x" * 600)],
                 structured_content={"error": "made-up"}, is_error=True, meta={"upstream": "drop this"},
             )
-        data = {"tool": name, "args": args, "number": len(self.received)}
+        data = {"tool": name, "args": args, "number": len(self.received), "id": len(self.received), **args}
         return types.CallToolResult(
             content=[types.TextContent(type="text", text=json.dumps(data))], structured_content=data,
             is_error=False, meta={"supply-chain-guard/status": "allowed", "upstream": "drop this"},
@@ -158,14 +173,27 @@ class CountingTools:
 def mapping_file(tmp_path: Path, name: str = "made-up-writer", change: bool = True, filename: str = "mapping.yaml") -> Path:
     tools = {
         "item_lookup": {"action": "ReadData",
-                        "params": {"dataset": "items", "filters": {"sku": "$sku", "site": "$site", "value": "$value"}}},
+                        "params": {"dataset": "items", "filters": {"sku": "$sku", "site_id": "$site", "value": "$value"}},
+                        "returns": {"sku": "sku", "site": "site", "value": {"asked": "value"}}},
     }
     if change:
         tools["set_buffer"] = {
             "action": "ChangeSafetyStock", "form": "full_set",
             "params": {"sku": "$sku", "site": "$site", "new_value": "$safety_stock",
                        "reorder_point": "$reorder_point", "reason": "$reason"},
+            "returns": {"id": "whole"},
+            "read_back": {"tool": "level_read", "args": {"sku": "$sku", "site": "$site"},
+                          "expect": {"safety_stock": "$safety_stock", "reorder_point": "$reorder_point"}},
         }
+        # The guard's read back. The server does not list it, so no agent is shown it and its pin matches nothing.
+        tools["level_read"] = {
+            "action": "ReadData", "pin": "0" * 64,
+            "params": {"dataset": "items", "filters": {"sku": "$sku", "site_id": "$site"}},
+            "returns": {"sku": "sku", "site": "site", "safety_stock": "whole", "reorder_point": "whole"},
+        }
+    for spec in CountingTools()._specs():
+        if spec.name in tools:
+            tools[spec.name]["pin"] = tool_pin(spec.name, spec.description, spec.input_schema)
     path = tmp_path / filename
     path.write_text(yaml.safe_dump({"agent": name, "mode": "enforce", "unmapped_default": "block", "tools": tools}))
     return path
@@ -183,10 +211,10 @@ def agents_file(tmp_path: Path, entries: list[dict], filename: str = "agents.yam
 
 def change_args(value: Any = 90) -> dict:
     return {"sku": helpers.SKU, "site": helpers.SITE, "safety_stock": value,
-            "reorder_point": helpers.right_reorder_point(value), "reason": "made-up test change"}
+            "reorder_point": helpers.right_reorder_point(value), "reason": helpers.true_reason(value)}
 
 
-def read_args(value: Any = 420) -> dict:
+def read_args(value: Any = 42) -> dict:
     return {"sku": helpers.SKU, "site": helpers.SITE, "value": value}
 
 
@@ -256,8 +284,9 @@ def settings_file(tmp_path: Path) -> Path:
         "max_data_age_days": 31, "linked_values": {"reorder_point": "lead_time"},
         "approvers": list(helpers.APPROVERS), "max_hold_age_hours": 24, "approval_valid_hours": 24,
         "label_cutoffs": dict(helpers.LABEL_SETTINGS["label_cutoffs"]),
-        "demand_read": "not_required",
-        "tracing": "not_sent", "documents": "none",
+        "demand_read": "not_required", "read_filters": dict(helpers.LABEL_SETTINGS["read_filters"]),
+        "min_days_between_changes": 7, "max_waiting_holds": 20,
+        "tracing": "not_sent", "documents": "none", "memory": "none",
     }
     path = tmp_path / "client.yaml"
     path.write_text(yaml.safe_dump(values))

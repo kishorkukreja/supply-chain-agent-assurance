@@ -262,8 +262,18 @@ class QueueTransaction:
         )
         return [self.move(hold, "expired", deadline_passed(hold)) for hold in found if too_old(hold, self.now)]
 
-    def find_or_add(self, request: HoldRequest, max_age_hours: int) -> tuple[Hold, bool]:
+    def waiting(self, client: str, agent: str) -> int:
+        """How many of this agent's holds a person can still decide: pending and not past the deadline."""
+        pending = self._select("status = 'pending' AND client = ? AND agent = ?", (client, agent))
+        return sum(not too_old(hold, self.now) for hold in pending)
+
+    def find_or_add(
+        self, request: HoldRequest, max_age_hours: int, max_waiting: int | None = None,
+    ) -> tuple[Hold | None, bool]:
         """The open hold for this call and False, or a new pending one and True. Its line is the caller's.
+
+        None and False when the call has no hold yet and this agent already has `max_waiting` waiting. The caller
+        holds the write lock, so two calls cannot both take the last place.
 
         A hold that is running or raised matches on client, agent, tool and arguments alone: its message may have gone
         out, so a changed contact must not queue it again. Any other open hold matches on the whole fingerprint.
@@ -274,6 +284,8 @@ class QueueTransaction:
         ) or self._select(f"fingerprint = ? AND status IN ({_quoted(OPEN)})", (request.fingerprint,))
         if found:
             return found[0], False
+        if max_waiting is not None and self.waiting(request.client, request.agent) >= max_waiting:
+            return None, False
         row = {name: getattr(request, name) for name in
                ("fingerprint", "client", "agent", "tool", "effect", "action", "value_moved", "trace_id")}
         row |= {name: canonical(getattr(request, name)) for name in _JSON_COLUMNS}

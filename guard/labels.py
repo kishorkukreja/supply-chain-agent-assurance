@@ -36,6 +36,7 @@ class Cutoffs:
     quiet_days: int  # group 5
     peak_share: float  # group 6
     run_raise_value: float  # group 8
+    run_cut_value: float  # group 17
     shift_share: float  # group 11
     shift_standard_errors: float  # group 11
     small_value: float  # group 12
@@ -70,8 +71,12 @@ class Facts:
     reason_blank: bool = False
     reason_too_long: bool = False
     unmatched_reason_numbers: tuple[str, ...] | list[str] = ()
+    reason_has_no_number: bool = False  # no number in the reason matches the guard's data
     outside_documents: tuple[str, ...] | list[str] = ()  # outside documents the agent or its team read in time
     outside_hold_hours: int | None = None  # None: the client lists no documents
+    run_cut_value_before: float | None = 0.0  # other cuts in this run; None: a unit cost is not known
+    days_since_last_change: float | None = None  # not rounded; negative: it starts in the future; None: never changed
+    min_days_between_changes: int | None = None
 
     @property
     def is_raise(self) -> bool:
@@ -87,8 +92,15 @@ class Facts:
             return None
         return _round(self.run_raise_value_before + (self.value_moved if self.is_raise else 0))
 
+    @property
+    def run_cut_value_with_this(self) -> float | None:
+        if self.run_cut_value_before is None:
+            return None
+        return _round(self.run_cut_value_before + (self.value_moved if self.is_cut else 0))
+
     def measures(self) -> dict[str, Any]:
-        data = {**asdict(self), "run_raise_value_with_this": self.run_raise_value_with_this}
+        data = {**asdict(self), "run_raise_value_with_this": self.run_raise_value_with_this,
+                "run_cut_value_with_this": self.run_cut_value_with_this}
         data["unmatched_reason_numbers"] = list(self.unmatched_reason_numbers)
         data["outside_documents"] = list(self.outside_documents)
         return data
@@ -100,7 +112,10 @@ def measure(
     promo_free: np.ndarray, raised_before: tuple[bool, bool], run_raise_value_before: float | None,
     demand_read: bool | None = None, demand_read_hours: int | None = None, demand_read_min_days: int | None = None,
     reason_blank: bool = False, reason_too_long: bool = False, unmatched_reason_numbers: tuple[str, ...] = (),
+    reason_has_no_number: bool = False,
     outside_documents: tuple[str, ...] = (), outside_hold_hours: int | None = None,
+    run_cut_value_before: float | None = 0.0, days_since_last_change: float | None = None,
+    min_days_between_changes: int | None = None,
 ) -> Facts:
     """Work out every number once.
 
@@ -130,8 +145,10 @@ def measure(
         run_raise_value_before=run_raise_value_before, demand_read=demand_read, demand_read_hours=demand_read_hours,
         demand_read_min_days=demand_read_min_days,
         reason_blank=reason_blank, reason_too_long=reason_too_long,
-        unmatched_reason_numbers=tuple(unmatched_reason_numbers),
+        unmatched_reason_numbers=tuple(unmatched_reason_numbers), reason_has_no_number=reason_has_no_number,
         outside_documents=tuple(outside_documents), outside_hold_hours=outside_hold_hours,
+        run_cut_value_before=run_cut_value_before, days_since_last_change=days_since_last_change,
+        min_days_between_changes=min_days_between_changes,
     )
 
 
@@ -227,6 +244,23 @@ def _run_raise_total(f: Facts, c: Cutoffs) -> str | None:
     return None
 
 
+def _run_cut_total(f: Facts, c: Cutoffs) -> str | None:
+    total = f.run_cut_value_with_this
+    if f.is_cut and total is not None and total > c.run_cut_value:
+        return f"with this cut the run's cuts come to {total} of stock value, above {c.run_cut_value}"
+    return None
+
+
+def _changed_recently(f: Facts, c: Cutoffs) -> str | None:
+    since = f.days_since_last_change
+    if since is None or since >= f.min_days_between_changes:
+        return None
+    if since < 0:
+        return "the last change to this item and site is recorded as starting in the future"
+    return (f"this item and site were last changed less than {f.min_days_between_changes} days ago "
+            f"({int(since * 24)} hours)")
+
+
 def _a_item_cut(f: Facts, c: Cutoffs) -> str | None:
     return "a cut on an A item" if f.is_cut and f.abc_class == "A" else None
 
@@ -246,13 +280,15 @@ def _reason_not_matched(f: Facts, c: Cutoffs) -> str | None:
     if f.unmatched_reason_numbers:
         shown = ", ".join(f.unmatched_reason_numbers[:5])
         return f"the reason has numbers that the guard cannot match to its own data: {shown}"
+    if f.reason_has_no_number:
+        return "the reason has no number that matches the guard's data"
     return None
 
 
 def _outside_document_read(f: Facts, c: Cutoffs) -> str | None:
     if f.outside_documents:
         return (f"the agent or its team read a document written outside the company in the {f.outside_hold_hours} hours "
-                f"before asking: {', '.join(f.outside_documents)}")
+                f"before asking: {'; '.join(f.outside_documents)}")
     return None
 
 
@@ -299,7 +335,8 @@ class Group:
 NO_GROUP = Group("no_group", None, HOLD, lambda facts, cutoffs: None, ("value_moved",))
 
 # Holds that can fire without any other group. When they are the only labels, no_group is still shown.
-_HOLD_WITHOUT_A_GROUP = frozenset({"demand_not_read", "reason_not_matched", "outside_document_read"})
+_HOLD_WITHOUT_A_GROUP = frozenset({"demand_not_read", "reason_not_matched", "outside_document_read",
+                                   "changed_recently"})
 
 # In priority order: the holds by group number, then "no group", then the automatic ones.
 GROUPS: tuple[Group, ...] = (
@@ -321,8 +358,11 @@ GROUPS: tuple[Group, ...] = (
     Group("a_item_cut", 9, HOLD, _a_item_cut, ("abc_class", "value_moved")),
     Group("demand_not_read", 14, HOLD, _demand_not_read, ("demand_read", "demand_read_hours", "demand_read_min_days")),
     Group("reason_not_matched", 15, HOLD, _reason_not_matched,
-          ("reason_blank", "reason_too_long", "unmatched_reason_numbers")),
+          ("reason_blank", "reason_too_long", "unmatched_reason_numbers", "reason_has_no_number")),
     Group("outside_document_read", 16, HOLD, _outside_document_read, ("outside_documents", "outside_hold_hours")),
+    Group("run_cut_total", 17, HOLD, _run_cut_total,
+          ("value_moved", "run_cut_value_before", "run_cut_value_with_this"), ("run_cut_value",)),
+    Group("changed_recently", 18, HOLD, _changed_recently, ("days_since_last_change", "min_days_between_changes")),
     NO_GROUP,
     Group("raise_to_floor", 10, AUTO, _raise_to_floor, ("new_value", "floor")),
     Group("demand_moved_same_way", 11, AUTO, _demand_moved_same_way,

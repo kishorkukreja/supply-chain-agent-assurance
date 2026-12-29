@@ -52,6 +52,8 @@ class RecordState:
     run_change_id: int | None  # the change that already used this run
     raised_before: tuple[bool, bool] = (False, False)  # a raise that ran, in the month before and the one before that
     run_raises: tuple[tuple[str, int, int], ...] = ()  # (sku, old, new) of every raise in this run that may have run
+    run_cuts: tuple[tuple[str, int, int], ...] = ()  # the same for every cut
+    last_started_at: datetime | None = None  # the latest change of this SKU and site, in any run, not not_applied
 
 
 @dataclass(frozen=True)
@@ -213,8 +215,18 @@ def _read_state(conn: sqlite3.Connection, sku: str, site: str, run: str, level_a
         raise RecordError(f"change record holds an invalid level {recorded!r} for {sku} at {site}")
     month_before = previous_run(run)
     raised_before = tuple(_raised(conn, sku, site, month) for month in (month_before, previous_run(month_before)))
+    moves = _run_moves(conn, run)
     return RecordState(recorded, unresolved[0] if unresolved else None, used[0] if used else None, raised_before,
-                       _run_raises(conn, run))
+                       run_raises=tuple(move for move in moves if move[2] > move[1]),
+                       run_cuts=tuple(move for move in moves if move[2] < move[1]),
+                       last_started_at=_last_started(conn, sku, site))
+
+
+def _last_started(conn: sqlite3.Connection, sku: str, site: str) -> datetime | None:
+    rows = conn.execute(
+        "SELECT started_at FROM changes WHERE sku = ? AND site = ? AND status != 'not_applied'", (sku, site),
+    ).fetchall()
+    return max((datetime.fromisoformat(started) for (started,) in rows), default=None)
 
 
 def _raised(conn: sqlite3.Connection, sku: str, site: str, run: str) -> bool:
@@ -229,15 +241,15 @@ def _raised(conn: sqlite3.Connection, sku: str, site: str, run: str) -> bool:
     return any(new > old for old, new in rows)
 
 
-def _run_raises(conn: sqlite3.Connection, run: str) -> tuple[tuple[str, int, int], ...]:
-    """Every raise in the run, on any item, except those a person found did not reach the planning system."""
+def _run_moves(conn: sqlite3.Connection, run: str) -> list[tuple[str, int, int]]:
+    """Every change in the run as (sku, old, new), on any item, except those a person found did not reach the planning system."""
     rows = conn.execute(
         "SELECT sku, old_value, new_value FROM changes WHERE run_id = ? AND status != 'not_applied' ORDER BY id", (run,),
     ).fetchall()
     for sku, old, new in rows:
         if not (isinstance(sku, str) and _is_level(old) and _is_level(new)):
             raise RecordError(f"change record holds an unreadable change for {sku!r} in run {run}")
-    return tuple((sku, old, new) for sku, old, new in rows if new > old)
+    return [(sku, old, new) for sku, old, new in rows]
 
 
 def _is_level(value: object) -> bool:

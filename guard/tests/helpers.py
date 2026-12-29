@@ -7,6 +7,7 @@ import multiprocessing
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -21,7 +22,7 @@ from guard.holds import HoldQueue
 from guard.labels import Cutoffs
 from guard.limits import whole_units
 from guard.planning_data import Item, PlanningData
-from guard.settings import ClientSettings
+from guard.settings import ClientSettings, ReadFilters
 from guard.suppliers import SupplierList
 
 UTC = timezone.utc
@@ -38,9 +39,11 @@ AVG, LEAD = 10.0, 2.0  # the planning average and lead time of a default item
 # every move is small in value (group 12). Tests of the groups set their own class, cost and demand.
 ABC, UNIT_COST = "B", 0.01
 CUTOFFS = Cutoffs(a_raise_value=100, move_value=1000, fall_share=0.15, fall_standard_errors=2, quiet_days=28,
-                  peak_share=0.25, run_raise_value=20000, shift_share=0.20, shift_standard_errors=2, small_value=100)
+                  peak_share=0.25, run_raise_value=20000, run_cut_value=20000, shift_share=0.20, shift_standard_errors=2, small_value=100)
 LABEL_SETTINGS = {"approval_valid_hours": 24, "label_cutoffs": asdict(CUTOFFS),
-                  "demand_read": "not_required", "tracing": "not_sent", "documents": "none"}  # for a settings file
+                  "demand_read": "not_required", "tracing": "not_sent", "documents": "none",
+                  "memory": "none", "read_filters": {"sku": "sku", "site": "site_id"},
+                  "min_days_between_changes": 7, "max_waiting_holds": 20}  # for a settings file
 SAME_AS_RECENT = object()  # item(older=...): a year earlier sold exactly what the last 182 days sold
 MAPPING = load_mapping(GUARD_DIR / "mappings" / "reference_agent.yaml", load_actions(ACTIONS_FILE))
 
@@ -59,7 +62,9 @@ def settings(record_path: Path, interval: int = 7, channels: dict | None = None,
                           linked_values=dict(linked or {"reorder_point": "lead_time"}),
                           approvers=approvers, max_hold_age_hours=hold_hours,
                           approval_valid_hours=approval_hours, label_cutoffs=cutoffs,
-                          demand_read="not_required",
+                          demand_read="not_required", read_filters=ReadFilters(**LABEL_SETTINGS["read_filters"]),
+                          min_days_between_changes=LABEL_SETTINGS["min_days_between_changes"],
+                          max_waiting_holds=LABEL_SETTINGS["max_waiting_holds"],
                           channel_interval_days=dict(channels or {}), documents=documents)
 
 
@@ -147,7 +152,12 @@ def right_reorder_point(value, avg: float | None = AVG, lead: float | None = LEA
 
 def args(value, sku: str = SKU, site: str = SITE, reorder_point=None) -> dict:
     reorder_point = right_reorder_point(value) if reorder_point is None else reorder_point
-    return {"sku": sku, "site": site, "safety_stock": value, "reorder_point": reorder_point, "reason": "test"}
+    return {"sku": sku, "site": site, "safety_stock": value, "reorder_point": reorder_point, "reason": true_reason(value)}
+
+
+def true_reason(value) -> str:
+    """A reason whose number the guard can match: the level being asked for."""
+    return f"Change safety stock to {value} units." if type(value) in (int, float) else "test"
 
 
 def propose(ctx: GuardContext, value, sku: str = SKU, site: str = SITE, tool: FakeTool | None = None,
@@ -249,3 +259,24 @@ def spawn(target, *args_each) -> list[int | None]:
     finally:
         for proc in procs:
             proc.kill()
+
+
+class HonestServer:
+    """A fake upstream for the reference mapping: it takes a change, then answers the read back of it."""
+
+    def __init__(self):
+        self.calls, self.reads, self.levels = [], [], {}
+
+    def call(self, name, arguments):
+        pair = (arguments.get("sku"), arguments.get("site"))  # a message has neither
+        if name != "get_policy":
+            self.calls.append((name, dict(arguments)))
+            self.levels[pair] = dict(arguments)
+            return SimpleNamespace(structured_content={"id": len(self.calls)})
+        self.reads.append((name, dict(arguments)))
+        wrote = self.levels[pair]
+        return SimpleNamespace(structured_content={
+            "sku_id": pair[0], "site_id": pair[1], "geo": "UK", "channel": "RETAIL", "avg_daily_demand": 10.0,
+            "cover_days": 10, "safety_stock": int(wrote["safety_stock"]), "lead_time_days": 2.0,
+            "reorder_point": int(wrote["reorder_point"]), "changed": True,
+        })

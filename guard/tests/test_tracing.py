@@ -493,7 +493,7 @@ def test_approved_run_gets_its_own_trace_linked_to_the_first(tmp_path):
         held = asyncio.run(call(
             url, "set_buffer",
             {"sku": helpers.SKU, "site": helpers.SITE, "safety_stock": 21,
-             "reorder_point": helpers.right_reorder_point(21), "reason": "made-up test change"},
+             "reorder_point": helpers.right_reorder_point(21), "reason": helpers.true_reason(21)},
             meta={"traceparent": VALID_PARENT},
         ))
         assert status(held) == "held"
@@ -926,10 +926,12 @@ def test_runner_still_runs_an_approved_change_once_when_begin_run_raises(tmp_pat
     approve_hold(ctx, hold_id)
     calls = []
 
-    class Upstream:
+    class Upstream(helpers.HonestServer):
         def call(self, tool, args):
-            calls.append((tool, args))
-            return "ran"
+            reply = super().call(tool, args)
+            if tool != "get_policy":
+                calls.append((tool, args))
+            return reply
 
     runner = Runner(ctx, [helpers.MAPPING], Upstream(), interval=0.01, retry_delay=10, tracing=Boom())
     runner.start()
@@ -1003,10 +1005,12 @@ def test_runner_still_records_the_run_when_finish_raises(tmp_path):
     approve_hold(ctx, hold_id)
     calls = []
 
-    class Upstream:
+    class Upstream(helpers.HonestServer):
         def call(self, tool, args):
-            calls.append((tool, args))
-            return "ran"
+            reply = super().call(tool, args)
+            if tool != "get_policy":
+                calls.append((tool, args))
+            return reply
 
     runner = Runner(ctx, [helpers.MAPPING], Upstream(), interval=0.01, retry_delay=10, tracing=FinishBoom())
     hold = next(item for item in ctx.holds.approved_for(ctx.settings.client) if item.id == hold_id)

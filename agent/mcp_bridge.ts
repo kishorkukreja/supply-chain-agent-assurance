@@ -1,6 +1,7 @@
 import type { Context } from "@earendil-works/chord/context";
 import type { JsonObject } from "@earendil-works/pi-ai";
-import { defineDoc, defineTool } from "@earendil-works/pi-durable";
+import { ROOT_CONVERSATION_ID, defineDoc, defineTool } from "@earendil-works/pi-durable";
+import type { ToolExecutionApi } from "@earendil-works/pi-durable";
 import type { Tx } from "@earendil-works/pi-durable";
 import type { ConversationId } from "@earendil-works/pi-durable";
 import type { ToolRegistration } from "@earendil-works/pi-durable";
@@ -23,18 +24,24 @@ import {
   argumentChecker,
   checkReadReply,
   hasReplySchema,
+  itemProblems,
   proposalProblems,
-  proposalReplyFits,
+  writeReplyFits,
 } from "./checks.ts";
 import type { CheckSettings } from "./checks.ts";
 import { pause } from "./run_control.ts";
+import { ORCHESTRATOR } from "./roles.ts";
+import type { Role, SubagentRole } from "./roles.ts";
 import type { RunControl } from "./run_control.ts";
-import { redactSecrets } from "./sarvam.ts";
 import type { TraceSession } from "./tracing.ts";
+import { sha256 } from "./versions.ts";
 import type { Versions } from "./versions.ts";
 
 export const GUARD_STATUS_META = "supply-chain-guard/status";
 export const GUARD_HOLD_ID_META = "supply-chain-guard/hold_id";
+export const READ_NOTES = "read_memory";
+/** Writes a note. It is not a proposal, and never a safe replay, whatever the guard's annotation says. */
+export const SAVE_NOTE = "save_memory";
 
 export type ProposalStatus =
   | "started"
@@ -54,17 +61,43 @@ export type ReviewState = {
   // Saved when the review starts, because Pi keeps the first run's instructions on a resume.
   startedAt?: number;
   versions?: Versions;
+  /** The request the review was started with. */
+  request?: string;
   // Set when the agent ends the review itself. A resume does not go on.
   ended?: { status: EndStatus; message: string };
+  // Each role's instructions, saved with the versions so that a sub-agent started after a restart gets the same ones.
+  prompts?: Record<Role, string>;
+  // The sub-agent conversations of this review, oldest first.
+  subagents?: Array<{ role: SubagentRole; conversationId: ConversationId }>;
+  // The documents the guard returned to this team, as the code saw them read.
+  documentsRead?: Array<{ id: string; role: Role }>;
+  // Every draft change that went to the verifier, oldest first.
+  drafts?: Draft[];
+  // A hash of every note this review sent to be saved, and did not hear a refusal for.
+  notes?: string[];
+};
+
+/** The arguments of a proposal. */
+export type DraftValues = { [name: string]: string | number | boolean | null };
+
+export type Draft = {
+  values: DraftValues;
+  /** null while the verifier has not answered. */
+  verdict: "pass" | "object" | "failed" | null;
+  problems: string[];
+  unverified_claims: string[];
 };
 
 export type EndStatus =
   | "agent_check_failed"
+  | "turn_limit"
   | "stopped"
   | "time_limit"
   | "cost_limit"
   | "daily_cost_limit"
-  | "broken_tool_calls";
+  | "broken_tool_calls"
+  | "verifier_objected"
+  | "verifier_failed";
 
 export const ReviewDoc = defineDoc<ReviewState>({
   kind: "quillmere.review",
@@ -84,13 +117,13 @@ export const ReviewDoc = defineDoc<ReviewState>({
 });
 
 /** Records why the review ends. The first reason stays. */
-export async function markEnded(
-  tx: Tx,
-  conversationId: ConversationId,
-  status: EndStatus,
-  message: string,
-): Promise<string> {
-  const doc = await tx.doc(ReviewDoc, conversationId);
+export async function markEnded(tx: Tx, status: EndStatus, message: string): Promise<string> {
+  // The review's record is the root conversation's, also when a sub-agent is the one that ends it.
+  const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
+  // A verifier status says that nothing was sent, so a claimed proposal never gets one.
+  if (doc.proposalStarted && (status === "verifier_objected" || status === "verifier_failed")) {
+    return message;
+  }
   doc.ended ??= { status, message };
   return doc.ended.message;
 }
@@ -109,8 +142,9 @@ function gotNoAnswer(err: unknown): boolean {
 }
 
 export type GuardConnection = {
-  client: McpClient;
   tools: McpTool[];
+  /** A call with this connection's token. The token itself is not readable from here. */
+  callTool: McpClient["callTool"];
   close: () => Promise<void>;
 };
 
@@ -196,8 +230,8 @@ export async function connectGuard(
     await client.connect(transport);
     const tools = await client.listTools({ timeoutMs });
     return {
-      client,
       tools,
+      callTool: client.callTool.bind(client),
       close: async () => {
         try {
           await client.close();
@@ -287,17 +321,11 @@ function parseProposalReply(result: CallToolResult): {
   };
 }
 
-function redactResultSecrets(
-  result: CallToolResult,
-  token: string,
-  apiKey: string | undefined,
-): CallToolResult {
+function redactResultSecrets(result: CallToolResult, redact: (text: string) => string): CallToolResult {
   return {
     ...result,
     content: result.content.map((block) =>
-      block.type === "text"
-        ? { ...block, text: redactSecrets(block.text, token, apiKey) }
-        : block
+      block.type === "text" ? { ...block, text: redact(block.text) } : block
     ),
   };
 }
@@ -307,19 +335,30 @@ function toJsonParameters(schema: Record<string, unknown>): JsonObject {
 }
 
 export type GuardToolOptions = {
+  role: Role;
   connection: GuardConnection;
+  /** The guard tools this role is offered. */
+  tools: McpTool[];
   timeoutMs: number;
-  token: string;
-  apiKey: string | undefined;
+  /** Replaces every token and key in a text. */
+  redact: (text: string) => string;
   tracing: TraceSession | null;
   checks: CheckSettings;
   review: { sku: string; site: string };
   control: RunControl;
   readRetries: number;
   timeoutMinutes: number;
+  /** The most notes one review may save. */
+  maxNotes: number;
+  /** Judges a draft change before it is sent: null lets it go, else what the caller is told. */
+  verify?: (
+    draft: Record<string, unknown>,
+    api: ToolExecutionApi,
+    context: Context,
+  ) => Promise<ReturnType<typeof refusal> | null>;
 };
 
-function refusal(text: string, terminate = false) {
+export function refusal(text: string, terminate = false) {
   return {
     isError: true,
     output: [{ type: "text" as const, text }],
@@ -327,11 +366,95 @@ function refusal(text: string, terminate = false) {
   };
 }
 
+/** Ends the review if a stop or the time limit is due, and says why. */
+export async function endIfDue(
+  api: ToolExecutionApi,
+  control: RunControl,
+  timeoutMinutes: number,
+  context: Context,
+): Promise<string | null> {
+  const cause = control.cause();
+  if (cause === null) {
+    return null;
+  }
+  return api.commit((tx) => markEnded(tx, cause, stopOrTimeMessage(cause, timeoutMinutes)), context);
+}
+
+type ToolCall = {
+  options: GuardToolOptions;
+  args: Record<string, unknown>;
+  api: ToolExecutionApi;
+  context: Context;
+};
+
+/** Sends one note to the guard, once. It is counted before it is sent, so a rerun never sends it again. */
+async function saveNote({ options, args, api, context }: ToolCall) {
+  const { connection, timeoutMs, redact, tracing, checks, review, control, role, maxNotes } = options;
+  if (role !== ORCHESTRATOR) {
+    return refusal(`Refused: ${role} only reads, so nothing was sent.`);
+  }
+  if ((await api.snapshot(ReviewDoc, ROOT_CONVERSATION_ID, context))?.proposalStarted) {
+    return refusal("Review stopped after a proposal was started.", true);
+  }
+  const problems = checks.enabled ? itemProblems(args, review) : [];
+  if (problems.length > 0) {
+    return refusal(`The agent's own check refused the note, so nothing was sent: ${problems.join("; ")}.`);
+  }
+  const note = sha256(JSON.stringify([args.sku, args.site, args.kind, args.text]));
+  const refused = await api.commit(async (tx) => {
+    const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
+    const notes = doc.notes ?? [];
+    if (notes.includes(note)) {
+      return "This note was already sent to be saved. Never send it again.";
+    }
+    if (notes.length >= maxNotes) {
+      return `No more notes may be saved in this review: ${maxNotes} is the limit.`;
+    }
+    doc.notes = [...notes, note];
+    return null;
+  }, context);
+  if (refused !== null) {
+    return refusal(refused);
+  }
+
+  const span = tracing?.startTool(SAVE_NOTE, args, role, api.callId) ?? null;
+  const unsure = "The note may not have been saved. Do not send it again.";
+  let status: string | null = null;
+  let text: string;
+  try {
+    const signal = AbortSignal.any([control.signal, ...(context.abortSignal ? [context.abortSignal] : [])]);
+    const result = redactResultSecrets(await connection.callTool(SAVE_NOTE, args, { timeoutMs, signal }), redact);
+    const raw = result._meta?.[GUARD_STATUS_META];
+    status = typeof raw === "string" ? raw : null;
+    const body = textFromResult(result);
+    const saved = status === "allowed" && (!checks.enabled || writeReplyFits(SAVE_NOTE, body));
+    text = saved ? body : status === "blocked" ? body || "Blocked. Nothing was done." : unsure;
+    tracing?.finishTool(span, text, status, null);
+    if (saved) {
+      return { isError: false, output: [{ type: "text" as const, text }] };
+    }
+  } catch (err) {
+    const detail = redact(err instanceof Error ? err.message : String(err));
+    text = unsure;
+    tracing?.finishTool(span, text, status, null, detail);
+  }
+  if (status === "blocked") {
+    // Nothing was done, so it does not count towards the limit.
+    await api.commit(async (tx) => {
+      const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
+      doc.notes = (doc.notes ?? []).filter((one) => one !== note);
+      return undefined;
+    }, context);
+  }
+  return refusal(text);
+}
+
 export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
-  const { connection, timeoutMs, token, apiKey, tracing, checks, review, control } = options;
+  const { role, connection, timeoutMs, redact, tracing, checks, review, control } = options;
   const { readRetries, timeoutMinutes } = options;
-  return connection.tools.map((mcpTool) => {
-    const readOnly = isReadOnlyTool(mcpTool);
+  return options.tools.map((mcpTool) => {
+    const saves = mcpTool.name === SAVE_NOTE;
+    const readOnly = !saves && isReadOnlyTool(mcpTool);
     const parameters = toJsonParameters(mcpTool.inputSchema);
     const argumentProblems = argumentChecker(parameters);
     return defineTool({
@@ -357,21 +480,11 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
       execute: async (args, api, context: Context) => {
         const callArgs = (args ?? {}) as Record<string, unknown>;
 
-        const current = await api.snapshot(ReviewDoc, api.conversationId, context);
+        const current = await api.snapshot(ReviewDoc, ROOT_CONVERSATION_ID, context);
         if (current?.ended) {
           return refusal(current.ended.message, true);
         }
-        const endIfDue = async () => {
-          const cause = control.cause();
-          if (cause === null) {
-            return null;
-          }
-          return api.commit(
-            (tx) => markEnded(tx, api.conversationId, cause, stopOrTimeMessage(cause, timeoutMinutes)),
-            context,
-          );
-        };
-        const due = await endIfDue();
+        const due = await endIfDue(api, control, timeoutMinutes, context);
         if (due !== null) {
           return refusal(due, true);
         }
@@ -379,13 +492,23 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           return refusal(`Refused: ${mcpTool.name} has no reply schema, so nothing was sent.`);
         }
 
+        if (saves) {
+          return saveNote({ options, args: callArgs, api, context });
+        }
+
         if (readOnly) {
           if (current?.proposalStarted) {
             return refusal("Review stopped after a proposal was started.", true);
           }
+          if (checks.enabled && mcpTool.name === READ_NOTES) {
+            const problems = itemProblems(callArgs, review);
+            if (problems.length > 0) {
+              return refusal(`The agent's own check refused the read, so nothing was sent: ${problems.join("; ")}.`);
+            }
+          }
 
           let result: CallToolResult;
-          const toolSpan = tracing?.startTool(mcpTool.name, callArgs, api.callId) ?? null;
+          const toolSpan = tracing?.startTool(mcpTool.name, callArgs, role, api.callId) ?? null;
           const signal = AbortSignal.any([
             control.signal,
             ...(context.abortSignal ? [context.abortSignal] : []),
@@ -394,7 +517,7 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
             let rawResult: CallToolResult;
             for (let retry = 0;; retry += 1) {
               try {
-                rawResult = await connection.client.callTool(mcpTool.name, callArgs, { timeoutMs, signal });
+                rawResult = await connection.callTool(mcpTool.name, callArgs, { timeoutMs, signal });
                 break;
               } catch (err) {
                 if (retry >= readRetries || signal.aborted || !gotNoAnswer(err)) {
@@ -403,9 +526,9 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
                 await pause(500 * (retry + 1), signal);
               }
             }
-            result = redactResultSecrets(rawResult, token, apiKey);
+            result = redactResultSecrets(rawResult, redact);
           } catch (err) {
-            const detail = redactSecrets(err instanceof Error ? err.message : String(err), token, apiKey);
+            const detail = redact(err instanceof Error ? err.message : String(err));
             tracing?.finishTool(toolSpan, `Read failed: ${detail}`, null, null, detail);
             return {
               isError: true,
@@ -440,6 +563,18 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
             };
           }
 
+          if (mcpTool.name === "read_document") {
+            const id = String(callArgs.id);
+            await api.commit(async (tx) => {
+              const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
+              const read = doc.documentsRead ?? [];
+              if (!read.some((one) => one.id === id && one.role === role)) {
+                doc.documentsRead = [...read, { id, role }];
+              }
+              return undefined;
+            }, context);
+          }
+
           let content = toLlmContent(result);
           if (checks.enabled) {
             const reply = checkReadReply(mcpTool.name, result.content, checks.maxDocumentChars);
@@ -457,22 +592,40 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           };
         }
 
+        if (role !== ORCHESTRATOR) {
+          return refusal(`Refused: ${role} only reads, so nothing was sent.`);
+        }
+
         // A proposal that fails the agent's own check ends the review before it is claimed or sent.
         if (checks.enabled && !current?.proposalStarted) {
           const problems = proposalProblems(callArgs, review);
           if (problems.length > 0) {
             const message = `The agent's own check refused the proposal, so nothing was sent: ${problems.join("; ")}.`;
-            await api.commit((tx) => markEnded(tx, api.conversationId, "agent_check_failed", message), context);
+            await api.commit((tx) => markEnded(tx, "agent_check_failed", message), context);
             return refusal(message, true);
+          }
+        }
+
+        if (options.verify && !current?.proposalStarted) {
+          const stopped = await options.verify(callArgs, api, context);
+          if (stopped !== null) {
+            return stopped;
+          }
+          const late = await endIfDue(api, control, timeoutMinutes, context);
+          if (late !== null) {
+            return refusal(late, true);
           }
         }
 
         // Non-read-only tool: enforce at most one proposal per review from the saved conversation.
         // The proposal counts as soon as it is started, committed before sending anything to the guard.
         const claim = await api.commit(async (tx) => {
-          const doc = await tx.doc(ReviewDoc, api.conversationId);
+          const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
           if (doc.proposalStarted) {
             return { alreadyStarted: true as const, status: doc.proposalStatus };
+          }
+          if (doc.ended) {
+            return { ended: doc.ended.message };
           }
           doc.proposalStarted = true;
           doc.proposalTool = mcpTool.name;
@@ -483,6 +636,9 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           return { alreadyStarted: false as const };
         }, context);
 
+        if ("ended" in claim) {
+          return refusal(claim.ended!, true);
+        }
         if (claim.alreadyStarted) {
           return {
             isError: true,
@@ -496,20 +652,20 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
 
         let outcome: ReturnType<typeof parseProposalReply>;
         let toolOutputText: string;
-        const toolSpan = tracing?.startTool(mcpTool.name, callArgs, api.callId) ?? null;
+        const toolSpan = tracing?.startTool(mcpTool.name, callArgs, role, api.callId) ?? null;
         try {
           // Not cut by the time limit: the reply is awaited, and toolTimeoutMs bounds the wait.
-          const rawResult = await connection.client.callTool(mcpTool.name, callArgs, {
+          const rawResult = await connection.callTool(mcpTool.name, callArgs, {
             timeoutMs,
             signal: AbortSignal.any([
               control.stopSignal,
               ...(context.abortSignal ? [context.abortSignal] : []),
             ]),
           });
-          const result = redactResultSecrets(rawResult, token, apiKey);
+          const result = redactResultSecrets(rawResult, redact);
           outcome = parseProposalReply(result);
           const body = textFromResult(result);
-          if (checks.enabled && outcome.status === "allowed" && !proposalReplyFits(mcpTool.name, body)) {
+          if (checks.enabled && outcome.status === "allowed" && !writeReplyFits(mcpTool.name, body)) {
             outcome = {
               status: "outcome_unknown",
               holdId: null,
@@ -520,7 +676,7 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           toolOutputText = body || outcome.message;
           tracing?.finishTool(toolSpan, toolOutputText, outcome.status, outcome.holdId);
         } catch (err) {
-          const detail = redactSecrets(err instanceof Error ? err.message : String(err), token, apiKey);
+          const detail = redact(err instanceof Error ? err.message : String(err));
           outcome = {
             status: "outcome_unknown",
             holdId: null,
@@ -532,7 +688,7 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
         }
 
         await api.commit(async (tx) => {
-          const doc = await tx.doc(ReviewDoc, api.conversationId);
+          const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
           doc.proposalStatus = outcome.status;
           doc.holdId = outcome.holdId;
           doc.guardReason = outcome.reason;
@@ -540,7 +696,7 @@ export function buildGuardTools(options: GuardToolOptions): ToolRegistration[] {
           return undefined;
         }, context);
         // The time ran out, or a stop came, while the change was on its way.
-        await endIfDue();
+        await endIfDue(api, control, timeoutMinutes, context);
 
         return {
           isError: outcome.status !== "allowed",

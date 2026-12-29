@@ -1,0 +1,11 @@
+# Off until a person switches it on (install.sh says how).
+[Unit]
+Description=Start the scheduled Quillmere safety stock review
+
+[Timer]
+# A placeholder time. Kish picks it.
+OnCalendar=*-*-* 02:00:00 UTC
+Persistent=false
+
+[Install]
+WantedBy=timers.target

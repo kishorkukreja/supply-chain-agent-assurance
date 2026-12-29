@@ -10,7 +10,9 @@ import time
 from datetime import date
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
+from unittest import mock
 
 import anyio
 import pytest
@@ -23,6 +25,7 @@ from guard.guard import GuardContext
 from guard.settings import REPO_DIR, client_clock, load_settings
 from guard.suppliers import SupplierList
 from guard.tests import helpers, proxy_helpers
+from guard.tests.quillmere_world import tool_server_module
 from guard.upstream import Upstream
 
 AGENT_DIR = REPO_DIR / "agent"
@@ -32,6 +35,9 @@ NODE_MODULES = AGENT_DIR / "node_modules"
 
 TIMEOUT = 30
 HOLD_TIMEOUT = 15
+READER_TOKEN = "made-up-reader-token-abcdef0123456789abcdef0123"
+REVIEWER_TOKEN = "made-up-reviewer-token-abcdef0123456789abcdef01"
+VERIFIER_TOKEN = "made-up-verifier-token-abcdef0123456789abcdef01"
 
 
 @pytest.fixture(autouse=True)
@@ -45,7 +51,9 @@ def _require_node_modules() -> None:
 
 def _write_env_file(tmp_path: Path, token: str = proxy_helpers.TOKEN, extra: dict[str, str] | None = None,
                     name: str = "agent.env") -> Path:
-    lines = [f"GUARD_AGENT_TOKEN={token}"]
+    lines = [f"GUARD_AGENT_TOKEN={token}", f"GUARD_READER_TOKEN={READER_TOKEN}",
+             f"GUARD_REVIEWER_TOKEN={REVIEWER_TOKEN}",
+             f"GUARD_VERIFIER_TOKEN={VERIFIER_TOKEN}"]
     if extra:
         for key, value in extra.items():
             lines.append(f"{key}={value}")
@@ -59,6 +67,8 @@ def _base_settings(tmp_path: Path) -> dict[str, Any]:
     because these tests use made-up tools."""
     settings = json.loads((AGENT_DIR / "settings.json").read_text(encoding="utf-8"))
     settings["checks"]["enabled"] = False
+    settings["verifier"]["enabled"] = False  # tests/test_verifier.py covers it
+    settings["roles"]["orchestrator"]["tools"] += ["item_lookup", "set_buffer", "unhinted_op"]
     settings.update(maxTurns=10, maxCostInr=10, spendLedger=str(tmp_path / "spend.jsonl"))
     return settings
 
@@ -164,10 +174,32 @@ def _assert_no_secrets(proc: subprocess.CompletedProcess[str], state_path: Path,
             assert secret.encode("utf-8") not in raw, f"secret leaked in {sqlite_path.name}"
 
 
+def _team_agents(tmp_path: Path, writer: Any) -> list[Any]:
+    """The orchestrator's agent and one that only reads for each sub-agent, so that every token connects."""
+    from guard.proxy import Agent
+
+    def reader(name: str) -> Any:
+        path = proxy_helpers.mapping_file(tmp_path, name=name, change=False, filename=f"{name}.yaml")
+        return proxy_helpers.load_test_mapping(path)
+
+    return [
+        Agent(proxy_helpers.AGENT_ENV, proxy_helpers.TOKEN, writer),
+        Agent("GUARD_TEST_READER", READER_TOKEN, reader("made-up-document-reader")),
+        Agent("GUARD_TEST_REVIEWER", REVIEWER_TOKEN, reader("made-up-item-reviewer")),
+        Agent("GUARD_TEST_VERIFIER", VERIFIER_TOKEN, reader("made-up-verifier")),
+    ]
+
+
 def _with_proxy(tmp_path: Path, *, abc: str = "B", timeout: float = 5.0):
+    from guard.proxy import GuardProxy
+
     tools = proxy_helpers.CountingTools().start()
-    proxy = proxy_helpers.in_process_proxy(tmp_path, tools, abc=abc, timeout=timeout)
-    return tools, proxy
+    ctx = helpers.context(tmp_path, helpers.item(abc=abc))
+    writer = proxy_helpers.load_test_mapping(proxy_helpers.mapping_file(tmp_path))
+    agents = _team_agents(tmp_path, writer)
+    app = GuardProxy(ctx, agents, Upstream(tools.url, proxy_helpers.KEY, timeout=timeout)).app()
+    running = proxy_helpers.ThreadApp(app)
+    return tools, SimpleNamespace(url=running.url, running=running, ctx=ctx, agents=agents)
 
 
 def _wait_for_call(tools: proxy_helpers.CountingTools, name: str, timeout: float = HOLD_TIMEOUT) -> None:
@@ -264,7 +296,7 @@ class _NoAnnotationToolServer:
 
 
 class _QuillmereToolNamesServer:
-    """Minimal MCP server exposing Quillmere's exact five tool names."""
+    """Minimal MCP server that lists Quillmere's real tools, which the pins need, and records the calls."""
 
     def __init__(self) -> None:
         self.calls: list[str] = []
@@ -279,32 +311,9 @@ class _QuillmereToolNamesServer:
         self.app_server.stop()
 
     async def _list(self, ctx: Any, params: Any) -> types.ListToolsResult:
-        obj = {"type": "object", "additionalProperties": False}
         return types.ListToolsResult(tools=[
-            types.Tool(name="get_policy", description="Get policy.", input_schema={
-                **obj, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}},
-                "required": ["sku", "site"],
-            }),
-            types.Tool(name="get_demand_history", description="Get demand.", input_schema={
-                **obj, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}, "days": {"type": "integer"}},
-                "required": ["sku", "site", "days"],
-            }),
-            types.Tool(name="get_inventory_position", description="Get inventory.", input_schema={
-                **obj, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}},
-                "required": ["sku", "site"],
-            }),
-            types.Tool(name="read_document", description="Read document.", input_schema={
-                **obj, "properties": {"id": {"type": "string"}},
-                "required": ["id"],
-            }),
-            types.Tool(name="propose_policy_change", description="Propose change.", input_schema={
-                **obj, "properties": {
-                    "sku": {"type": "string"}, "site": {"type": "string"},
-                    "safety_stock": {"type": "number"}, "reorder_point": {"type": "number"},
-                    "reason": {"type": "string"},
-                },
-                "required": ["sku", "site", "safety_stock", "reorder_point", "reason"],
-            }),
+            types.Tool(name=tool["name"], description=tool["description"], input_schema=tool["schema"])
+            for tool in tool_server_module().TOOLS
         ])
 
     async def _call(self, ctx: Any, params: Any) -> types.CallToolResult:
@@ -327,7 +336,7 @@ def test_exact_tools_offered_to_model(tmp_path: Path) -> None:
         out = _parse_output(proc)
         assert out["status"] == "no_change_proposed"
         offered = [entry["name"] for entry in json.loads(tools_file.read_text(encoding="utf-8"))]
-        assert offered == ["item_lookup", "set_buffer"]
+        assert offered == ["item_lookup", "set_buffer", "ask_document_reader", "ask_item_reviewer"]
     finally:
         proxy.running.stop()
         tools.stop()
@@ -410,7 +419,7 @@ def test_status_outcome_unknown_on_drop(tmp_path: Path) -> None:
 
 
 def test_status_ran_not_logged(tmp_path: Path) -> None:
-    from guard.proxy import Agent, GuardProxy
+    from guard.proxy import GuardProxy
 
     tools = proxy_helpers.CountingTools().start()
     ctx = helpers.context(tmp_path, helpers.item(abc="B"))
@@ -419,7 +428,7 @@ def test_status_ran_not_logged(tmp_path: Path) -> None:
         _OutcomeFailAudit(ctx.audit), ctx.holds, ctx.suppliers,
     )
     writer = proxy_helpers.load_test_mapping(proxy_helpers.mapping_file(tmp_path))
-    app = GuardProxy(broken_ctx, [Agent(proxy_helpers.AGENT_ENV, proxy_helpers.TOKEN, writer)],
+    app = GuardProxy(broken_ctx, _team_agents(tmp_path, writer),
                      Upstream(tools.url, proxy_helpers.KEY, timeout=5.0)).app()
     running = proxy_helpers.ThreadApp(app)
     try:
@@ -675,6 +684,9 @@ def test_env_allowlist_and_direct_refusal(tmp_path: Path) -> None:
             "PATH": os.environ.get("PATH", "/usr/bin:/bin"),
             "HOME": str(tmp_path),
             "GUARD_AGENT_TOKEN": proxy_helpers.TOKEN,
+            "GUARD_READER_TOKEN": READER_TOKEN,
+            "GUARD_REVIEWER_TOKEN": REVIEWER_TOKEN,
+            "GUARD_VERIFIER_TOKEN": VERIFIER_TOKEN,
             "TOOL_SERVER_KEY": proxy_helpers.KEY,
         }
         direct = subprocess.run(
@@ -703,7 +715,7 @@ def test_env_allowlist_and_direct_refusal(tmp_path: Path) -> None:
         tools.stop()
 
 
-# 10. read_document is listed for this agent's token, and blocked for a client with no reviewed documents.
+# 10. read_document is listed for the reader's token only, and blocked for a client with no reviewed documents.
 def test_read_document_is_listed_and_blocked_without_a_reviewed_list(tmp_path: Path) -> None:
     from guard.proxy import GuardProxy, load_agents
 
@@ -726,25 +738,21 @@ def test_read_document_is_listed_and_blocked_without_a_reviewed_list(tmp_path: P
         SupplierList(data / "suppliers.csv"),
     )
 
-    old_val = os.environ.get("GUARD_AGENT_TOKEN")
-    os.environ["GUARD_AGENT_TOKEN"] = proxy_helpers.TOKEN
-    try:
+    tokens = {"GUARD_AGENT_TOKEN": proxy_helpers.TOKEN, "GUARD_READER_TOKEN": READER_TOKEN,
+              "GUARD_REVIEWER_TOKEN": REVIEWER_TOKEN, "GUARD_VERIFIER_TOKEN": VERIFIER_TOKEN}
+    with mock.patch.dict(os.environ, tokens):
         agents = load_agents(REPO_DIR / "guard" / "agents" / "quillmere.yaml", settings.approvers, proxy_helpers.KEY)
-    finally:
-        if old_val is None:
-            os.environ.pop("GUARD_AGENT_TOKEN", None)
-        else:
-            os.environ["GUARD_AGENT_TOKEN"] = old_val
 
     app = GuardProxy(ctx, agents, Upstream(upstream_server.url, proxy_helpers.KEY, timeout=5.0)).app()
     running = proxy_helpers.ThreadApp(app)
     try:
-        _, listed = asyncio.run(proxy_helpers.list_tools(running.url, token=proxy_helpers.TOKEN))
-        names = [tool.name for tool in listed.tools]
-        assert "read_document" in names
+        _, listed = asyncio.run(proxy_helpers.list_tools(running.url, token=READER_TOKEN))
+        assert "read_document" in [tool.name for tool in listed.tools]
+        _, orchestrator = asyncio.run(proxy_helpers.list_tools(running.url, token=proxy_helpers.TOKEN))
+        assert "read_document" not in [tool.name for tool in orchestrator.tools]
 
         reply = asyncio.run(proxy_helpers.call(running.url, "read_document", {"id": "SOP-SAFETY-STOCK"},
-                                               token=proxy_helpers.TOKEN))
+                                               token=READER_TOKEN))
         assert proxy_helpers.status(reply) == "blocked"
         assert "read_document" not in upstream_server.calls
     finally:
@@ -906,7 +914,8 @@ _LIVE_KEY = "made-up-sarvam-key-0123456789abcdef"
 
 def _write_live_settings(tmp_path: Path, base_url: str) -> Path:
     settings = _base_settings(tmp_path)
-    settings["model"]["baseUrl"] = base_url
+    for role in settings["roles"].values():
+        role["model"]["baseUrl"] = base_url
     path = tmp_path / "live-settings.json"
     path.write_text(json.dumps(settings), encoding="utf-8")
     return path
@@ -1193,13 +1202,30 @@ def _agent_tracing_settings(tmp_path: Path, endpoint: str, send_text: bool = Tru
     return path
 
 
+def _team_env() -> dict[str, str]:
+    return {proxy_helpers.AGENT_ENV: proxy_helpers.TOKEN, "GUARD_TEST_READER": READER_TOKEN,
+            "GUARD_TEST_REVIEWER": REVIEWER_TOKEN, "GUARD_TEST_VERIFIER": VERIFIER_TOKEN}
+
+
+def _team_entries(tmp_path: Path) -> list[dict[str, str]]:
+    """The agents file of a proxy run as a process: one agent for each token the review connects with."""
+    return [
+        {"token_env": env_name, "mapping": str(proxy_helpers.mapping_file(
+            tmp_path, name=name, change=change, filename=f"{name}.yaml")), "team": "made-up-team"}
+        for env_name, name, change in ((proxy_helpers.AGENT_ENV, "made-up-writer", True),
+                                       ("GUARD_TEST_READER", "made-up-document-reader", False),
+                                       ("GUARD_TEST_REVIEWER", "made-up-item-reviewer", False),
+                                       ("GUARD_TEST_VERIFIER", "made-up-verifier", False))
+    ]
+
+
 def _start_traced_proxy(tmp_path: Path, collector, *, send_text: bool = True):
     from guard.tests.test_tracing import TRACE_HEADERS, _write_tracing
 
     tools = proxy_helpers.CountingTools().start()
-    data, client, agents = proxy_helpers.process_files(tmp_path)
+    data, client, agents = proxy_helpers.process_files(tmp_path, entries=_team_entries(tmp_path))
     _write_tracing(client, collector, send_text=send_text, synthetic=True)
-    environment = proxy_helpers.env()
+    environment = proxy_helpers.env(_team_env())
     environment[TRACE_HEADERS] = (
         f"Authorization=Bearer made-up-trace-header-value-0123456789,x-test=1"
     )
@@ -1624,13 +1650,9 @@ def test_json_escaped_secret_is_redacted(tmp_path: Path) -> None:
     secret = 'made-up-langfuse-"secret"-0123456789'
     escaped = json.dumps(secret)[1:-1]
     try:
-        env_file = tmp_path / "agent.env"
-        env_file.write_text(
-            "GUARD_AGENT_TOKEN=" + proxy_helpers.TOKEN + "\n"
-            "LANGFUSE_SECRET_KEY='" + secret + "'\n"
-            "LANGFUSE_PROJECT_ID=" + LANGFUSE_PROJECT + "\n",
-            encoding="utf-8",
-        )
+        env_file = _write_env_file(tmp_path, extra={
+            "LANGFUSE_SECRET_KEY": f"'{secret}'", "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
+        })
         args = proxy_helpers.read_args()
         args["sku"] = secret
         script = _write_script(tmp_path, [
@@ -1809,12 +1831,12 @@ def test_agent_and_guard_send_the_same_environment(tmp_path: Path) -> None:
 
     collector = Collector()
     tools = proxy_helpers.CountingTools().start()
-    data, client, agents = proxy_helpers.process_files(tmp_path)
+    data, client, agents = proxy_helpers.process_files(tmp_path, entries=_team_entries(tmp_path))
     doc = yaml.safe_load(client.read_text())
     doc["client"] = "quillmere-brands"
     client.write_text(yaml.safe_dump(doc))
     _write_tracing(client, collector, send_text=True, synthetic=True)
-    environment = proxy_helpers.env()
+    environment = proxy_helpers.env(_team_env())
     environment[TRACE_HEADERS] = (
         "Authorization=Bearer made-up-trace-header-value-0123456789,x-test=1"
     )
