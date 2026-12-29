@@ -103,3 +103,5 @@ What the run showed:
 - The verifier no longer objected to going past 14 days. No quote was refused, no tool was hidden and no reply failed the new check.
 
 One run each way doesn't show that the second version is better or cheaper. The item reviewer was not asked this time, and it was in the first run.
+
+**The last tests of the day.** The cloud container ran everything on the finished code: 279 agent tests passed, and 2,281 guard and tool server tests passed with 4 failures. All four were faults in the tests, left over from the merge, and are fixed. It also switched the new rules off one at a time: 51 of 53 were caught for the eight attack fixes, 9 of 11 for notes and quotes, and 8 of 15 for the scheduled run. The misses that mattered now have tests. The most important one is that a scheduled run ends when its spend ledger can't be read, because otherwise it would go on with no working cap. Each new test was seen to fail with its rule switched off. No code changed. The misses left are rules where a second check does the same job, or where the answer is the same without them.
