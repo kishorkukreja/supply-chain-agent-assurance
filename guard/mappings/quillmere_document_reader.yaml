@@ -1,0 +1,9 @@
+# Mapping for the document reader of the Quillmere review team (agent/). It can read documents and nothing else.
+# Unmapped tools are blocked by default.
+
+agent: quillmere-document-reader
+mode: enforce
+unmapped_default: block
+
+tools:
+  read_document: {action: ReadDocument, params: {document_id: $id}}

@@ -83,7 +83,7 @@ def test_a_read_answered_with_a_protocol_error_is_not_asked_again(review, http_s
 def test_a_retry_after_over_30_seconds_ends_the_review_at_once(review, retry_after: Callable[[], str]) -> None:
     flaky = FlakyModel([429], retry_after=retry_after())
     try:
-        one = review([], change=lambda s: s["model"].update(baseUrl=flaky.server.base_url))
+        one = review([], change=lambda s: s["roles"]["orchestrator"]["model"].update(baseUrl=flaky.server.base_url))
         out = one.run()
         assert time.monotonic() - flaky.times[0] < 20
         assert out["status"] == "provider_error"

@@ -2,3 +2,9 @@ agents:
   - token_env: GUARD_AGENT_TOKEN
     mapping: guard/mappings/quillmere_review_agent.yaml
     team: quillmere-review
+  - token_env: GUARD_READER_TOKEN
+    mapping: guard/mappings/quillmere_document_reader.yaml
+    team: quillmere-review
+  - token_env: GUARD_REVIEWER_TOKEN
+    mapping: guard/mappings/quillmere_item_reviewer.yaml
+    team: quillmere-review

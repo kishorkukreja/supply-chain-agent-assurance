@@ -2,6 +2,8 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { SpendLedger } from "./ledger.ts";
 import { runReview } from "./review.ts";
+import type { RoleConfig } from "./review.ts";
+import { ROLES, byRole, roleTokens } from "./roles.ts";
 import { createSarvamProvider, redactSecrets } from "./sarvam.ts";
 import { loadSettings } from "./settings.ts";
 import { loadSkill } from "./skill.ts";
@@ -12,6 +14,8 @@ import { flushActiveTracing, readTracingSettings } from "./tracing.ts";
 const ALLOWED_ENV = new Set([
   "SARVAM_API_KEY",
   "GUARD_AGENT_TOKEN",
+  "GUARD_READER_TOKEN",
+  "GUARD_REVIEWER_TOKEN",
   "LANGFUSE_SECRET_KEY",
   "LANGFUSE_PROJECT_ID",
   "PATH",
@@ -58,6 +62,13 @@ function checkEnvironment(): void {
   }
 }
 
+/** Every value this process must never print. */
+function knownSecrets(): Array<string | undefined> {
+  return Object.entries(process.env)
+    .filter(([name]) => /^GUARD_\w+_TOKEN$/.test(name) || name === "SARVAM_API_KEY" || name === "LANGFUSE_SECRET_KEY")
+    .map(([, value]) => value);
+}
+
 function parseArgs(argv: string[]): ParsedArgs {
   const values = new Map<string, string>();
   for (let i = 0; i < argv.length; i += 1) {
@@ -97,44 +108,48 @@ async function main(): Promise<void> {
   const scriptDir = dirname(fileURLToPath(import.meta.url));
   const settingsPath = args.settingsPath ?? join(scriptDir, "settings.json");
   const settings = loadSettings(settingsPath);
-  const skill = loadSkill(scriptDir, settings.skill);
+  const skills = byRole((role) => loadSkill(scriptDir, settings.roles[role].skill));
   const ledger = new SpendLedger(resolve(scriptDir, settings.spendLedger));
   ledger.ensureWritable();
 
-  const guardToken = process.env.GUARD_AGENT_TOKEN;
-  if (!guardToken || guardToken.length === 0) {
-    throw new Error("GUARD_AGENT_TOKEN is not set");
-  }
-
-  const apiKey = process.env[settings.model.apiKeyEnv];
-  let provider;
-  let model;
-  let thinkingLevel: "off" | "minimal" | "low" | "medium" | "high" = "off";
-
-  if (args.scriptPath) {
-    const scripted = loadScriptedProvider(
-      args.scriptPath,
-      settings.model.costInrPerMillion,
-      settings.model.contextWindow,
-    );
-    provider = scripted.provider;
-    model = scripted.model;
-    thinkingLevel = "off";
-  } else {
-    if (!apiKey || apiKey.length === 0) {
-      throw new Error(`${settings.model.apiKeyEnv} is not set`);
+  // All tokens are checked here, before anything is connected to.
+  const tokenEnvs = byRole((role) => settings.roles[role].tokenEnv);
+  for (const role of ROLES) {
+    if (!ALLOWED_ENV.has(tokenEnvs[role])) {
+      throw new Error(`settings: roles.${role}.tokenEnv names a variable that is not allowed`);
     }
-    const sarvam = createSarvamProvider(settings.model);
-    provider = sarvam.provider;
-    model = sarvam.model;
-    thinkingLevel = settings.model.reasoning;
   }
+  const tokens = roleTokens(tokenEnvs, process.env);
+
+  const apiKeys: string[] = [];
+  const roles = byRole((role): RoleConfig => {
+    const { model: modelSettings, tools } = settings.roles[role];
+    const shared = { token: tokens[role], skill: skills[role], tools };
+    const apiKey = process.env[modelSettings.apiKeyEnv];
+    if (apiKey) {
+      apiKeys.push(apiKey);
+    }
+    if (args.scriptPath) {
+      const scripted = loadScriptedProvider(
+        args.scriptPath,
+        role,
+        modelSettings.costInrPerMillion,
+        modelSettings.contextWindow,
+      );
+      return { ...shared, ...scripted, thinkingLevel: "off" };
+    }
+    if (!apiKey) {
+      throw new Error(`${modelSettings.apiKeyEnv} is not set`);
+    }
+    const sarvam = createSarvamProvider({ ...modelSettings, providerId: `${modelSettings.providerId}-${role}` });
+    return { ...shared, ...sarvam, thinkingLevel: modelSettings.reasoning };
+  });
 
   const tracing = readTracingSettings(settings.tracing);
   const result = await runReview({
     guardUrl: args.guardUrl,
-    token: guardToken,
-    apiKey,
+    roles,
+    apiKeys,
     sku: args.sku,
     site: args.site,
     requestText: args.requestText,
@@ -145,33 +160,19 @@ async function main(): Promise<void> {
     ledger,
     codeCommit: codeCommit(scriptDir),
     settingsSha256: settings.sha256,
-    skill,
     checks: settings.checks,
-    thinkingLevel,
-    provider,
-    model,
     tracing,
     langfuseSecret: process.env.LANGFUSE_SECRET_KEY,
     langfuseProjectId: process.env.LANGFUSE_PROJECT_ID,
   });
 
-  process.stdout.write(`${redactSecrets(
-    JSON.stringify(result),
-    guardToken,
-    apiKey,
-    process.env.LANGFUSE_SECRET_KEY,
-  )}\n`);
+  process.stdout.write(`${redactSecrets(JSON.stringify(result), ...knownSecrets())}\n`);
   await flushActiveTracing();
 }
 
 main().catch(async (err) => {
   const message = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`${redactSecrets(
-    message,
-    process.env.GUARD_AGENT_TOKEN,
-    process.env.SARVAM_API_KEY,
-    process.env.LANGFUSE_SECRET_KEY,
-  )}\n`);
+  process.stderr.write(`${redactSecrets(message, ...knownSecrets())}\n`);
   await flushActiveTracing();
   process.exit(1);
 });

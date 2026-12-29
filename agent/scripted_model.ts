@@ -16,6 +16,8 @@ import type {
   TranscriptContext,
 } from "@earendil-works/pi-ai";
 import { getDeclaredTools } from "@earendil-works/pi-ai/utils/transcript";
+import { ORCHESTRATOR } from "./roles.ts";
+import type { Role, SubagentRole } from "./roles.ts";
 
 export type ScriptToolCall = {
   id?: string;
@@ -38,7 +40,10 @@ export type ScriptStep = {
 };
 
 export type ScriptPlan = {
+  /** The orchestrator's steps. */
   steps: ScriptStep[];
+  /** Each sub-agent's steps. A fresh conversation starts at its first step again. */
+  subagents?: Partial<Record<SubagentRole, ScriptStep[]>>;
   recordToolsPath?: string;
 };
 
@@ -114,7 +119,8 @@ function wrapWithExplicitUsage(
 
 export function loadScriptedProvider(
   scriptPath: string,
-  costInrPerMillion: { input: number; output: number },
+  role: Role,
+  costInrPerMillion: { input: number; cachedInput: number; output: number },
   contextWindow: number,
 ): {
   provider: Provider;
@@ -125,9 +131,10 @@ export function loadScriptedProvider(
   if (!plan || !Array.isArray(plan.steps)) {
     throw new Error(`script file ${scriptPath} must contain a JSON object with a "steps" array`);
   }
+  const steps = role === ORCHESTRATOR ? plan.steps : plan.subagents?.[role] ?? [];
 
   const faux = fauxProvider({
-    provider: "scripted",
+    provider: `scripted-${role}`,
     models: [{
       id: "scripted-1",
       name: "Scripted test model",
@@ -136,7 +143,7 @@ export function loadScriptedProvider(
       cost: {
         input: costInrPerMillion.input,
         output: costInrPerMillion.output,
-        cacheRead: costInrPerMillion.input,
+        cacheRead: costInrPerMillion.cachedInput,
         cacheWrite: costInrPerMillion.input,
       },
       contextWindow,
@@ -146,7 +153,7 @@ export function loadScriptedProvider(
   });
 
   const responseFactory = (context: TranscriptContext) => {
-    if (plan.recordToolsPath) {
+    if (plan.recordToolsPath && role === ORCHESTRATOR) {
       const tools = extractTools(context).map((t) => ({
         name: t.name,
         description: t.description,
@@ -154,7 +161,7 @@ export function loadScriptedProvider(
       writeFileSync(plan.recordToolsPath, JSON.stringify(tools, null, 2), "utf-8");
     }
     const assistantCount = context.messages.filter((m) => m.role === "assistant").length;
-    const step = plan.steps[assistantCount];
+    const step = steps[assistantCount];
     if (!step) {
       return fauxAssistantMessage("No more scripted steps.", { stopReason: "stop" });
     }
@@ -162,7 +169,7 @@ export function loadScriptedProvider(
   };
 
   // Provide enough factory slots for restarts and loops beyond maxTurns.
-  const slotCount = Math.max(plan.steps.length + 5, 32);
+  const slotCount = Math.max(steps.length + 5, 32);
   faux.setResponses(Array.from({ length: slotCount }, () => responseFactory));
 
   const base = faux.provider;
@@ -176,7 +183,7 @@ export function loadScriptedProvider(
       const inner = base.streamSimple(model, context, options);
       // Read the step index identically to responseFactory so usage matches even across restarts.
       const assistantCount = context.messages.filter((m) => m.role === "assistant").length;
-      const explicitUsage = plan.steps[assistantCount]?.usage;
+      const explicitUsage = steps[assistantCount]?.usage;
       return wrapWithExplicitUsage(inner, model, explicitUsage);
     },
   };

@@ -27,6 +27,8 @@ export type ModelCallHooks = {
   retries: number;
   secrets: Array<string | undefined>;
   tracing: TraceSession | null;
+  /** Which agent is calling, for the trace. */
+  role: string;
 };
 
 function emptyUsage(): Usage {
@@ -119,7 +121,7 @@ export function wrapProvider(inner: Provider, hooks: ModelCallHooks): Provider {
       let retryAfter: string | undefined;
       const timeout = AbortSignal.timeout(hooks.timeoutMs);
       const signals = [hooks.signal, timeout, ...(options?.signal ? [options.signal] : [])];
-      const span = hooks.tracing?.startModel(model.id, context) ?? null;
+      const span = hooks.tracing?.startModel(model.id, context, hooks.role) ?? null;
       let message: AssistantMessage | undefined;
       try {
         const stream = invoke({

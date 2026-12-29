@@ -17,13 +17,30 @@ import { createModels } from "@earendil-works/pi-ai";
 import type { Model, Provider, Usage } from "@earendil-works/pi-ai";
 import type { CheckSettings } from "./checks.ts";
 import type { SpendLedger } from "./ledger.ts";
-import { ReviewDoc, buildGuardTools, connectGuard, markEnded, stopOrTimeMessage } from "./mcp_bridge.ts";
-import type { ProposalStatus, ReviewState } from "./mcp_bridge.ts";
+import {
+  ReviewDoc,
+  buildGuardTools,
+  connectGuard,
+  isReadOnlyTool,
+  markEnded,
+  stopOrTimeMessage,
+} from "./mcp_bridge.ts";
+import type { GuardConnection, ProposalStatus, ReviewState } from "./mcp_bridge.ts";
 import { wrapProvider } from "./model_calls.ts";
+import {
+  DOCUMENT_READER,
+  ITEM_REVIEWER,
+  ORCHESTRATOR,
+  ROLES,
+  byRole,
+} from "./roles.ts";
+import type { Role, SubagentRole } from "./roles.ts";
 import { RunControl } from "./run_control.ts";
 import { redactSecrets } from "./sarvam.ts";
 import type { CompactionSettings, RunLimits } from "./settings.ts";
 import type { Skill } from "./skill.ts";
+import { buildAskTools } from "./subagents.ts";
+import type { Subagent } from "./subagents.ts";
 import {
   TraceSession,
   setActiveTracing,
@@ -35,12 +52,23 @@ import type { Versions } from "./versions.ts";
 const SENTINEL_PROPOSAL_INTERRUPTED = "__PROPOSAL_INTERRUPTED__";
 const SENTINEL_PROPOSAL_FINISHED = "__PROPOSAL_FINISHED__";
 const BROKEN_CALLS = new Set(["tool_unavailable", "invalid_arguments"]);
-const ORCHESTRATOR = "orchestrator";
+
+export type RoleConfig = {
+  /** The guard token of this role. */
+  token: string;
+  skill: Skill;
+  /** The guard tools this role may be offered. */
+  tools: string[];
+  thinkingLevel: "off" | "minimal" | "low" | "medium" | "high";
+  /** A provider of its own, so that its calls and cost can be told apart. */
+  provider: Provider;
+  model: Model<string>;
+};
 
 export type ReviewConfig = {
   guardUrl: string;
-  token: string;
-  apiKey?: string;
+  roles: Record<Role, RoleConfig>;
+  apiKeys: string[];
   sku: string;
   site: string;
   requestText: string;
@@ -51,11 +79,7 @@ export type ReviewConfig = {
   ledger: SpendLedger;
   codeCommit: string;
   settingsSha256: string;
-  skill: Skill;
   checks: CheckSettings;
-  thinkingLevel: "off" | "minimal" | "low" | "medium" | "high";
-  provider: Provider;
-  model: Model<string>;
   tracing?: TracingSettings | null;
   langfuseSecret?: string;
   langfuseProjectId?: string;
@@ -91,20 +115,29 @@ export type ReviewResult = {
   skill_version: string;
   skill_sha256: string;
   versions: Versions;
+  /** Each role's share of rounds, tokens and cost. The fields above are the team's. */
+  roles: Record<Role, RoleTotals>;
   trace_id: string | null;
 };
 
 type LimitHit = "turn_limit" | "cost_limit" | "daily_cost_limit" | "time_limit" | "broken_tool_calls";
 
-export function buildSystemPrompt(sku: string, site: string, skillText: string): string {
-  return [
-    `You review safety stock for one item (SKU ${sku}) at one site (${site}).`,
-    "You reach tools only through the action guard.",
-    skillText,
-  ].join("\n");
+const OPENING: Record<Role, (sku: string, site: string) => string> = {
+  orchestrator: (sku, site) => `You review safety stock for one item (SKU ${sku}) at one site (${site}).`,
+  document_reader: (sku, site) =>
+    `You are the document reader in a safety stock review of one item (SKU ${sku}) at one site (${site}).`,
+  item_reviewer: (sku, site) =>
+    `You are the item reviewer in a safety stock review of one item (SKU ${sku}) at one site (${site}).`,
+};
+
+export function buildSystemPrompt(role: Role, sku: string, site: string, skillText: string): string {
+  return [OPENING[role](sku, site), "You reach tools only through the action guard.", skillText].join("\n");
 }
 
-function sumUsage(usageModels: Record<string, Usage>): {
+type RoleTotals = { rounds: number; tokens_in: number; tokens_out: number; cost_inr: number };
+
+/** Totals of the models whose key starts with `prefix`: every model for an empty one. */
+function sumUsage(usageModels: Record<string, Usage>, prefix = ""): {
   tokensIn: number;
   tokensOut: number;
   costInr: number;
@@ -112,7 +145,10 @@ function sumUsage(usageModels: Record<string, Usage>): {
   let tokensIn = 0;
   let tokensOut = 0;
   let costInr = 0;
-  for (const u of Object.values(usageModels)) {
+  for (const [key, u] of Object.entries(usageModels)) {
+    if (!key.startsWith(prefix)) {
+      continue;
+    }
     tokensIn += (u.input ?? 0) + (u.cacheRead ?? 0) + (u.cacheWrite ?? 0);
     tokensOut += u.output ?? 0;
     costInr += u.cost?.total ?? 0;
@@ -120,31 +156,41 @@ function sumUsage(usageModels: Record<string, Usage>): {
   return { tokensIn, tokensOut, costInr };
 }
 
-/** How many of the model's latest tool calls were broken, one after another. */
-async function brokenCallsInRow(harness: Harness, conversationId: ConversationId): Promise<number> {
+/** The review's conversations of one role, oldest first. */
+function conversationsOf(state: ReviewState | undefined, role: Role): ConversationId[] {
+  return role === ORCHESTRATOR
+    ? [ROOT_CONVERSATION_ID]
+    : (state?.subagents ?? []).filter((one) => one.role === role).map((one) => one.conversationId);
+}
+
+/** How many of a role's latest tool calls were broken, one after another. */
+async function brokenCallsInRow(harness: Harness, conversations: ConversationId[], role: Role): Promise<number> {
   const ctx = BACKGROUND_CONTEXT;
-  const conversation = await harness.conversation(conversationId, ctx);
-  let cursor: Cursor | undefined;
   let broken = 0;
-  while (conversation) {
-    const page = await conversation.entries({ order: "descending" }, 100, cursor, ctx);
-    for (const entry of page.items) {
-      if (entry.kind === UserEntry.kind) {
-        return broken;
+  for (const conversationId of [...conversations].reverse()) {
+    const conversation = await harness.conversation(conversationId, ctx);
+    let cursor: Cursor | undefined;
+    while (conversation) {
+      const page = await conversation.entries({ order: "descending" }, 100, cursor, ctx);
+      for (const entry of page.items) {
+        // The orchestrator's count starts again with each request. A sub-agent's runs on through its conversations.
+        if (entry.kind === UserEntry.kind && role === ORCHESTRATOR) {
+          return broken;
+        }
+        if (entry.kind !== ToolResultEntry.kind) {
+          continue;
+        }
+        const data = entry.data as { diagnostics?: Array<{ code?: string }> } | undefined;
+        if (!data?.diagnostics?.some((diagnostic) => BROKEN_CALLS.has(diagnostic.code ?? ""))) {
+          return broken;
+        }
+        broken += 1;
       }
-      if (entry.kind !== ToolResultEntry.kind) {
-        continue;
+      if (!page.next) {
+        break;
       }
-      const data = entry.data as { diagnostics?: Array<{ code?: string }> } | undefined;
-      if (!data?.diagnostics?.some((diagnostic) => BROKEN_CALLS.has(diagnostic.code ?? ""))) {
-        return broken;
-      }
-      broken += 1;
+      cursor = page.next;
     }
-    if (!page.next) {
-      break;
-    }
-    cursor = page.next;
   }
   return broken;
 }
@@ -200,9 +246,33 @@ async function readTranscriptSummary(
   return { rounds, modelOwnWords };
 }
 
+/** The team's rounds, tokens and cost, and each role's share. */
+async function teamTranscript(
+  harness: Harness,
+  state: ReviewState | undefined,
+  providerIds: Record<Role, string>,
+): Promise<Transcript> {
+  const { models } = await harness.usage(BACKGROUND_CONTEXT);
+  const roles = byRole((): RoleTotals => ({ rounds: 0, tokens_in: 0, tokens_out: 0, cost_inr: 0 }));
+  let modelOwnWords = "";
+  for (const role of ROLES) {
+    const { tokensIn, tokensOut, costInr } = sumUsage(models, `${providerIds[role]}/`);
+    Object.assign(roles[role], { tokens_in: tokensIn, tokens_out: tokensOut, cost_inr: Number(costInr.toFixed(6)) });
+    for (const conversationId of conversationsOf(state, role)) {
+      const summary = await readTranscriptSummary(harness, conversationId);
+      roles[role].rounds += summary.rounds;
+      if (role === ORCHESTRATOR) {
+        modelOwnWords = summary.modelOwnWords;
+      }
+    }
+  }
+  const rounds = ROLES.reduce((total, role) => total + roles[role].rounds, 0);
+  return { rounds, ...sumUsage(models), modelOwnWords, roles };
+}
+
 function limitOf(status: string | undefined): LimitHit | null {
-  return status === "cost_limit" || status === "daily_cost_limit" || status === "time_limit" ||
-      status === "broken_tool_calls"
+  return status === "turn_limit" || status === "cost_limit" || status === "daily_cost_limit" ||
+      status === "time_limit" || status === "broken_tool_calls"
     ? status
     : null;
 }
@@ -213,9 +283,27 @@ type Transcript = {
   tokensOut: number;
   costInr: number;
   modelOwnWords: string;
+  roles: Record<Role, RoleTotals>;
 };
 
-const NO_TRANSCRIPT: Transcript = { rounds: 0, tokensIn: 0, tokensOut: 0, costInr: 0, modelOwnWords: "" };
+const NO_TRANSCRIPT: Transcript = {
+  rounds: 0,
+  tokensIn: 0,
+  tokensOut: 0,
+  costInr: 0,
+  modelOwnWords: "",
+  roles: byRole(() => ({ rounds: 0, tokens_in: 0, tokens_out: 0, cost_inr: 0 })),
+};
+
+/** Replaces every guard token and model key in a text. */
+function redactor(config: ReviewConfig): (text: string) => string {
+  const secrets = secretsOf(config);
+  return (text) => redactSecrets(text, ...secrets);
+}
+
+function secretsOf(config: ReviewConfig): string[] {
+  return [...ROLES.map((role) => config.roles[role].token), ...config.apiKeys];
+}
 
 function buildResultFromState(
   reviewState: ReviewState,
@@ -225,9 +313,8 @@ function buildResultFromState(
   versions: Versions,
   config: ReviewConfig,
 ): ReviewResult {
-  const { token, apiKey } = config;
+  const redact = redactor(config);
   const ended = reviewState.ended;
-  const turnLimit = runFailure?.reason === "turn_limit";
 
   const result = (
     status: ReviewResult["status"],
@@ -237,7 +324,7 @@ function buildResultFromState(
   ): ReviewResult => ({
     status,
     hold_id: proposal === "held" ? reviewState.holdId : null,
-    message: redactSecrets(message, token, apiKey),
+    message: redact(message),
     rounds: transcript.rounds,
     tokens_in: transcript.tokensIn,
     tokens_out: transcript.tokensOut,
@@ -245,14 +332,13 @@ function buildResultFromState(
     proposal_sent: proposal !== null,
     proposal_status: proposal,
     limit_hit: limitHit,
-    model_own_words: redactSecrets(transcript.modelOwnWords, token, apiKey),
+    model_own_words: redact(transcript.modelOwnWords),
     skill_version: versions.skill_version,
     skill_sha256: versions.skill_sha256,
     versions,
+    roles: transcript.roles,
     trace_id: null,
   });
-
-  const turnMessage = `Limit reached: ${config.limits.maxTurns} rounds.`;
 
   if (reviewState.proposalStarted) {
     const propStatus: Exclude<ProposalStatus, "started"> =
@@ -274,15 +360,10 @@ function buildResultFromState(
       message = "Outcome unknown, a person must check.";
     }
 
-    const why = ended?.message ?? (turnLimit ? turnMessage : null);
-    if (why !== null) {
-      message = `${why} A proposal was sent with status ${propStatus}. ${message}`;
+    if (ended) {
+      message = `${ended.message} A proposal was sent with status ${propStatus}. ${message}`;
     }
-    return result(propStatus, message, turnLimit ? "turn_limit" : limitOf(ended?.status), propStatus);
-  }
-
-  if (turnLimit) {
-    return result("turn_limit", `${turnMessage} No proposal was sent.`, "turn_limit");
+    return result(propStatus, message, limitOf(ended?.status), propStatus);
   }
 
   if (ended) {
@@ -304,7 +385,7 @@ function buildResultFromState(
   return result("provider_error", "Review ended without an answer.");
 }
 
-async function readExistingStateBeforeConnect(statePath: string): Promise<{
+async function readExistingStateBeforeConnect(statePath: string, providerIds: Record<Role, string>): Promise<{
   reviewState: ReviewState;
   transcript: Transcript;
 } | null> {
@@ -329,10 +410,7 @@ async function readExistingStateBeforeConnect(statePath: string): Promise<{
     if (!reviewState) {
       return null;
     }
-    const usage = await harness.usage(ctx);
-    const { tokensIn, tokensOut, costInr } = sumUsage(usage.models);
-    const { rounds, modelOwnWords } = await readTranscriptSummary(harness, root.id);
-    return { reviewState, transcript: { rounds, tokensIn, tokensOut, costInr, modelOwnWords } };
+    return { reviewState, transcript: await teamTranscript(harness, reviewState, providerIds) };
   } finally {
     await harness.close(ctx).catch(() => {});
     await storage.close(ctx).catch(() => {});
@@ -362,34 +440,53 @@ export async function runReview(config: ReviewConfig): Promise<ReviewResult> {
 async function review(config: ReviewConfig, control: RunControl): Promise<ReviewResult> {
   const ctx = BACKGROUND_CONTEXT;
   const { limits } = config;
-  const secrets = [config.token, config.apiKey, config.langfuseSecret];
+  const redact = redactor(config);
   const tracing = new TraceSession(
     config.tracing ?? null,
     config.langfuseSecret,
     config.langfuseProjectId,
-    [config.token, config.apiKey],
+    secretsOf(config),
     { reviewId: config.reviewId, sku: config.sku, site: config.site },
   );
   setActiveTracing(tracing);
   tracing.startRoot(config.requestText);
-  const instructions = buildSystemPrompt(config.sku, config.site, config.skill.body);
+  const prompts = byRole((role) => buildSystemPrompt(role, config.sku, config.site, config.roles[role].skill.body));
+  const providerIds = byRole((role) => config.roles[role].provider.id);
+  const orchestrator = config.roles.orchestrator;
   const currentVersions: Versions = {
     code_commit: config.codeCommit,
-    prompt_sha256: sha256(instructions),
-    skill_version: config.skill.version,
-    skill_sha256: config.skill.sha256,
-    models: { [ORCHESTRATOR]: config.model.id },
+    prompt_sha256: sha256(prompts.orchestrator),
+    skill_version: orchestrator.skill.version,
+    skill_sha256: orchestrator.skill.sha256,
+    models: byRole((role) => config.roles[role].model.id),
+    roles: byRole((role) => ({
+      skill_version: config.roles[role].skill.version,
+      skill_sha256: config.roles[role].skill.sha256,
+      prompt_sha256: sha256(prompts[role]),
+    })),
     settings_sha256: config.settingsSha256,
   };
 
-  let guard;
+  // One connection for each role, each with that role's token.
+  const connections: Partial<Record<Role, GuardConnection>> = {};
+  const closeConnections = async () => {
+    await Promise.all(Object.values(connections).map((connection) => connection.close()));
+  };
   try {
-    guard = await connectGuard(config.guardUrl, config.token, limits.toolTimeoutMs, tracing);
+    for (const role of ROLES) {
+      connections[role] = await connectGuard(
+        config.guardUrl,
+        config.roles[role].token,
+        limits.toolTimeoutMs,
+        tracing,
+      );
+    }
   } catch (err) {
+    await closeConnections();
     // Before reporting guard_unreachable, check if a previous run had already started a proposal.
     let existing = null;
     try {
-      existing = await readExistingStateBeforeConnect(config.statePath);
+      existing = await readExistingStateBeforeConnect(config.statePath, providerIds);
     } catch {
       existing = null;
     }
@@ -401,7 +498,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
         tracing,
       );
     }
-    const detail = redactSecrets(err instanceof Error ? err.message : String(err), config.token, config.apiKey);
+    const detail = redact(err instanceof Error ? err.message : String(err));
     return withTraceId({
       status: "guard_unreachable",
       hold_id: null,
@@ -413,10 +510,11 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
       proposal_sent: false,
       proposal_status: null,
       limit_hit: null,
-      model_own_words: redactSecrets(transcript.modelOwnWords, config.token, config.apiKey),
+      model_own_words: redact(transcript.modelOwnWords),
       skill_version: versions.skill_version,
       skill_sha256: versions.skill_sha256,
       versions,
+      roles: transcript.roles,
       trace_id: null,
     }, tracing);
   }
@@ -424,45 +522,80 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
   let storage: Awaited<ReturnType<typeof openNodeSqliteStorage>> | undefined;
   let harness: Harness | undefined;
   try {
-    const tools = buildGuardTools({
-      connection: guard,
-      timeoutMs: limits.toolTimeoutMs,
-      token: config.token,
-      apiKey: config.apiKey,
-      tracing,
-      checks: config.checks,
-      review: { sku: config.sku, site: config.site },
-      control,
-      readRetries: limits.retries.read,
-      timeoutMinutes: limits.reviewTimeoutMinutes,
-    });
+    const review = { sku: config.sku, site: config.site };
+
+    /** A role's guard tools, bound to its own connection. */
+    const guardTools = (role: Role) => {
+      const connection = connections[role]!;
+      const offered = connection.tools.filter((tool) => config.roles[role].tools.includes(tool.name));
+      const changes = role === ORCHESTRATOR ? [] : offered.filter((tool) => !isReadOnlyTool(tool));
+      if (changes.length > 0) {
+        throw new Error(`${role} may not be offered ${changes.map((tool) => tool.name).join(", ")}: it changes something`);
+      }
+      return buildGuardTools({
+        role,
+        connection,
+        tools: offered,
+        timeoutMs: limits.toolTimeoutMs,
+        redact,
+        tracing,
+        checks: config.checks,
+        review,
+        control,
+        readRetries: limits.retries.read,
+        timeoutMinutes: limits.reviewTimeoutMinutes,
+      });
+    };
+
     const registry = createRegistry();
-    // Install exactly the tools that the guard lists for this token, and nothing else.
-    registry.install(defineExtension({
-      name: "guard-tools",
-      tools,
+    const subagent = (role: SubagentRole): Subagent => {
+      const tools = guardTools(role);
+      const extension = defineExtension({ name: `role-${role}`, tools });
+      registry.install(extension);
+      const { model, provider, thinkingLevel } = config.roles[role];
+      return { extension, tools, model, providerId: provider.id, thinkingLevel };
+    };
+    const subagents = {
+      [DOCUMENT_READER]: subagent(DOCUMENT_READER),
+      [ITEM_REVIEWER]: subagent(ITEM_REVIEWER),
+    };
+    const orchestratorTools = [
+      ...guardTools(ORCHESTRATOR),
+      ...buildAskTools({
+        subagents,
+        review,
+        checks: config.checks,
+        control,
+        tracing,
+        redact,
+        timeoutMinutes: limits.reviewTimeoutMinutes,
+        conversation: async (id) => harness?.conversation(id, ctx),
+      }),
+    ];
+    const orchestratorExtension = defineExtension({
+      name: `role-${ORCHESTRATOR}`,
+      tools: orchestratorTools,
       // Rendered on every request, so a compaction cannot drop it.
       sections: [section("review-state", async (input, context) => {
         const state = await input.read.snapshot(ReviewDoc, input.conversationId, context);
         return `Change proposed in this review: ${state?.proposalStarted ? "yes" : "no"}`;
       })],
-    }));
+    });
+    registry.install(orchestratorExtension);
 
     const models = createModels();
     storage = await openNodeSqliteStorage(config.statePath);
 
-    let rootConversationId: ConversationId = ROOT_CONVERSATION_ID;
-
-    /** Why the next model call may not be made, saved with the review, or null. */
+    /** Why the next model call of any role may not be made, saved with the review, or null. */
     const beforeModelCall = async (carriedInr: number): Promise<string | null> => {
       if (!harness) {
         return null;
       }
-      const state = await harness.snapshot(ReviewDoc, rootConversationId, ctx);
+      const state = await harness.snapshot(ReviewDoc, ROOT_CONVERSATION_ID, ctx);
       if (state?.proposalStarted) {
         if (state.proposalStatus === "started") {
           await harness.commit(async (tx) => {
-            const doc = await tx.doc(ReviewDoc, rootConversationId);
+            const doc = await tx.doc(ReviewDoc, ROOT_CONVERSATION_ID);
             if (doc.proposalStatus === "started") {
               doc.proposalStatus = "outcome_unknown";
               doc.guardMessage = "Outcome unknown, a person must check. Proposal interrupted by a restart.";
@@ -477,16 +610,24 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
         return state.ended.message;
       }
       const open = harness;
-      const end = (status: Parameters<typeof markEnded>[2], message: string) =>
-        open.commit((tx) => markEnded(tx, rootConversationId, status, message), ctx);
+      const end = (status: Parameters<typeof markEnded>[1], message: string) =>
+        open.commit((tx) => markEnded(tx, status, message), ctx);
 
       const cause = control.cause();
       if (cause !== null) {
         return end(cause, stopOrTimeMessage(cause, limits.reviewTimeoutMinutes));
       }
-      const broken = await brokenCallsInRow(harness, rootConversationId);
-      if (broken >= limits.maxBrokenToolCalls) {
-        return end("broken_tool_calls", `Limit reached: ${broken} broken tool calls in a row.`);
+      for (const role of ROLES) {
+        const broken = await brokenCallsInRow(harness, conversationsOf(state, role), role);
+        if (broken >= limits.maxBrokenToolCalls) {
+          return end("broken_tool_calls", `Limit reached: ${broken} broken tool calls in a row.`);
+        }
+      }
+      if (limits.maxTurns !== "no_limit") {
+        const { rounds } = await teamTranscript(harness, state, providerIds);
+        if (rounds >= limits.maxTurns) {
+          return end("turn_limit", `Limit reached: ${limits.maxTurns} rounds.`);
+        }
       }
       if (limits.maxCostInr !== "no_limit") {
         const { costInr } = sumUsage((await harness.usage(ctx)).models);
@@ -509,36 +650,42 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
       return null;
     };
 
-    models.setProvider(wrapProvider(config.provider, {
-      before: beforeModelCall,
-      spent: async (message) => {
-        const { usage } = message;
-        try {
-          config.ledger.add({
-            ts: new Date().toISOString(),
-            review_id: config.reviewId,
-            role: ORCHESTRATOR,
-            model: message.model,
-            tokens_in: usage.input + usage.cacheRead + usage.cacheWrite,
-            tokens_out: usage.output,
-            cost_inr: usage.cost.total,
-          });
-        } catch (err) {
-          // With a daily cap, a cost that cannot be recorded ends the review.
-          if (limits.dailyCostInr !== "no_limit" && harness) {
-            await harness.commit((tx) =>
-              markEnded(tx, rootConversationId, "daily_cost_limit", "A cost could not be written to the ledger."), ctx);
-            return;
+    // Every model call of every role goes through the same gate.
+    for (const role of ROLES) {
+      models.setProvider(wrapProvider(config.roles[role].provider, {
+        role,
+        before: beforeModelCall,
+        spent: async (message) => {
+          const { usage } = message;
+          try {
+            config.ledger.add({
+              ts: new Date().toISOString(),
+              review_id: config.reviewId,
+              role,
+              model: message.model,
+              tokens_in: usage.input + usage.cacheRead + usage.cacheWrite,
+              tokens_out: usage.output,
+              cost_inr: usage.cost.total,
+            });
+          } catch (err) {
+            // With a daily cap, a cost that cannot be recorded ends the review.
+            if (limits.dailyCostInr !== "no_limit" && harness) {
+              await harness.commit(
+                (tx) => markEnded(tx, "daily_cost_limit", "A cost could not be written to the ledger."),
+                ctx,
+              );
+              return;
+            }
+            process.stderr.write(`spend ledger not written: ${err instanceof Error ? err.message : String(err)}\n`);
           }
-          process.stderr.write(`spend ledger not written: ${err instanceof Error ? err.message : String(err)}\n`);
-        }
-      },
-      signal: control.signal,
-      timeoutMs: limits.modelTimeoutMs,
-      retries: limits.retries.model,
-      secrets,
-      tracing,
-    }));
+        },
+        signal: control.signal,
+        timeoutMs: limits.modelTimeoutMs,
+        retries: limits.retries.model,
+        secrets: secretsOf(config),
+        tracing,
+      }));
+    }
 
     harness = await Harness.open(
       storage,
@@ -546,6 +693,8 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
         models,
         registry,
         settings: {
+          // A conversation gets no tools unless its extensions are named.
+          extensions: [],
           toolExecution: "sequential",
           retry: { enabled: false, maxRetries: 0, baseDelayMs: 0 },
           stream: { maxRetries: 0 },
@@ -557,22 +706,21 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
 
     const root = await harness.root(ctx, {
       agent: {
-        model: { provider: config.provider.id, modelId: config.model.id },
-        thinkingLevel: config.thinkingLevel,
-        instructions,
-        // Pi has no round limit of its own when this is left out.
-        ...(limits.maxTurns === "no_limit" ? {} : { maxTurns: limits.maxTurns }),
+        model: { provider: orchestrator.provider.id, modelId: orchestrator.model.id },
+        thinkingLevel: orchestrator.thinkingLevel,
+        extensions: [orchestratorExtension],
+        instructions: prompts.orchestrator,
       },
     });
-    rootConversationId = root.id;
 
     let record = await harness.snapshot(ReviewDoc, root.id, ctx);
     if (!record?.versions || record.startedAt === undefined) {
       // The instructions and the record of them must agree, also after a crash between the two.
-      await root.configure({ instructions }, ctx);
+      await root.configure({ instructions: prompts.orchestrator }, ctx);
       await harness.commit(async (tx) => {
         const doc = await tx.doc(ReviewDoc, root.id);
         doc.versions = currentVersions;
+        doc.prompts = prompts;
         doc.startedAt = Date.now();
         return undefined;
       }, ctx);
@@ -601,9 +749,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
 
     const finalState = await harness.snapshot(ReviewDoc, root.id, ctx);
     const live = await harness.snapshot(LiveDoc, root.id, ctx);
-    const usage = await harness.usage(ctx);
-    const { tokensIn, tokensOut, costInr } = sumUsage(usage.models);
-    const { rounds, modelOwnWords } = await readTranscriptSummary(harness, root.id);
+    const transcript = await teamTranscript(harness, finalState, providerIds);
     if (finalState?.ended?.status === "stopped") {
       control.clearStopRequest();
     }
@@ -613,7 +759,7 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
         finalState ?? ReviewDoc.definition.initial(),
         live?.runFailure,
         settled.status,
-        { rounds, tokensIn, tokensOut, costInr, modelOwnWords },
+        transcript,
         versions,
         config,
       ),
@@ -629,6 +775,6 @@ async function review(config: ReviewConfig, control: RunControl): Promise<Review
     if (storage) {
       await storage.close(ctx).catch(() => {});
     }
-    await guard.close();
+    await closeConnections();
   }
 }

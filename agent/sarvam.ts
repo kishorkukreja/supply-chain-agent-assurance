@@ -12,6 +12,7 @@ export type SarvamSettings = {
   parallelToolCalls: boolean;
   costInrPerMillion: {
     input: number;
+    cachedInput: number;
     output: number;
   };
   contextWindow: number;
@@ -44,7 +45,7 @@ export function createSarvamProvider(config: SarvamSettings): {
     cost: {
       input: config.costInrPerMillion.input,
       output: config.costInrPerMillion.output,
-      cacheRead: config.costInrPerMillion.input,
+      cacheRead: config.costInrPerMillion.cachedInput,
       cacheWrite: config.costInrPerMillion.input,
     },
     contextWindow: config.contextWindow,

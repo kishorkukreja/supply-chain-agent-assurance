@@ -29,6 +29,7 @@ from test_checks import (
     call,
     review,  # noqa: F401  (fixture)
     skill_sha,
+    use_skill,
     write_skill,
 )
 
@@ -135,7 +136,7 @@ def test_a_failed_call_that_reported_usage_is_in_the_ledger(tmp_path: Path, revi
 
     broken = _LocalModelServer(CutOff)
     try:
-        one = review([], change=lambda s: s["model"].update(baseUrl=broken.base_url))
+        one = review([], change=lambda s: s["roles"]["orchestrator"]["model"].update(baseUrl=broken.base_url))
         out = one.run()
         assert out["status"] == "provider_error"
         [line] = ledger_lines(one)
@@ -317,7 +318,7 @@ class FlakyModel:
 def test_model_calls_are_retried_for_a_timeout_429_and_503(review, failures: list, status: str, calls: int) -> None:
     flaky = FlakyModel(list(failures))
     try:
-        one = review([], change=lambda s: (s["model"].update(baseUrl=flaky.server.base_url),
+        one = review([], change=lambda s: (s["roles"]["orchestrator"]["model"].update(baseUrl=flaky.server.base_url),
                                            s.update(modelTimeoutMs=4000)))
         out = one.run()
         assert out["status"] == status
@@ -331,7 +332,7 @@ def test_model_calls_are_retried_for_a_timeout_429_and_503(review, failures: lis
 def test_a_retry_waits_as_long_as_retry_after_says(review) -> None:
     flaky = FlakyModel([429], retry_after="3")
     try:
-        one = review([], change=lambda s: s["model"].update(baseUrl=flaky.server.base_url))
+        one = review([], change=lambda s: s["roles"]["orchestrator"]["model"].update(baseUrl=flaky.server.base_url))
         assert one.run()["status"] == "no_change_proposed"
         assert flaky.times[1] - flaky.times[0] >= 2.9
     finally:
@@ -426,7 +427,7 @@ def test_after_a_compaction_the_model_still_has_the_rules_the_item_and_the_propo
     one = review(
         [READ, "SUMMARY that names nothing.", "Done."],
         usage=lambda number: (3900, 10) if number == 1 else (100, 10),
-        change=lambda s: (s["model"].update(contextWindow=4000),
+        change=lambda s: (s["roles"]["orchestrator"]["model"].update(contextWindow=4000),
                           s.update(compaction={"enabled": True, "reserveTokens": 500, "keepRecentTokens": 20,
                                                "backgroundTokens": 0})),
     )
@@ -453,9 +454,11 @@ def test_the_version_record_is_saved_at_the_start_and_unchanged_after_a_restart(
     collector = Collector()
     try:
         skill = write_skill(tmp_path, "3", "first rule")
-        one = review(["Done."], change=set_to(
-            skill=str(skill),
-            tracing={"endpoint": collector.url, "sendText": False, "environment": "quillmere-brands"}))
+        def change(settings: dict) -> None:
+            use_skill(skill)(settings)
+            settings["tracing"] = {"endpoint": collector.url, "sendText": False, "environment": "quillmere-brands"}
+
+        one = review(["Done."], change=change)
         one.env = _write_env_file(tmp_path, extra={
             "SARVAM_API_KEY": _LIVE_KEY, "LANGFUSE_SECRET_KEY": "made-up-secret", "LANGFUSE_PROJECT_ID": "made-up",
         })
@@ -464,17 +467,19 @@ def test_the_version_record_is_saved_at_the_start_and_unchanged_after_a_restart(
         changed = "-changed" if git("status", "--porcelain") else ""
         assert versions["code_commit"] == git("rev-parse", "HEAD") + changed
         assert versions["skill_version"] == "3" and versions["skill_sha256"] == skill_sha(skill)
-        assert versions["models"] == {"orchestrator": "glm5.3-flash"}
+        assert versions["models"] == {
+            "orchestrator": "glm5.3", "document_reader": "glm5.3-flash", "item_reviewer": "sarvam-105b"}
         assert len(versions["prompt_sha256"]) == len(versions["settings_sha256"]) == 64
 
         root = next(s for s in _wait_spans(collector, 2, timeout=10) if s["name"] == "review-safety-stock")
         assert root["attributes"]["versions.code_commit"] == versions["code_commit"]
-        assert root["attributes"]["versions.models.orchestrator"] == "glm5.3-flash"
+        assert root["attributes"]["versions.models.orchestrator"] == "glm5.3"
+        assert root["attributes"]["versions.roles.item_reviewer.skill_version"] == "1"
         assert root["attributes"]["versions.settings_sha256"] == versions["settings_sha256"]
 
         write_skill(tmp_path, "4", "second rule")
         settings = json.loads(one.settings.read_text())
-        settings["model"]["modelId"] = "another-model"
+        settings["roles"]["orchestrator"]["model"]["modelId"] = "another-model"
         one.settings.write_text(json.dumps(settings))
         assert one.run()["versions"] == versions
     finally:

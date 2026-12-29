@@ -1,0 +1,11 @@
+# Mapping for the item reviewer of the Quillmere review team (agent/). It reads planning data and changes nothing.
+# Unmapped tools are blocked by default.
+
+agent: quillmere-item-reviewer
+mode: enforce
+unmapped_default: block
+
+tools:
+  get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}}
+  get_demand_history:     {action: ReadData, params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}}
+  get_inventory_position: {action: ReadData, params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}}

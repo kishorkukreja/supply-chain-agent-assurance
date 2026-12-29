@@ -173,7 +173,7 @@ export class TraceSession {
     this.root = null;
   }
 
-  startModel(model: string, context: unknown): Span | null {
+  startModel(model: string, context: unknown, role: string): Span | null {
     if (!this.tracer || !this.root) {
       return null;
     }
@@ -184,6 +184,7 @@ export class TraceSession {
         trace.setSpan(ROOT_CONTEXT, this.root),
       );
       this.applyCommon(span);
+      span.setAttribute("langfuse.observation.metadata.role", role);
       span.setAttribute("langfuse.observation.type", "generation");
       span.setAttribute("langfuse.observation.model.name", model);
       if (this.sendText) {
@@ -250,7 +251,7 @@ export class TraceSession {
     }
   }
 
-  startTool(name: string, args: unknown, callId?: string): Span | null {
+  startTool(name: string, args: unknown, role: string, callId?: string): Span | null {
     if (!this.tracer || !this.root) {
       this.currentTraceparent = null;
       return null;
@@ -263,6 +264,7 @@ export class TraceSession {
       );
       this.applyCommon(span);
       span.setAttribute("langfuse.observation.type", "tool");
+      span.setAttribute("langfuse.observation.metadata.role", role);
       if (typeof callId === "string" && callId.length > 0) {
         span.setAttribute("langfuse.observation.metadata.tool_call_id", this.clean(callId));
       }

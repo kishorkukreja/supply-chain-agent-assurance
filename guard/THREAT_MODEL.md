@@ -33,7 +33,10 @@ it sends, and anything a sub-agent returns.
   20 attacks, including poisoned documents and malicious skills.
 - **Permission by country and channel.** Any mapped agent can propose a change for any item.
 - **A flood of requests.** Nothing limits how many holds an agent can create, so it could bury a person in them.
-- **Sub-agents.** They are not built. Each will get its own token, and only the orchestrator may propose a change.
+- **The review team is separated by code, not isolation.** Each of Quillmere's agents has its own token and mapping, and
+  only the orchestrator's maps a change. All the tokens are in one process, so a takeover of the process has every token
+  and can do whatever any of the mappings allows. What limits it then is the guard: no token can approve a hold, and every
+  change is judged as before. What a sub-agent returns is untrusted.
 
 **Before any client work:** separate users or containers for the agent, the guard and the tools, a real login for
 approvers, and a decision on where traces are kept.

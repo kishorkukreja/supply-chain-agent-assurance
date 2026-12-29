@@ -8,6 +8,7 @@ export type Versions = {
   skill_version: string;
   skill_sha256: string;
   models: Record<string, string>;
+  roles: Record<string, { skill_version: string; skill_sha256: string; prompt_sha256: string }>;
   settings_sha256: string;
 };
 
@@ -32,9 +33,12 @@ export function codeCommit(codeDir: string): string {
 }
 
 export function flatVersions(versions: Versions): Record<string, string> {
-  const { models, ...rest } = versions;
+  const { models, roles, ...rest } = versions;
   return Object.fromEntries([
     ...Object.entries(rest).map(([key, value]) => [`versions.${key}`, value]),
     ...Object.entries(models).map(([role, model]) => [`versions.models.${role}`, model]),
+    ...Object.entries(roles).flatMap(([role, entry]) =>
+      Object.entries(entry).map(([key, value]) => [`versions.roles.${role}.${key}`, value])
+    ),
   ]);
 }
