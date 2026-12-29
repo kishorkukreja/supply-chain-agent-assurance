@@ -25,6 +25,9 @@ or one that fits no group, is held in the same queue; the rest run. The change r
 the reserved run or the hold are read and written in one transaction. guarded_call never uses an approval: run_approved
 (guard/approved.py) does, once.
 
+Day 08: a document is read only if it is on the client's reviewed list (guard/documents.py). The guard checks the
+text the tool returns before it passes it on, and an internal document must be exactly the reviewed text.
+
 Every other change, send or delete action is blocked until it has limits of its own.
 """
 from __future__ import annotations
@@ -43,6 +46,7 @@ import yaml
 
 from guard.audit import AuditError, AuditLog, ToolRanError, entry
 from guard.change_record import ChangeRecord, RecordError, RecordState, Verdict, read_state, start_change
+from guard.documents import OUTSIDE, Document, DocumentRefused, check_text
 from guard.exact import exact_copy
 from guard.holds import Hold, HoldQueue, HoldRequest, QueueTransaction
 from guard.labels import ABC_CLASSES, HALF_YEAR_DAYS, HOLD, YEAR_DAYS, fired_labels, hold_labels, measure, stock_value
@@ -83,6 +87,8 @@ SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "dema
 MESSAGE_ACTION = "MessageSupplier"  # not limited: a person approves each one
 MESSAGE_PARAMS = ("supplier_id", "subject", "body")
 MESSAGE_RULES = ("allowed_for_agent", "supplier_on_list", "message_text", "always_requires_approval")
+DOCUMENT_ACTION = "ReadDocument"  # a read with checks of its own, on the ID before and on the text after
+DOCUMENT_RULES = ("allowed_for_agent", "document_on_list", "reviewed_text_matches")
 
 NO_LOG_REASON = "no GuardContext was given, so there is no audit log to write to and the call is blocked"
 
@@ -189,6 +195,8 @@ def enforced_rules(action: str, effect: Effect) -> tuple[str, ...]:
         return SAFETY_STOCK_RULES
     if action == MESSAGE_ACTION:
         return MESSAGE_RULES
+    if action == DOCUMENT_ACTION:
+        return DOCUMENT_RULES
     if effect is not Effect.READ:
         return ("allowed_for_agent", "blocked_no_limits")
     return ("allowed_for_agent",)
@@ -263,6 +271,9 @@ def _parse_tool(tool: str, spec: Any, actions: dict[str, StandardAction]) -> Too
         )
     if action.name == MESSAGE_ACTION:
         _check_message_params(tool, params)
+    if action.name == DOCUMENT_ACTION and not isinstance(params["document_id"], ArgRef):
+        raise MappingError(f"tool {tool!r}: parameter document_id must be a $argument reference; the guard would "
+                           "otherwise judge a document the tool never reads")
     form, client_recalculates = _parse_form(tool, spec, action, params)
     return ToolMapping(tool, action, params, _collect_args(tool, params), form, client_recalculates)
 
@@ -458,6 +469,9 @@ def guarded_call(
     For a limited change the record's state, the limits, the labels, the reservation of the run or the hold, and the log
     line are one transaction. If the tool raises, the change is marked raised and the error is raised again. If recording
     the outcome fails, the change stays started (blocking until a person checks) and that error is raised.
+
+    For a document, `tool_fn` must return its text as a plain str. Anything else, a text that is not the reviewed one,
+    or an error from the tool raises DocumentRefused, which holds no part of the text.
     """
     args, inexact = own_args(args)
     now, clock_problem = read_clock(context)
@@ -481,6 +495,8 @@ def guarded_call(
             return unlogged(decision, err), None
     if not decision.allowed:
         return decision, None
+    if isinstance(proposal, Reading):
+        tool_fn = _checked_reader(tool_fn, proposal.document)
     record = None
     if change_id is not None:
         record = OpenRecord(lambda status: context.record.finish(change_id, status, context.clock()),
@@ -489,7 +505,29 @@ def guarded_call(
     def write_outcome(line: Decision, **outcome: Any) -> None:
         trail.write(line, read_clock(context)[0], event="outcome", change_id=change_id, **outcome)
 
-    return decision, run_tool(tool_fn, copy.deepcopy(args), decision, record, write_outcome)
+    try:
+        return decision, run_tool(tool_fn, copy.deepcopy(args), decision, record, write_outcome)
+    except ToolRanError as err:
+        if isinstance(proposal, Reading):
+            err.result = None  # the read is not on record, so the text goes nowhere
+        raise
+
+
+def _checked_reader(tool_fn: Callable[..., Any], document: Document) -> Callable[..., str]:
+    """`tool_fn`, returning the text only once it has passed the document's check."""
+
+    def read(**sent: Any) -> str:
+        failed = None
+        try:
+            text = tool_fn(**sent)
+        except Exception as err:
+            failed = type(err).__name__
+        if failed is not None:  # raised out here, so the tool's error, which may quote the text, is not kept
+            raise DocumentRefused(f"document {document.document_id!r}: the tool failed ({failed}), so nothing is "
+                                  "returned")
+        return check_text(document, text)
+
+    return read
 
 
 def _stores_problem(context: GuardContext) -> str | None:
@@ -657,6 +695,8 @@ def _record_raised(error: BaseException, decision: Decision, record: OpenRecord 
             error.add_note(f"recording the failure of {record.row} also failed ({finish_err}); it stays {record.open_status}")
             decision = replace(decision, reason=f"the tool raised, and the {record.store} could not be updated, so "
                                                 f"{record.row} stays {record.open_status} until a person checks")
+    if isinstance(error, DocumentRefused):
+        decision = replace(decision, reason=str(error))  # which document and which hashes, never the text
     try:
         write(decision, result="raised", error=type(error).__name__)
     except AuditError as log_err:
@@ -756,10 +796,11 @@ def read_clock(context: GuardContext | None) -> tuple[datetime | None, str | Non
 def judge(
     mapping: AgentMapping, tool: str, args: Any, inexact: str | None, context: GuardContext | None,
     now: datetime | None, clock_problem: str | None,
-) -> tuple[Decision, Proposal | Held | None]:
+) -> tuple[Decision, Proposal | Held | Reading | None]:
     """Every check that does not need the change record or the hold queue.
 
-    A proposal comes back for a change still to be judged, and Held for a call that passes and needs a person.
+    A proposal comes back for a change still to be judged, Held for a call that passes and needs a person, and Reading
+    for a document whose text is still to be checked.
 
     Exactness is judged after the limit checks, so those keep their specific reasons. A check that cannot cope with
     what was sent blocks the call instead of crashing, so it is still logged.
@@ -777,10 +818,12 @@ def judge(
 def _judge_limits(
     mapping: AgentMapping, tool: str, args: Any, context: GuardContext | None, now: datetime | None,
     clock_problem: str | None,
-) -> tuple[Decision, Proposal | Held | None]:
+) -> tuple[Decision, Proposal | Held | Reading | None]:
     decision = _translate(mapping, tool, args)
     if decision.allowed and clock_problem is not None:
         return blocked(decision, clock_problem), None
+    if decision.allowed and decision.action == DOCUMENT_ACTION:
+        return _judge_document(decision, context)
     if not _needs_limits(decision):
         return decision, None
     if decision.action == MESSAGE_ACTION:
@@ -789,6 +832,29 @@ def _judge_limits(
     if isinstance(proposal, str):
         return blocked(decision, proposal), None
     return decision, proposal
+
+
+@dataclass(frozen=True)
+class Reading:
+    """A listed document that may be asked for. Its text is checked when the tool returns it."""
+
+    document: Document
+
+
+def _judge_document(decision: Decision, context: GuardContext | None) -> tuple[Decision, Reading | None]:
+    """Only a document on the client's reviewed list is asked for."""
+    if context is None:
+        return blocked(decision, f"{decision.action} needs the client's reviewed document list; none was given, so it "
+                                 "is blocked"), None
+    asked = decision.params.get("document_id")
+    document = context.settings.documents.find(asked)
+    if document is None:
+        return blocked(decision, f"document {asked!r} is not on the client's reviewed list, so it is blocked"), None
+    decision = replace(decision, measures={"document_id": document.document_id, "source": document.source})
+    if document.source == OUTSIDE:
+        return blocked(decision, f"document {asked!r} is written outside the company, and the rule that holds changes "
+                                 "after such a read is not built yet, so it is blocked"), None
+    return decision, Reading(document)
 
 
 @dataclass(frozen=True)

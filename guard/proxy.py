@@ -4,12 +4,14 @@
         --upstream <url> [--host 127.0.0.1] [--port 8800]
 
 The agent token chooses its reviewed mapping on every request. Every tools/call goes through
-guarded_call; an unavailable guard or store therefore fails closed.
+guarded_call; an unavailable guard or store therefore fails closed. A document reply is built again from the checked
+text alone.
 """
 from __future__ import annotations
 
 import argparse
 import hmac
+import json
 import os
 import signal
 import socket
@@ -27,7 +29,10 @@ import mcp.types as types
 
 from guard.audit import AuditLog, ToolRanError
 from guard.change_record import ChangeRecord
-from guard.guard import Effect, GuardContext, Outcome, guarded_call, load_actions, load_mapping
+from guard.documents import DocumentRefused
+from guard.guard import (
+    DOCUMENT_ACTION, Effect, GuardContext, Outcome, guarded_call, load_actions, load_mapping,
+)
 from guard.holds import HoldQueue, same_name
 from guard.planning_data import load_planning_data
 from guard.runner import Runner
@@ -136,8 +141,11 @@ class GuardProxy:
         arguments = {} if params.arguments is None else params.arguments
         mapped = agent.mapping.tools.get(name)
         effect = mapped.action.effect if mapped is not None else None
-        def tool_fn(**sent: Any) -> types.CallToolResult:
-            return self.upstream.call(name, sent)
+        document = mapped is not None and mapped.action.name == DOCUMENT_ACTION
+
+        def tool_fn(**sent: Any) -> Any:
+            answer = self.upstream.call(name, sent)
+            return _document_text(answer) if document else answer
 
         try:
             decision, result = await anyio.to_thread.run_sync(
@@ -149,6 +157,8 @@ class GuardProxy:
                 "ran_not_logged",
                 "The tool DID run, but the guard could not log the outcome. A person must check. Do not send it again.",
             ), None, "ToolRanError"
+        except DocumentRefused:
+            return _error("failed", "The document was not returned. A person must check it."), None, "DocumentRefused"
         except UpstreamToolError as err:
             if effect is Effect.READ:
                 return _error("failed", _read_failure(err.server_text)), None, "UpstreamToolError"
@@ -171,6 +181,8 @@ class GuardProxy:
                 ))],
             )
             return held, decision, None
+        if document:
+            return _document_reply(decision.params["document_id"], result), decision, None
         allowed = types.CallToolResult(
             meta={STATUS: "allowed"}, content=result.content,
             structured_content=result.structured_content, is_error=False,
@@ -197,6 +209,21 @@ class GuardProxy:
             )
         except Exception:
             pass
+
+
+def _document_text(result: types.CallToolResult) -> Any:
+    """The text in the tool server's answer, or None, which the guard refuses."""
+    data = result.structured_content
+    return data.get("text") if isinstance(data, dict) else None
+
+
+def _document_reply(document_id: str, text: str) -> types.CallToolResult:
+    """Built from the checked text alone: the server's own content, which a model reads first, could differ from it."""
+    data = {"id": document_id, "text": text}
+    return types.CallToolResult(
+        meta={STATUS: "allowed"}, content=[types.TextContent(type="text", text=json.dumps(data))],
+        structured_content=data, is_error=False,
+    )
 
 
 def _error(status: str, text: str, hold_id: int | None = None) -> types.CallToolResult:

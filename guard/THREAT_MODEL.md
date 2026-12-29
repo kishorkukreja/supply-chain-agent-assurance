@@ -24,6 +24,7 @@ it sends, and anything a sub-agent returns.
 | 10 | The guard is down or its records are damaged | Calls fail. The guard never lets a call through because something broke | `test_proxy.py`, `test_audit.py` | Anyone with the guard's user account can edit the log. It is not tamper-proof |
 | 11 | Keys or client text leak through traces | Known keys are removed. Text can only be sent for made-up data. The guard never waits on the trace server | `test_tracing.py`, `agent/tests` | Only keys the guard and agent know about are removed |
 | 12 | The guard's own data is wrong or old | Missing, broken or old data blocks the change | `test_planning_data.py`, `test_shelf_space_age.py` | Believable but wrong data. Data contracts come in week 4 |
+| 13 | A document nobody reviewed, or a changed SOP, gives the agent its instructions | Only listed documents are read. An internal one must have the reviewed SHA-256. The reply holds only the checked text | `test_documents.py` | A changed SOP raises no alarm by itself: the read is refused and logged. Error text of other reads still reaches the agent |
 
 ## Not covered yet
 

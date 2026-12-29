@@ -103,10 +103,11 @@ def test_mapped_read_tool_is_translated_with_fixed_values(mapping):
 
 def test_mapped_tool_runs_once(mapping, tmp_path):
     tool = FakeTool()
-    decision, result = guarded_call(mapping, "read_document", {"id": "DOC_0012"}, tool, context(tmp_path))
+    decision, result = guarded_call(mapping, "get_policy", {"sku": "HC0001", "site": "UK_NORTH"}, tool,
+                                    context(tmp_path))
     assert decision.allowed
     assert result == "ran"
-    assert tool.calls == [{"id": "DOC_0012"}]
+    assert tool.calls == [{"sku": "HC0001", "site": "UK_NORTH"}]
 
 
 def test_reference_mapping_effects_come_from_actions(mapping, actions):

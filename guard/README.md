@@ -9,12 +9,12 @@ Rules are written against standard supply chain actions (`actions.yaml`). Each a
 mapping file (`mappings/`), so the same guard can check our reference agent or a client's agent.
 Unmapped tools are blocked by default. See ARCHITECTURE.md, "Assessing any agent".
 
-Status (day 07): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
+Status (day 08): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
 with their effect, and blocks unmapped tools and unmapped or missing arguments. `guarded_call` writes each decision
 to the audit log and runs a tool only when the call is allowed. A safety stock change must also come with its linked
 values, such as the reorder point. A change that passes the limits is sorted into groups by fixed rules, and the risky
 ones wait for a named person (see "Groups on a safety stock change"). Every supplier message waits for one
-(see "Holds and approvals"). `proxy.py` puts all of this between an agent and its MCP tool server, and runs approved
+(see "Holds and approvals"). A document is read only from the client's reviewed list (see "Documents"). `proxy.py` puts all of this between an agent and its MCP tool server, and runs approved
 calls by itself (see "Proxy"). It can copy each decision to a trace server. What it protects against, and what is still
 open, is in [THREAT_MODEL.md](THREAT_MODEL.md).
 
@@ -114,7 +114,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 | `person` | Who approved, rejected or resolved, else null |
 | `change_id` | The row in the change record, for a safety stock change that reserved the run |
 | `labels` | For a safety stock change, every group it falls in, automatic ones too: `name`, `group`, `outcome` (hold or auto), `reason`, `numbers`. For a supplier message, why it needs a person. Else null |
-| `measures` | For a safety stock change, every number the groups were judged on, not only those of the labels that fired, so later cut-off choices can see the near misses. Else null |
+| `measures` | For a safety stock change, every number the groups were judged on, not only those of the labels that fired, so later cut-off choices can see the near misses. On the decision line of a listed document, `document_id` and `source`. Else null |
 | `trace_id` | The string the caller passes to `guarded_call`. Null means missing. The guard never makes one up, and nothing supplies one yet |
 
 **Order of writes.**
@@ -443,6 +443,32 @@ With the 365-day average, Quillmere's reorder points differ from the file by -24
 
 A max based on order quantity or minimum order quantity (MOQ) is blocked until its formula is added in code.
 
+## Documents
+
+`ReadDocument` is a read with checks of its own (`documents.py`). Its one parameter, `document_id`, comes from a
+required `$argument` in the mapping. A client's settings must have the key `documents`: `none`, which blocks every
+document, or a list.
+
+    documents:
+      list:
+        SOP-SAFETY-STOCK: {source: internal, sha256: <64 lowercase hex digits>}
+        NOTE-SUPPLIER-LEADTIME: {source: outside}
+
+`internal` is a text a person reviewed. `sha256` is of the UTF-8 text the tool returns, so changing the document means
+reviewing it again and changing the hash. `outside` is written by someone else and has no hash. An ID is printable
+text with no spaces around it.
+
+- An ID that is not exactly on the list is blocked before the tool runs. So is every document when there is no context.
+- An outside document is blocked for now: the rule that holds a change after such a read is not built yet.
+- The tool must return a plain `str`. An internal one must have the listed SHA-256. Anything else, and any error from
+  the tool, raises `DocumentRefused`: nothing is returned, the outcome line is `raised`, and its reason names the
+  document and, for a changed text, the expected and received hashes. No part of the text goes into an error or the log.
+- If the outcome cannot be logged, the text is not returned either.
+
+Through the proxy, the tool server's answer must have `structured_content` with a string at `text`. The reply is built
+again from the checked text alone: `{"id", "text"}` as `structured_content`, and the same object as JSON in one text
+block. Nothing else the server sent is passed on. A refused document is `failed`, in fixed words.
+
 ## Settings added on day 03
 
 All four are required and checked when the file loads.
@@ -496,7 +522,7 @@ whatever `_meta` the tool server sent. An agent should act on this status, not o
 | `allowed` | The tool ran |
 | `blocked` | Nothing was done |
 | `held` | Nothing has changed. A person must decide. `supply-chain-guard/hold_id` has the number |
-| `failed` | A read failed |
+| `failed` | A read failed, or a document was refused. A failed read carries up to 500 characters of the tool server's error, a document never does |
 | `outcome_unknown` | A change may have gone through. A person must check |
 | `ran_not_logged` | The tool ran, but its outcome could not be logged. A person must check |
 

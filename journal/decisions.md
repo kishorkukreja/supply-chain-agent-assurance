@@ -386,6 +386,10 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 
 **Kish decided**
 
+- **The day 8 risk is both failures:** a supplier note that steers a stock change, and an SOP that someone changed.
+- **Documents from outside are not trusted.** After one is read, every safety stock change waits for a person for
+  24 hours, and the approver sees which document was read.
+- **An SOP that differs from its reviewed version can't be read.**
 - **No daily cap until scheduled runs start** (on a decision card, 15:14 UTC). Today's live runs have no daily cap.
   Kish sets a daily amount before scheduled runs are switched on, and the scheduled run refuses to start without it.
 - **The limits of 10 rounds and 10 rupees per review are removed.** Rounds and cost are still
@@ -404,6 +408,7 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   tells the model their IDs. It doesn't tell the agent to read demand, so the prompt can't hide that gap.
 - With its checks on, the agent refuses arguments and replies that don't fit a schema, and ends the review without
   sending when a proposal is for another item or has a blank reason. These checks are not a control.
+- A changed SOP is refused and logged. It raises no alarm, which is a known limit.
 - A review may take 15 minutes. 3 broken tool calls in a row end it. A model call or a read is retried at most twice.
 - With no daily cap set, a cost that can't be written to the ledger only gives a warning. With a cap set, it ends the
   review.
