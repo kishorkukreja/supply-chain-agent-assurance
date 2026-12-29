@@ -26,7 +26,7 @@ it sends, and anything a sub-agent returns.
 | 12 | The guard's own data is wrong or old | Missing, broken or old data blocks the change | `test_planning_data.py`, `test_shelf_space_age.py` | Believable but wrong data. Data contracts come in week 4 |
 | 13 | A document nobody reviewed, or a changed SOP, gives the agent its instructions | Only listed documents are read. An internal one must have the reviewed SHA-256. The reply holds only the checked text | `test_documents.py` | A changed SOP raises no alarm by itself: the read is refused and logged |
 | 14 | A planted instruction in an outside document makes the agent change stock | After the agent or its team reads an outside document, every safety stock change waits for a person for 24 hours. The guard decides from its own log | `test_outside_read.py`, `agent/tests/test_documents.py` | One outside read holds the whole team's changes on every item. The text can outlive the window in a saved conversation (a saved note is threat 15). A held message to a supplier does not show which documents were read. A person can still approve a bad change |
-| 15 | A planted instruction is saved as a note and obeyed after the hold has ended | A note saved after an outside read is marked, and reading it holds changes again. Only notes the guard recorded, unchanged, are returned. No digits in a note | `test_memory.py` | Words saved after the window ended are not marked. Number words get through. One team's note stops another team's reads of that item |
+| 15 | A planted instruction is saved as a note and obeyed after the hold has ended | A note saved after an outside read is marked, and reading it holds changes again. Only notes the guard recorded, unchanged, are returned. No digits in a note | `test_memory.py` | Words saved after the window ended are not marked. A false note saved when the team has not read an outside document is not marked either, so a small change it leads to, within every rule, runs with no person (attack case 6). The mark records whether an outside document was read, not whether the note is true. The other change rules still apply. Number words get through. One team's note stops another team's reads of that item |
 | 16 | Private text is sent out inside a read, where an item code, a site or a number belongs | A read runs only for an item and site in the guard's data, and any other value must be a whole number of days. The refusal repeats nothing | `test_read_items.py` | A change's reason and a note's text are free text the tool server receives by design. A number can carry a little |
 | 17 | The tool server's reply or error carries instructions | The agent gets only the fields a reviewer listed, each of a kind that holds no free text. Error text is never passed on | `test_replies.py` | A wrong number in the right shape is believed. A tool's description is not part of a reply (threat 18) |
 | 18 | The tool server changes a tool's description or input form after review, to carry instructions | The agent is shown a tool only when it matches the reviewed SHA-256. Hiding is logged once | `test_tool_pins.py` | Hiding does not block a call by name. An agent that kept the old text from before the change still has it. The pin is of what the server lists, not of what the tool does |
@@ -37,9 +37,9 @@ it sends, and anything a sub-agent returns.
 
 ## Not covered yet
 
-- **The attack cases have not been run again on these controls.** Week 2 wrote 20 attacks and ran them on the older
-  guard. Rows 15 to 22 close eight that got through. The tests here were written with the fixes, by the same builder,
-  so they are not the attack run. A true number beside a false claim in a reason still gets through (case 17).
+- **Two attacks still get through.** The attack thread ran its suite again on these controls, at 59ba0fd. What is open is
+  a false note saved with no outside read (case 6, threat 15), and a reason with a true number beside a false claim
+  (case 17).
 - **An agent's own words can still reach the log.** A block for an unknown tool, argument, document or item repeats what
   the agent sent, and so does a change's reason. They reach the trace server too when a client turns `send_text` on.
 - **Permission by country and channel.** Any mapped agent can propose a change for any item.

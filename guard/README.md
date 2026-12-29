@@ -622,6 +622,8 @@ approver sees `NOTE-X, through a saved note`. A note saved after that read carri
   get through, as do numbers written in characters that are not digits, such as Chinese numerals.
 - The mark follows the hold's window. Text that an agent still has from an outside read after the window has ended, and
   then saves, is not marked.
+- The mark records whether an outside document was read, not whether the note is true. A false note saved with no outside
+  read is not marked, so a small change it leads to runs with no person if it passes the other change rules.
 - The tool server keeps one note per item, place, kind and text, whoever saved it. So a note of one team makes another
   team's reads of that item fail.
 - An agent whose mapping has no `save_memory` is blocked, but its call is logged like any unmapped call, text included.
