@@ -1,6 +1,7 @@
 """Short, single-attempt connections from the guard proxy to the real MCP tool server."""
 from __future__ import annotations
 
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -13,6 +14,27 @@ import mcp.types as types
 
 
 LIST_TIMEOUT = 5.0  # seconds. A list is read before every call, and a change is a call and a read back of 20 s each.
+
+
+# Loggers on the road to the tool server. When a reply cannot be read, the MCP library logs the failure with the reply's
+# text in the message or, through pydantic, in the traceback, and httpx logs the server's own status line. "client" is the
+# name the library's session code uses, outside the "mcp" tree.
+SERVER_REPLY_LOGGERS = ("mcp.client", "client", "httpx2", "httpcore2")
+
+
+def keep_replies_out_of_logs() -> None:
+    """Stop these loggers and every logger under them from writing anything, to a log or to stderr.
+
+    The guard says that a reply was unusable in its own words, and never with the reply's. Raising the level is what stops
+    a record being made; no propagation and a null handler are for a handler someone attached below, and for Python's
+    fallback that prints a warning to stderr when no handler is found.
+    """
+    for name in SERVER_REPLY_LOGGERS:
+        logger = logging.getLogger(name)
+        logger.setLevel(logging.CRITICAL + 1)
+        logger.propagate = False
+        if not any(isinstance(handler, logging.NullHandler) for handler in logger.handlers):
+            logger.addHandler(logging.NullHandler())
 
 
 class UpstreamError(RuntimeError):
@@ -28,6 +50,7 @@ class Upstream:
         self.url = url
         self.key = key
         self.timeout = timeout
+        keep_replies_out_of_logs()
 
     def call(self, name: str, arguments: dict[str, Any]) -> types.CallToolResult:
         """Run in guarded_call's worker thread. session.call_tool sends exactly one tools/call request."""

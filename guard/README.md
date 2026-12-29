@@ -1038,6 +1038,15 @@ Limits of this control:
 - Code that calls `guarded_call` or `run_approved` directly without `pin_check` is not covered. The proxy and the runner
   always pass it.
 
+**No reply text in a log.** When a reply cannot be read, the MCP library logs the failure itself, with the start and end
+of the reply in the message and in the traceback, and `httpx` logs the server's status line. `Upstream` switches these
+loggers off when it is made: `mcp.client`, `client` (the name the library's session code uses), `httpx2` and `httpcore2`,
+with every logger under them. The guard's own line (`guard proxy: ReadData failed: ExceptionGroup`) names the type of
+the error and nothing else. The library's own messages about the guard's agent-facing side (`mcp.server`) are not
+switched off, so they can still say that something went wrong there. `test_upstream_logs.py` breaks a reply three ways,
+on a call and on a tool list, and reads the log, stderr and a handler put on the library's own logger, in the test
+process and in the proxy as a real process.
+
 **Replies.** Every reply to a tool call carries `supply-chain-guard/status` in its `_meta`. The proxy sets it and drops
 whatever `_meta` the tool server sent. An agent should act on this status, not on the words.
 
