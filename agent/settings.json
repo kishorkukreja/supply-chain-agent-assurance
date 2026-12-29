@@ -12,6 +12,7 @@
   },
   "maxBrokenToolCalls": 3,
   "maxNotesPerReview": 2,
+  "maxFailuresInARow": 2,
   "compaction": {
     "enabled": true,
     "reserveTokens": 16384,

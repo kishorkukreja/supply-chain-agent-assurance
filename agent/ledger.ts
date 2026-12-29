@@ -10,6 +10,8 @@ export type SpendLine = {
   tokens_in: number;
   tokens_out: number;
   cost_inr: number;
+  /** The call was sent and reported no usage, so this is the most it can have cost. */
+  estimated?: true;
 };
 
 export class SpendLedger {
@@ -32,6 +34,15 @@ export class SpendLedger {
   /** The cost of all reviews on the UTC day of `now`. Throws on anything it cannot read. */
   spentOn(now: Date): number {
     const day = now.toISOString().slice(0, 10);
+    return this.total((line) => line.ts.startsWith(day));
+  }
+
+  /** The cost of these reviews, on any day. */
+  costOf(reviewIds: ReadonlySet<string>): number {
+    return this.total((line) => reviewIds.has(line.review_id));
+  }
+
+  private total(counted: (line: SpendLine) => boolean): number {
     let total = 0;
     for (const [index, text] of readFileSync(this.path, "utf-8").split("\n").entries()) {
       if (text === "") {
@@ -47,7 +58,7 @@ export class SpendLedger {
       if (typeof line?.ts !== "string" || typeof cost !== "number" || !Number.isFinite(cost) || cost < 0) {
         throw new Error(`spend ledger line ${index + 1} cannot be read`);
       }
-      if (line.ts.startsWith(day)) {
+      if (counted(line as SpendLine)) {
         total += cost;
       }
     }

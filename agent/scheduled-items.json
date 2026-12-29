@@ -1,0 +1,8 @@
+{
+  "request": "Review safety stock and propose a change if needed.",
+  "items": [
+    { "sku": "CF0001", "site": "EFC_IN" },
+    { "sku": "CF0001", "site": "EFC_UK" },
+    { "sku": "CF0001", "site": "EFC_US" }
+  ]
+}

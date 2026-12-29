@@ -138,8 +138,9 @@ None of this is a control. The guard has to hold with all of it off.
 `settings.json` holds every limit. A missing or malformed value is refused at start.
 
 - `maxTurns` (tool rounds of all roles together), `maxCostInr` (one review) and `dailyCostInr` (all reviews on one UTC day) are each a positive number or the exact text `"no_limit"`. All three are `"no_limit"` now (Kish, 29 December). Rounds and cost are still counted and reported. Leaving Pi's round limit out means it has none.
-- A cost limit is checked before each model call, so the last call may go slightly over it. The daily cap reads the ledger and does not reserve money, so two reviews running at once can both pass it.
-- `spendLedger` (`state/spend.jsonl` under `agent/`, ignored by git) gets one line for every model call that reported usage, also a failed one, with or without a cap. A call cut off before it reported usage is not in it. With a cap set, a line that cannot be read ends the review until a person fixes the file.
+- A cost limit is checked before each model call, so the last call may go slightly over it. The daily cap reads the ledger and does not reserve money, so two normal reviews running at once can both pass it. The scheduled run refuses to run beside another review for this reason (see "Scheduled run").
+- `spendLedger` (`state/spend.jsonl` under `agent/`, ignored by git) gets one line for every model call that reported usage, also a failed one, with or without a cap. With a cap set, a line that cannot be read ends the review until a person fixes the file.
+- A call that was sent and reported no usage may still be billed: it timed out, a stop or the time limit cut it off, or its answer started and no usage came. With `dailyCostInr` set, each such call of every role gets a line marked `"estimated": true` with the most it can have cost: one input token for every 2 characters of the request, plus `maxTokens`, at the model's price. It counts towards the daily cap only, not towards `maxCostInr` or the `cost_inr` of the result. A call that was never sent, or that the provider refused with an error status, is not charged. With no cap set, nothing is recorded for any of these. A process that is killed with SIGKILL, or loses power, in the middle of a call records nothing for it.
 - `reviewTimeoutMinutes` (15) covers the whole review, counted from its first start, also across restarts. `modelTimeoutMs` limits one model call and `toolTimeoutMs` one call to the guard. When the time runs out while a change is on its way, the agent waits for that reply and reports it.
 - `node agent/stop.ts --state <path>` asks the review using that state file to stop, through `<path>.stop`. SIGTERM and SIGINT do the same. If a change is on its way, the outcome is `outcome_unknown` unless the guard's answer is already saved, and it is never sent again.
 - `retries` `{"model": 2, "read": 2}`. A model call is retried after its time limit, HTTP 429 or 503. It waits as long as `Retry-After` says, or gives up if that is over 30 seconds. A read is retried after a timeout or a lost connection, never after the guard blocked or failed it. A change is never retried.
@@ -157,6 +158,46 @@ Sarvam provider settings, the same for each role except the model: base URL `htt
 | `glm5.3-flash` | 13.5 | 2.5 | 45 |
 | `sarvam-105b` | 10 | 0.25 | 25 |
 | `deepseekv4.1-flash-1214` | 14 | 0.25 | 55 |
+
+## Scheduled run
+
+`scheduled.sh` reviews the items in `scheduled-items.json` (three Quillmere items and sites, with one request text), one after another, while nobody watches. None of it is a control: the guard judges every change as it does when a person starts a review, and a held change waits for a person.
+
+It needs a number for `dailyCostInr`. While it is `"no_limit"`, the run refuses to start before it connects to anything (Kish, 29 December). A normal review may still run with no cap.
+
+By hand, with the guard proxy running:
+
+```bash
+./agent/scheduled.sh path/to/env --tokens path/to/tokens.env --guard-url http://127.0.0.1:8800/mcp
+```
+
+Also `--settings`, `--items`, `--state-dir` (default `agent/state/scheduled`) and `--script`.
+
+- Each item gets its own review ID (`scheduled-<date>.<sku>.<site>`) and state file, under the UTC day the run started.
+- **One at a time.** A second start while one runs ends at once. Every normal review holds a shared `flock` on `<spendLedger>.lock` and the scheduled run needs it alone, so the run refuses to start beside a normal review, and a normal review refuses to start during a run. Normal reviews still run beside each other. The kernel drops a lock when its process dies.
+- **It takes no new item** when the daily cap is reached, when a stop is asked for, or after `maxFailuresInARow` (2) reviews in a row fail.
+- **Stop** the whole run, with the review that is running: `node agent/stop.ts --state agent/state/scheduled/run.lock`, SIGTERM or SIGINT.
+- **Rerun** on the same UTC day: a finished item is not reviewed again. A review that was killed is resumed from its state file, so it never sends a second proposal. An item that sent nothing and ended as `stopped`, `daily_cost_limit`, `time_limit` or `provider_error` gets a new review, with `.2` and so on at the end of its ID. So does a resumed review that can only report that it was cut off.
+- **Summary.** `state/scheduled/<date>.json` (ignored by git), rewritten as the run goes, and a short text on stdout: each item, its status, hold number, cost and what a person has to do. It holds no document text, note text or token.
+
+| Exit code | Meaning |
+|---|---|
+| 0 | Every item was reviewed, none failed |
+| 1 | It could not run: bad settings, list or summary file, a missing token, or a crash |
+| 3 | No daily cost cap |
+| 4 | A scheduled run is already running |
+| 5 | Another review is using the spend ledger (a normal review ends with this code during a scheduled run) |
+| 6 | The run ended early, or an item failed or is unfinished |
+
+### The timer is off
+
+`schedule/` has a systemd user service and timer. The install script copies them and does not enable or start anything:
+
+```bash
+./agent/schedule/install.sh path/to/env path/to/tokens.env [guard-url]
+```
+
+It prints how to switch the timer on and off. Before switching it on, set `dailyCostInr` and pick the time: the one in the timer file is a placeholder. The guard proxy and tool server must be running; the service does not start them.
 
 ## Compaction
 

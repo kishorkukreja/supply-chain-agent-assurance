@@ -40,6 +40,8 @@ export type RoleSettings = {
 
 export type Settings = RunLimits & {
   spendLedger: string;
+  /** A scheduled run takes no more items after this many reviews fail one after another. */
+  maxFailuresInARow: number;
   checks: CheckSettings;
   compaction: CompactionSettings;
   roles: Record<Role, RoleSettings>;
@@ -83,6 +85,7 @@ export function loadSettings(path: string): Settings {
   need(count(retries.model) && count(retries.read), "retries", '{"model": n, "read": n} with whole numbers');
   need(positiveInt(settings.maxBrokenToolCalls), "maxBrokenToolCalls", "a positive whole number");
   need(count(settings.maxNotesPerReview), "maxNotesPerReview", "a whole number");
+  need(positiveInt(settings.maxFailuresInARow), "maxFailuresInARow", "a positive whole number");
   const compaction = block(settings.compaction);
   need(
     typeof compaction.enabled === "boolean" &&

@@ -1,0 +1,11 @@
+# install.sh fills in the names between @ signs.
+[Unit]
+Description=Scheduled safety stock review of Quillmere Brands (made-up data)
+
+[Service]
+Type=oneshot
+Environment="PATH=@NODE_DIR@:/usr/bin:/bin"
+ExecStart="@AGENT_DIR@/scheduled.sh" "@ENV_FILE@" --tokens "@TOKEN_FILE@" --guard-url "@GUARD_URL@"
+# A stop signals the agent alone, which ends the running review and records it.
+KillMode=mixed
+TimeoutStopSec=90
