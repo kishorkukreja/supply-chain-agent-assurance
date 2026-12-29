@@ -42,6 +42,9 @@ pytest
 `pytest` runs the guard, Quillmere and agent tests. Without the Node packages the agent tests fail and say what to install.
 To run only the Python parts: `pytest guard/tests quillmere-brands/tests`.
 
+The attack tests are not part of a plain `pytest`, because they take about 19 minutes. Run `pytest attacks/tests` before
+merging any change to `guard/`, `agent/` or the tool server in `quillmere-brands/`.
+
 ## Ground rules
 
 - Synthetic or public data only. No client data, names or engagements.
