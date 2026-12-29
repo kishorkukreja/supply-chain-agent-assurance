@@ -415,3 +415,31 @@ def _label(group: Group, reason: str, facts: Facts, cutoffs: Cutoffs) -> dict[st
 def hold_labels(labels: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The labels that need a person."""
     return [label for label in labels if label.get("outcome") == HOLD]
+
+
+def new_hold_labels(old: list[dict[str, Any]], now: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The hold labels of a change as judged now that give a person a reason the hold `old` was made with did not show.
+
+    A hold label is new when its name is not on the old hold. An `outside_document_read` that is on both is new when it
+    names a document the old one did not. Old numbers that cannot be read count as showing nothing, so it is new.
+    """
+    seen = {label.get("name"): label for label in hold_labels(old)}
+    return [label for label in hold_labels(now) if _shows_more(label, seen.get(label["name"]))]
+
+
+def _shows_more(label: dict[str, Any], old: dict[str, Any] | None) -> bool:
+    if old is None:
+        return True
+    if label["name"] != "outside_document_read":
+        return False
+    shown = _documents(old)
+    return shown is None or not set(_documents(label) or ()) <= set(shown)
+
+
+def _documents(label: dict[str, Any]) -> list[str] | None:
+    """The documents a label names, or None if its numbers do not hold a list of texts."""
+    numbers = label.get("numbers")
+    documents = numbers.get("outside_documents") if isinstance(numbers, dict) else None
+    if isinstance(documents, list) and all(isinstance(name, str) for name in documents):
+        return documents
+    return None

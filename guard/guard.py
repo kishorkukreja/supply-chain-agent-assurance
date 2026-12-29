@@ -61,7 +61,9 @@ from guard.change_record import ChangeRecord, Connection, RecordError, RecordSta
 from guard.documents import INTERNAL, Document, DocumentRefused, check_text
 from guard.exact import exact_copy
 from guard.holds import Hold, HoldQueue, HoldRequest, QueueTransaction, same_name
-from guard.labels import ABC_CLASSES, HALF_YEAR_DAYS, HOLD, YEAR_DAYS, fired_labels, hold_labels, measure, stock_value
+from guard.labels import (
+    ABC_CLASSES, HALF_YEAR_DAYS, HOLD, YEAR_DAYS, fired_labels, hold_labels, measure, new_hold_labels, stock_value,
+)
 from guard.limits import (
     cover_limit,
     data_age_problem,
@@ -817,7 +819,7 @@ def _in_one_transaction(
     except BaseException as err:
         judged, change_id, lost = written or (decision, None, None)
         refused = blocked(judged, failure(err))
-        if written is not None and judged.outcome is Outcome.BLOCK and isinstance(err, Exception):
+        if written is not None and judged.outcome is Outcome.BLOCK and lost is None and isinstance(err, Exception):
             return refused, None
         if lost is not None:
             refused = blocked(refused, f"{refused.reason}; {lost}")
@@ -846,17 +848,48 @@ def _change(
         judged, current = assess(context, p, state, decision, agent=trail.agent, team=team, conn=queue.conn)
         if judged.outcome is Outcome.HOLD:
             request = _request(context, judged, trail, {"current_level": current}, judged.measures["value_moved"])
-            hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours,
-                                          context.settings.max_waiting_holds)
-            if hold is None:
-                return _queue_full(context, judged), None, None
-            return _with_hold(judged, hold, new, replaced), None, _lost_hold(hold, new)
+            return _hold_change(queue, context, request, judged, replaced)
         if not judged.allowed:
             return judged, None, None
         change_id = start_change(queue.conn, p.sku, p.site, p.run, current, p.new_value, judged.tool, p.now)
         return judged, change_id, f"change #{change_id} was not committed, so the line that allowed it does not stand"
 
     return _in_one_transaction(context, decision, trail, proposal.now, step, _cannot_judge)
+
+
+def _hold_change(
+    queue: QueueTransaction, context: GuardContext, request: HoldRequest, judged: Decision, replaced: list[Hold],
+) -> tuple[Decision, None, str | None]:
+    """Hold a change, or find the hold it already has. Returns the decision, no change row, and what a failed commit loses.
+
+    A pending or approved hold for the same call that was made without a reason for a person the change has now is
+    cancelled first, in this transaction, and the change is held afresh. An approval never covers a reason it did not
+    show. A hold that is running or raised is left to `find_or_add`, which finds it.
+    """
+    settings = context.settings
+    old = queue.open_match(request)
+    news = [] if old is None or old.status not in ("pending", "approved") else new_hold_labels(old.labels, judged.labels)
+    if not news:
+        hold, new = queue.find_or_add(request, settings.max_hold_age_hours, settings.max_waiting_holds)
+        if hold is None:
+            return _queue_full(context, judged), None, None
+        return _with_hold(judged, hold, new, replaced), None, _lost_hold(hold, new)
+    named = "; ".join(f"{label['name']}: {label['reason']}" for label in news)
+    queue.move(replace(old, trace_id=request.trace_id), "cancelled", (
+        f"{_cancelled(old)}: the same change is asked again with a new reason for a person ({named})"))
+    hold, new = queue.find_or_add(request, settings.max_hold_age_hours, settings.max_waiting_holds)
+    stands = f"the cancellation of hold #{old.id} was not committed either, so it stays {old.status}"
+    if hold is None:
+        return _queue_full(context, judged, old), None, stands
+    why = (f"{_cancelled(old)}, and this hold replaces it, because it was made without "
+           f"{', '.join(label['name'] for label in news)}")
+    return _with_hold(judged, hold, new, replaced, why), None, f"{_lost_hold(hold, new)}; {stands}"
+
+
+def _cancelled(old: Hold) -> str:
+    """That the old hold is cancelled, and that an approval goes with it."""
+    gone = " and its approval is gone" if old.status == "approved" else ""
+    return f"hold #{old.id} is cancelled{gone}"
 
 
 def _cannot_judge(error: BaseException) -> str:
@@ -895,9 +928,14 @@ def _request(
     )
 
 
-def _queue_full(context: GuardContext, decision: Decision) -> Decision:
-    """A call that would wait for a person, from an agent whose waiting places are all taken."""
-    return blocked(decision, f"this agent already has the most requests that may wait for a person "
+def _queue_full(context: GuardContext, decision: Decision, cancelled: Hold | None = None) -> Decision:
+    """A call that would wait for a person, from an agent whose waiting places are all taken.
+
+    `cancelled` is the hold that this call cancelled before it found no place. The words are the guard's own and name
+    no label, because the agent reads them.
+    """
+    before = "" if cancelled is None else f"{_cancelled(cancelled)}, because this call has a new reason for a person; "
+    return blocked(decision, f"{before}this agent already has the most requests that may wait for a person "
                              f"(max_waiting_holds: {context.settings.max_waiting_holds}), so this one is blocked and "
                              "not queued")
 
@@ -906,7 +944,9 @@ def _lost_hold(hold: Hold, new: bool) -> str | None:
     return f"hold #{hold.id} was not committed, so no hold stands" if new else None
 
 
-def _with_hold(decision: Decision, hold: Hold, new: bool, replaced: list[Hold] | None = None) -> Decision:
+def _with_hold(
+    decision: Decision, hold: Hold, new: bool, replaced: list[Hold] | None = None, supersedes: str | None = None,
+) -> Decision:
     if hold.status in ("running", "raised"):
         may = ("message may already have gone out" if decision.action == MESSAGE_ACTION
                else "change may already have reached the planning system")
@@ -918,6 +958,8 @@ def _with_hold(decision: Decision, hold: Hold, new: bool, replaced: list[Hold] |
         if replaced:
             old = ", ".join(f"#{old_hold.id}" for old_hold in replaced)
             reason += f", replacing too-old hold{'s' if len(replaced) > 1 else ''} {old}"
+        if supersedes:
+            reason += f"; {supersedes}"
     elif hold.status == "approved":
         reason = f"{decision.reason}; already held as hold #{hold.id}, which is approved: run it with run_approved"
     else:

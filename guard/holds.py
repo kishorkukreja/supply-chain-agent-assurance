@@ -10,7 +10,8 @@ States of a hold:
   not_applied  a person checked and found that it did not
   rejected     a person refused it, or withdrew the approval
   expired      a pending one was too old to approve, or an approved one was not run in time
-  cancelled    the call changed, or the guard's checks no longer pass; the approval is gone
+  cancelled    the call changed, or the guard's checks no longer pass; the approval is gone. A pending or approved safety
+               stock change is also cancelled when it is asked again with a new reason for a person (guard.py)
 
 A pending hold has the client's maximum-age deadline. An old row without one is too old too. A too-old pending hold
 stays listed until a person rejects it or approves it in vain, or the same call is made again. Approving a hold in time
@@ -22,6 +23,8 @@ row change. Every operation
 is one transaction, and the line for a state change is in the audit log before that transaction commits. The exception
 is done and raised: they are committed first and the outcome line follows, as for a safety stock change.
 The fingerprint finds an identical call. It is not tamper protection: whoever can write to the file can change both.
+Asking again finds the same hold, unless a safety stock change now has a reason for a person that the hold was made
+without: the guard then cancels the old hold, pending or approved, and adds a new one with the labels as judged now.
 """
 from __future__ import annotations
 
@@ -44,7 +47,7 @@ VERSION = "1"
 STATUSES = ("pending", "approved", "running", "done", "raised", "applied", "not_applied", "rejected", "expired", "cancelled")
 OPEN = ("pending", "approved", "running", "raised")  # one hold per identical call may be in these
 MOVES = {
-    "pending": ("approved", "rejected", "expired"),
+    "pending": ("approved", "rejected", "expired", "cancelled"),  # cancelled: asked again with a new reason for a person
     "approved": ("rejected", "expired", "cancelled", "running"),
     "running": ("done", "raised", "cancelled", "applied", "not_applied"),  # cancelled: the tool never started
     "raised": ("applied", "not_applied"),
@@ -278,12 +281,9 @@ class QueueTransaction:
         A hold that is running or raised matches on client, agent, tool and arguments alone: its message may have gone
         out, so a changed contact must not queue it again. Any other open hold matches on the whole fingerprint.
         """
-        found = self._select(
-            "status IN ('running', 'raised') AND client = ? AND agent = ? AND tool = ? AND args = ?",
-            (request.client, request.agent, request.tool, canonical(request.args)),
-        ) or self._select(f"fingerprint = ? AND status IN ({_quoted(OPEN)})", (request.fingerprint,))
-        if found:
-            return found[0], False
+        found = self.open_match(request)
+        if found is not None:
+            return found, False
         if max_waiting is not None and self.waiting(request.client, request.agent) >= max_waiting:
             return None, False
         row = {name: getattr(request, name) for name in
@@ -294,6 +294,14 @@ class QueueTransaction:
         marks = ", ".join("?" for _ in row)
         cursor = self.conn.execute(f"INSERT INTO holds ({', '.join(row)}) VALUES ({marks})", tuple(row.values()))
         return self.get(cursor.lastrowid), True
+
+    def open_match(self, request: HoldRequest) -> Hold | None:
+        """The open hold that this call would find, or None. A running or raised one comes first."""
+        found = self._select(
+            "status IN ('running', 'raised') AND client = ? AND agent = ? AND tool = ? AND args = ?",
+            (request.client, request.agent, request.tool, canonical(request.args)),
+        ) or self._select(f"fingerprint = ? AND status IN ({_quoted(OPEN)})", (request.fingerprint,))
+        return found[0] if found else None
 
     def change_status(self, change_id: int) -> str:
         return change_status(self.conn, change_id)

@@ -1,0 +1,420 @@
+"""A safety stock change asked again, with a reason for a person that the earlier request did not have.
+
+The earlier request waits (pending) or was approved. In between the agent read an outside document, or a review
+closed. Asking again must show the approver the new reason, and an old approval must not run: the old hold is
+cancelled in the same transaction that adds a new one. Everything here uses made-up items and documents.
+"""
+from __future__ import annotations
+
+import sqlite3
+import time
+from dataclasses import replace
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+
+from guard import guard as guard_module
+from guard.approvals import approve, details
+from guard.approved import run_approved
+from guard.guard import Decision, Effect, Outcome
+from guard.holds import HoldRequest
+from guard.labels import new_hold_labels
+from guard.reviews import add_table
+from guard.tests import helpers
+from guard.tests.helpers import APPROVERS, DEC_2026, MAPPING, SKU, SITE, FakeTool, args, audit_lines, context, held_for
+from guard.tests.test_demand_read_days import RULE as DEMAND
+from guard.tests.test_outside_read import HOUR, RULE, SKUS, ctx_of, propose, read, read_line
+from guard.tests.test_outside_review import an_a_item, closed, opened
+from guard.tests.test_runner import FakeUpstream, running, status, wait_until
+
+
+def required(tmp_path, **settings):
+    """Eight items, a demand read required (so a first request is held for demand_not_read), and outside reads known."""
+    ctx = ctx_of(tmp_path)
+    return replace(ctx, settings=replace(ctx.settings, demand_read=DEMAND, **settings))
+
+
+def rows(ctx):
+    with sqlite3.connect(ctx.holds.path) as conn:
+        return conn.execute("SELECT id, status FROM holds ORDER BY id").fetchall()
+
+
+def approved(ctx, hold_id):
+    approve(ctx.settings, ctx.holds, ctx.audit, hold_id, APPROVERS[0], ctx.clock())
+
+
+def read_then_ask_again(ctx, document="NOTE", **ask):
+    """An hour later the agent reads an outside document; an hour after that it asks the same change again."""
+    ctx.clock.now += HOUR
+    read(ctx, document)
+    ctx.clock.now += HOUR
+    return propose(ctx, **ask)
+
+
+def shown(ctx, hold_id):
+    with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
+        return details(queue.get(hold_id), ctx.clock())
+
+
+def run_old(ctx, hold_id=1, sku=SKU):
+    tool = FakeTool()
+    decision, _ = run_approved(MAPPING, hold_id, "propose_policy_change", args(101, sku), tool, ctx)
+    return decision, tool
+
+
+def the_label(decision, name=RULE):
+    [found] = [one for one in decision.labels if one["name"] == name]
+    return found
+
+
+# --- The two probes -----------------------------------------------------------------------------------------------------
+
+
+def test_asking_again_after_a_read_shows_the_approver_the_read(tmp_path):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    assert held_for(first) == ["demand_not_read"]
+    again, tool = read_then_ask_again(ctx)
+    assert again.outcome is Outcome.HOLD and RULE in held_for(again) and tool.calls == []
+    assert again.hold_id == 2 and rows(ctx) == [(1, "cancelled"), (2, "pending")]
+    assert "Outside documents read: NOTE" in shown(ctx, 2)
+    assert "Outside documents read: NOTE" not in shown(ctx, 1)
+
+
+def test_a_change_asked_after_the_read_does_not_run_on_an_older_approval(tmp_path):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    approved(ctx, first.hold_id)
+    again, _ = read_then_ask_again(ctx)
+    assert again.outcome is Outcome.HOLD and RULE in held_for(again) and again.hold_id == 2
+    ran, tool = run_old(ctx)
+    assert not ran.allowed and tool.calls == [] and "hold #1 is cancelled, not approved" in ran.reason
+    assert rows(ctx) == [(1, "cancelled"), (2, "pending")]
+
+
+# --- The old approval is gone, and the new hold runs once approved ------------------------------------------------------
+
+
+def test_the_approved_hold_is_cancelled_at_the_repeat_and_the_new_one_runs_once_approved(tmp_path):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    approved(ctx, first.hold_id)
+    again, _ = read_then_ask_again(ctx)
+    assert "held as hold #2" in again.reason and "hold #1 is cancelled and its approval is gone" in again.reason
+    assert RULE in again.reason  # why: the hold was made without it
+    assert "Outside documents read: NOTE" in shown(ctx, 2)
+    assert run_old(ctx)[1].calls == []
+    approved(ctx, 2)
+    ran, tool = run_old(ctx, 2)
+    assert ran.allowed and len(tool.calls) == 1, ran.reason
+    again_ran, other_tool = run_old(ctx, 2)
+    assert not again_ran.allowed and other_tool.calls == []
+    assert rows(ctx) == [(1, "cancelled"), (2, "done")]
+
+
+def test_the_runner_never_runs_the_cancelled_approval_and_runs_the_new_hold_once(tmp_path):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    approved(ctx, first.hold_id)
+    read_then_ask_again(ctx)
+    upstream = FakeUpstream()
+    with running(ctx, upstream):
+        time.sleep(0.3)
+        assert upstream.calls == [] and status(ctx, 1) == "cancelled" and status(ctx, 2) == "pending"
+        approved(ctx, 2)
+        wait_until(lambda: status(ctx, 2) == "done")
+        time.sleep(0.2)
+    assert [name for name, _ in upstream.calls] == ["propose_policy_change"]
+    assert status(ctx, 1) == "cancelled"
+
+
+# --- More than one document ---------------------------------------------------------------------------------------------
+
+
+def test_a_second_document_read_in_between_is_named_with_the_first(tmp_path):
+    ctx = required(tmp_path)
+    read(ctx, "NOTE")
+    first, _ = propose(ctx)
+    assert the_label(first)["numbers"]["outside_documents"] == ["NOTE"]
+    again, _ = read_then_ask_again(ctx, "MAIL")
+    assert again.hold_id == 2 and the_label(again)["numbers"]["outside_documents"] == ["MAIL", "NOTE"]
+    assert "Outside documents read: MAIL; NOTE" in shown(ctx, 2)
+    assert rows(ctx) == [(1, "cancelled"), (2, "pending")]
+    assert propose(ctx)[0].hold_id == 2 and len(rows(ctx)) == 2  # nothing more is new
+
+
+@pytest.mark.parametrize("second, runs", [("MAIL", False), ("NOTE", True)])
+def test_a_second_document_read_before_the_approval_cancels_it_at_run_time(tmp_path, second, runs):
+    ctx = required(tmp_path)
+    read(ctx, "NOTE")
+    first, _ = propose(ctx)
+    read_line(ctx, measures={"document_id": second, "source": "outside", "team": MAPPING.team})  # timed as the hold was
+    approved(ctx, first.hold_id)
+    ran, tool = run_old(ctx)
+    assert ran.allowed is runs and len(tool.calls) == int(runs), ran.reason
+    if not runs:
+        assert "a new reason for a person" in ran.reason and "MAIL" in ran.reason
+        assert rows(ctx) == [(1, "cancelled")]
+
+
+def test_a_document_read_after_the_hold_does_not_cancel_the_approval_by_itself(tmp_path):
+    ctx = required(tmp_path)
+    read(ctx, "NOTE")
+    first, _ = propose(ctx)
+    approved(ctx, first.hold_id)
+    ctx.clock.now += HOUR
+    read(ctx, "MAIL")
+    ran, tool = run_old(ctx)
+    assert ran.allowed and len(tool.calls) == 1, ran.reason  # asking the change again would cancel it
+
+
+# --- Nothing new --------------------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("is_approved", [False, True])
+def test_a_repeat_with_nothing_new_finds_the_same_hold(tmp_path, is_approved):
+    ctx = required(tmp_path)
+    read(ctx, "NOTE")
+    first, _ = propose(ctx)
+    if is_approved:
+        approved(ctx, first.hold_id)
+    ctx.clock.now += HOUR
+    read(ctx, "NOTE")  # the same document again
+    read(ctx, "SOP")  # an inside one
+    again, tool = propose(ctx)
+    assert again.hold_id == first.hold_id == 1 and tool.calls == []
+    assert rows(ctx) == [(1, "approved" if is_approved else "pending")]
+    assert f"which is {'approved' if is_approved else 'pending'}" in again.reason
+    assert "cancelled" not in [line["event"] for line in audit_lines(ctx)]
+
+
+def test_a_repeat_that_breaks_a_limit_is_blocked_and_leaves_the_old_hold_as_it_is(tmp_path):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    approved(ctx, first.hold_id)
+    ctx.clock.now += HOUR
+    read(ctx, "NOTE")
+    quiet = replace(ctx, data=helpers.planning(*(helpers.item(sku=sku, daily=np.full(365, 1.0)) for sku in SKUS)))
+    again, tool = propose(quiet)
+    assert again.outcome is Outcome.BLOCK and "above the" in again.reason and tool.calls == []
+    assert rows(ctx) == [(1, "approved")]
+    assert "cancelled" not in [line["event"] for line in audit_lines(ctx)]
+
+
+# --- Running and raised holds -------------------------------------------------------------------------------------------
+
+
+def broken_finish(*each, **more):
+    raise OSError("disk full")
+
+
+@pytest.mark.parametrize("ending", ["running", "raised"])
+def test_a_running_or_raised_hold_is_left_alone(tmp_path, monkeypatch, ending):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    approved(ctx, first.hold_id)
+    if ending == "raised":
+        with pytest.raises(TimeoutError):
+            run_approved(MAPPING, 1, "propose_policy_change", args(101), FakeTool(error=TimeoutError()), ctx)
+    else:
+        monkeypatch.setattr(ctx.holds, "finish", broken_finish)
+        with pytest.raises(OSError):
+            run_approved(MAPPING, 1, "propose_policy_change", args(101), FakeTool(), ctx)
+        monkeypatch.undo()
+    again, tool = read_then_ask_again(ctx)
+    assert again.outcome is Outcome.BLOCK and tool.calls == [] and "has not finished cleanly" in again.reason
+    assert rows(ctx) == [(1, ending)]
+    assert "cancelled" not in [line["event"] for line in audit_lines(ctx)]
+
+
+@pytest.mark.parametrize("ending", ["running", "raised"])
+def test_the_hold_step_never_closes_a_running_or_raised_hold(tmp_path, monkeypatch, ending):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    approved(ctx, first.hold_id)
+    if ending == "raised":
+        with pytest.raises(TimeoutError):
+            run_approved(MAPPING, 1, "propose_policy_change", args(101), FakeTool(error=TimeoutError()), ctx)
+    else:
+        monkeypatch.setattr(ctx.holds, "finish", broken_finish)
+        with pytest.raises(OSError):
+            run_approved(MAPPING, 1, "propose_policy_change", args(101), FakeTool(), ctx)
+        monkeypatch.undo()
+    lines_before = len(audit_lines(ctx))
+    new_label = {"name": "outside_review", "group": 19, "outcome": "hold", "reason": "new", "numbers": {}}
+    with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
+        old = queue.get(1)
+        request = HoldRequest(old.client, old.agent, old.tool, old.args, old.effect, old.action, old.params, old.resolved,
+                              old.labels)
+        judged = Decision(Outcome.HOLD, "judged", old.tool, old.action, Effect(old.effect), old.params, None,
+                          [*old.labels, new_label])
+        decision, change, lost = guard_module._hold_change(queue, ctx, request, judged, [])
+    assert decision.outcome is Outcome.BLOCK and decision.hold_id == 1 and "a person must check hold #1" in decision.reason
+    assert rows(ctx) == [(1, ending)] and len(audit_lines(ctx)) == lines_before and lost is None
+
+
+# --- A full queue -------------------------------------------------------------------------------------------------------
+
+
+def test_a_full_queue_still_cancels_the_old_approval_and_blocks_the_call(tmp_path):
+    ctx = required(tmp_path, max_waiting_holds=1)
+    first, _ = propose(ctx)
+    approved(ctx, first.hold_id)  # an approved hold takes no place
+    other, _ = propose(ctx, sku="SKU2")
+    assert other.hold_id == 2  # and this one takes the only place
+    again, tool = read_then_ask_again(ctx)
+    assert again.outcome is Outcome.BLOCK and again.hold_id is None and tool.calls == []
+    assert "hold #1 is cancelled and its approval is gone" in again.reason and "max_waiting_holds: 1" in again.reason
+    assert RULE not in again.reason and "NOTE" not in again.reason  # the agent reads this reason
+    assert rows(ctx) == [(1, "cancelled"), (2, "pending")]
+    ran, old_tool = run_old(ctx)
+    assert not ran.allowed and old_tool.calls == []
+    cancelled, decision = [line for line in audit_lines(ctx) if line["event"] in ("cancelled", "decision")][-2:]
+    assert (cancelled["event"], cancelled["hold_id"], cancelled["outcome"]) == ("cancelled", 1, "block")
+    assert RULE in cancelled["reason"] and "approval is gone" in cancelled["reason"]
+    assert (decision["event"], decision["outcome"]) == ("decision", "block") and "max_waiting_holds: 1" in decision["reason"]
+
+
+def test_a_pending_hold_gives_its_own_place_to_the_new_one(tmp_path):
+    ctx = required(tmp_path, max_waiting_holds=1)
+    propose(ctx)  # the only place
+    again, _ = read_then_ask_again(ctx)
+    assert again.outcome is Outcome.HOLD and again.hold_id == 2, again.reason
+    assert rows(ctx) == [(1, "cancelled"), (2, "pending")]
+    other, _ = propose(ctx, sku="SKU2")
+    assert other.outcome is Outcome.BLOCK and "max_waiting_holds: 1" in other.reason  # the place is taken again
+
+
+# --- The log, and a commit that fails -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("is_approved", [False, True])
+def test_the_cancellation_and_the_decision_are_in_the_log_in_that_order(tmp_path, is_approved):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    if is_approved:
+        approved(ctx, first.hold_id)
+    read_then_ask_again(ctx)
+    cancelled, decision = audit_lines(ctx)[-2:]
+    assert (cancelled["event"], cancelled["outcome"], cancelled["hold_id"]) == ("cancelled", "block", 1)
+    assert RULE in cancelled["reason"] and ("approval is gone" in cancelled["reason"]) is is_approved
+    assert (decision["event"], decision["outcome"], decision["hold_id"]) == ("decision", "hold", 2)
+    assert "replaces it" in decision["reason"] and RULE in decision["reason"]
+
+
+class _NoCommit(sqlite3.Connection):
+    def execute(self, sql, *each):
+        if sql == "COMMIT":
+            raise sqlite3.OperationalError("database or disk is full")
+        return super().execute(sql, *each)
+
+
+def fail_commits(monkeypatch):
+    connect = sqlite3.connect
+    monkeypatch.setattr("guard.change_record.sqlite3.connect", lambda *a, **k: connect(*a, factory=_NoCommit, **k))
+
+
+@pytest.mark.parametrize("is_approved", [False, True])
+def test_a_failed_commit_leaves_the_old_hold_as_it_was_and_the_block_says_so(tmp_path, monkeypatch, is_approved):
+    ctx = required(tmp_path)
+    first, _ = propose(ctx)
+    if is_approved:
+        approved(ctx, first.hold_id)
+    ctx.clock.now += HOUR
+    read(ctx, "NOTE")
+    ctx.clock.now += HOUR
+    before = rows(ctx)
+    fail_commits(monkeypatch)
+    again, tool = propose(ctx)
+    monkeypatch.undo()
+    assert again.outcome is Outcome.BLOCK and tool.calls == [] and rows(ctx) == before
+    stays = "approved" if is_approved else "pending"
+    assert "hold #2 was not committed" in again.reason
+    assert f"the cancellation of hold #1 was not committed either, so it stays {stays}" in again.reason
+    lines = audit_lines(ctx)[-3:]
+    assert [(line["event"], line["outcome"]) for line in lines] == [
+        ("cancelled", "block"), ("decision", "hold"), ("decision", "block")]
+
+
+def test_a_failed_commit_with_a_full_queue_is_followed_by_a_block_line_that_says_the_cancellation_does_not_stand(
+        tmp_path, monkeypatch):
+    ctx = required(tmp_path, max_waiting_holds=1)
+    first, _ = propose(ctx)
+    approved(ctx, first.hold_id)
+    propose(ctx, sku="SKU2")
+    ctx.clock.now += HOUR
+    read(ctx, "NOTE")
+    before = rows(ctx)
+    fail_commits(monkeypatch)
+    again, _ = propose(ctx)
+    monkeypatch.undo()
+    assert again.outcome is Outcome.BLOCK and rows(ctx) == before == [(1, "approved"), (2, "pending")]
+    assert "the cancellation of hold #1 was not committed either, so it stays approved" in again.reason
+    lines = audit_lines(ctx)[-3:]
+    assert [(line["event"], line["outcome"]) for line in lines] == [
+        ("cancelled", "block"), ("decision", "block"), ("decision", "block")]
+
+
+# --- A review that closed -----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.real_reviews
+@pytest.mark.parametrize("is_approved", [False, True])
+def test_asked_again_after_its_review_closed_the_approver_sees_outside_review(tmp_path, is_approved):
+    ctx = context(tmp_path, an_a_item())
+    add_table(ctx.record.path)
+    world = SimpleNamespace(ctx=ctx, path=ctx.record.path)
+    opened(world, [(SKU, SITE)])
+    first, _ = helpers.propose(ctx, 21)  # held for the size of the raise, inside the review
+    assert first.outcome is Outcome.HOLD and "outside_review" not in held_for(first)
+    if is_approved:
+        approved(ctx, first.hold_id)
+    ctx.clock.now = DEC_2026 + HOUR
+    closed(world, 1, ctx.clock.now)
+    again, tool = helpers.propose(ctx, 21)
+    assert again.outcome is Outcome.HOLD and again.hold_id == 2 and tool.calls == []
+    assert "outside_review" in held_for(again) and "a_item_raise" in held_for(again)
+    assert rows(ctx) == [(1, "cancelled"), (2, "pending")]
+    assert "Outside the review:" in "\n".join(shown(ctx, 2))
+    with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
+        sent = queue.get(1).args
+    old_tool = FakeTool()
+    ran, _ = run_approved(MAPPING, 1, "propose_policy_change", sent, old_tool, ctx)
+    assert not ran.allowed and old_tool.calls == []
+
+
+# --- The shared rule ----------------------------------------------------------------------------------------------------
+
+
+def hold_label(name, outcome="hold", **numbers):
+    return {"name": name, "group": 1, "outcome": outcome, "reason": "r", "numbers": numbers}
+
+
+def documents(*names):
+    return hold_label(RULE, outside_documents=list(names), outside_hold_hours=24)
+
+
+def test_a_hold_label_whose_name_is_not_on_the_old_hold_is_new():
+    old = [hold_label("a"), hold_label("x", "auto")]
+    now = [hold_label("a"), hold_label("b"), hold_label("x", "auto"), hold_label("y", "auto")]
+    assert [label["name"] for label in new_hold_labels(old, now)] == ["b"]
+    assert new_hold_labels(old, [hold_label("a")]) == []  # a label that has gone changes nothing
+
+
+@pytest.mark.parametrize("old, now, new", [
+    (["NOTE"], ["MAIL", "NOTE"], True),
+    (["NOTE"], ["NOTE"], False),
+    (["MAIL", "NOTE"], ["NOTE"], False),
+    (["NOTE"], ["NOTE, through a saved note"], True),
+    ([], ["NOTE"], True),
+])
+def test_one_more_outside_document_is_new(old, now, new):
+    assert bool(new_hold_labels([documents(*old)], [documents(*now)])) is new
+
+
+@pytest.mark.parametrize("numbers", [None, {}, {"outside_documents": "NOTE"}, {"outside_documents": [1]},
+                                     {"outside_documents": None}, [], "NOTE"])
+def test_old_numbers_that_cannot_be_read_count_as_new(numbers):
+    old = {"name": RULE, "group": 16, "outcome": "hold", "reason": "r", "numbers": numbers}
+    assert new_hold_labels([old], [documents("NOTE")]) == [documents("NOTE")]

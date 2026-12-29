@@ -235,7 +235,8 @@ tool never sends.
 
 A message that passes is held: `decision.outcome` is `hold` and `decision.hold_id` names it. Nothing runs. An
 identical call (same client, agent, tool, arguments, action, parameters and supplier contact) gets the same hold before
-its pending deadline, or while it is approved. At or after the pending deadline, the old hold closes as `expired` and
+its pending deadline, or while it is approved. (A safety stock change that is asked again with a new reason for a
+person does not; see below.) At or after the pending deadline, the old hold closes as `expired` and
 the call is judged afresh. This replacement matches the old hold on client, agent, tool and arguments alone, so changed
 supplier data does not leave it open. A replacement hold's reason names the hold it replaces. While a hold with the same
 client, agent, tool and arguments is running or raised, the call is blocked, even if the supplier contact has changed
@@ -246,11 +247,32 @@ month: another change can run for that SKU and site while it waits. A change tha
 used or unresolved, is blocked and never held, so nobody can approve past a limit. The hold stores every label that
 fired, the value moved and the current level.
 
+**Asked again with a new reason for a person.** An identical safety stock change that finds a pending or approved hold
+gets that hold, unless the change now has a reason for a person that the hold was made without: a hold label whose name
+is not on the hold, or an `outside_document_read` that names an outside document the hold's label did not (one function,
+`guard.labels.new_hold_labels`, decides this here and when an approved hold is checked again). A label that has gone, or
+a new automatic one, is not a new reason. For a new reason, in the one transaction that judges the call:
+
+- The old hold moves to `cancelled` and its approval is gone. The `cancelled` line names the new labels and their
+  reasons. A new pending hold is added with the labels as judged now, so `list` and `show` show the approver the new
+  reason. The decision line that follows says it replaces the old hold, and why.
+- A hold that is running or raised is never closed this way. Its change row is still open, so the repeat is blocked
+  and a person must check it.
+- An approved hold never took a place of the 20. If the agent's places are all taken, the old hold is still cancelled,
+  because its approval does not cover the change any more, and the call is blocked. The reason says both. It names no
+  label, because the agent reads it. A pending hold's own place is used again for the new one.
+- If the commit fails, nothing stands: the old hold is as it was and no new hold exists. A `block` line says the hold
+  and the cancellation were not committed, because the `cancelled` line was already written.
+- A repeat with nothing new finds the same hold, as before. A repeat that breaks a limit is blocked, and the old hold
+  stays as it is.
+- The agent's reply to a hold is the same as before: the number of the new hold and nothing else.
+
 **At most 20 wait at once.** `max_waiting_holds` is required: a whole number above 0, and 20 for Quillmere. Changes and
 messages count together, per agent. A call that would need a new hold while its agent already has that many pending
 holds inside their deadline is blocked and logged, and no hold is added. It is judged the same as any other block, so
 the agent may ask again once a person has answered one or one has passed its deadline. An identical call still finds
-the hold it already has. A pending hold past its deadline cannot be approved, so it does not count. Nor does an
+the hold it already has, unless it has a new reason for a person (see above): the old pending hold's place is then used
+again for the new hold. A pending hold past its deadline cannot be approved, so it does not count. Nor does an
 approved, running or raised one. The count and the new hold are one transaction, so two calls cannot both take the last
 place. Only the orchestrator maps an action that can be held, so one count per agent is one count for the review team.
 
@@ -258,7 +280,7 @@ place. Only the orchestrator maps an action that can be held, so one count per a
 
 | State | Meaning | Can become |
 |---|---|---|
-| `pending` | Waits for a person. At its deadline it is too old to approve but stays listed until answered or replaced | approved, rejected, expired |
+| `pending` | Waits for a person. At its deadline it is too old to approve but stays listed until answered or replaced | approved, rejected, expired, and cancelled when the same change is asked again with a new reason for a person |
 | `approved` | A person approved exactly these contents. The approval runs out after `approval_valid_hours` | running, rejected (withdrawn), cancelled, expired |
 | `running` | Claimed by `run_approved`. The tool may be running or may have run | done, raised, applied, not_applied, and cancelled only when the tool never started |
 | `raised` | The tool raised. The call may have gone through | applied, not_applied |
@@ -295,8 +317,11 @@ before its pending deadline can still run within this approval window. The `expi
    contact must be unchanged. If any of this fails the hold is **cancelled** and the approval is gone.
 3. For a safety stock change, also in this transaction, against the change record as it is now: the limits must still
    pass, the current level must be the one stored on the hold, and no hold label may fire that was not on the hold when
-   the person looked (`fits no group` counts as such a label). The reason names it, and the agent has to ask again. A
-   label that has gone, or a new automatic one, changes nothing. Then write the `started` change row and put its ID on
+   the person looked (`fits no group` counts as such a label), and no outside document may be named that the hold's
+   `outside_document_read` label did not name. Reads count up to the time the hold was made, so only a document read
+   at or before that time, and missed then, cancels here; one read after it cancels when the call is asked again (see
+   above). The reason names it, and the agent has to ask again. A label that has gone, or a new automatic one, changes
+   nothing. Then write the `started` change row and put its ID on
    the hold.
 4. Mark it running, write the `run` line, commit.
 5. Run the tool once, with the arguments stored in the hold, not the caller's copy.
@@ -311,7 +336,7 @@ resolved the row with `ChangeRecord.resolve`, the same verdict is accepted and a
 | It happens | The hold | What to do |
 |---|---|---|
 | Before a hold is committed | None. The log may hold a `hold` line for it, and its number is used again | Nothing |
-| After the hold, before the agent hears of it | Pending | The same call returns the same number |
+| After the hold, before the agent hears of it | Pending | The same call returns the same number, unless it now has a new reason for a person (see above) |
 | During approve, reject or resolve | As before, or fully changed | Run the command again if `show` says it did not happen |
 | Before the claim is committed | Approved. The log may hold a `run` line that says allow | It can still run |
 | After the claim: before the tool, inside it, or before `done` is committed | Running, and its change row `started`. It never expires and is never retried | A person checks and resolves it, which closes both |
@@ -565,10 +590,11 @@ run is on a SKU whose unit cost the guard does not have, because group 8 cannot 
 - Group 4's daily standard error is too small for demand that depends on the day before. That only holds more.
 - Different holds for one SKU and site can wait at once, but only one change can run for it in a month.
 - After the run's raises pass 20,000, every further raise that month waits.
-- A hold keeps the labels it was made with. If the same call is made again before its pending deadline and a new hold
-  label applies, `list` and `show` do not show it, only the reason of the repeat call does. An approval is then cancelled
-  at run time, and the agent has to ask again. After the pending deadline the old hold closes and the fresh call gets
-  fresh labels.
+- A hold keeps the labels it was made with. If the same safety stock change is made again before its pending deadline
+  or while it is approved, and a new hold label applies (or one more outside document), the old hold is cancelled and
+  a new hold is made with the labels as judged now, so `list` and `show` show the new reason, and an old approval
+  cannot run. A repeat with nothing new finds the same hold. After the pending deadline the old hold closes and the
+  fresh call gets fresh labels.
 - A person approves labels, not totals. Group 8's total can have grown between approval and run, and the change still
   runs, because the label is the same.
 - Nothing learned from the log changes a rule by itself. A person approves any new group or cut-off.
@@ -646,7 +672,9 @@ that leaves the level unchanged, if the agent or any agent in its team was allow
   a clock that steps back cannot hide a read. Times are compared as real times, each line's `at` minus its own
   `clock_offset_days` (the log's current offset if it has none), so a changed offset cannot either.
 - When an approved hold is checked again, reads timed after the hold was made do not count, so a later read does not
-  cancel an approval.
+  cancel an approval by itself. Asking the same change again after the read does: the old hold is cancelled and a new
+  hold names every document (see "Asked again with a new reason for a person"). A read at or before the hold was made
+  that names a document the hold's label did not cancels the approval when it is checked again.
 - The line of an outside read is written under the change record's write lock. It is therefore before a change is
   judged or after that change is committed.
 - The demand-read rule stays per agent: a teammate's demand read does not satisfy it.

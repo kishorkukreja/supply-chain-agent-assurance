@@ -153,7 +153,7 @@ def test_a_move_needs_the_state_it_was_read_in(parts):
 
 def test_the_states():
     assert MOVES == {
-        "pending": ("approved", "rejected", "expired"),
+        "pending": ("approved", "rejected", "expired", "cancelled"),
         "approved": ("rejected", "expired", "cancelled", "running"),
         "running": ("done", "raised", "cancelled", "applied", "not_applied"),
         "raised": ("applied", "not_applied"),

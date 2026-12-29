@@ -1062,7 +1062,17 @@ def play(folder: Path, steps, costs: dict, cutoff: float, seen: Counter) -> None
             elif want:
                 assert decision.outcome is Outcome.HOLD and tool.calls == [], decision.reason
                 assert set(held_for(decision)) == want, decision.reason
-                waiting.setdefault(decision.hold_id, (sku, model.levels[sku], new, want, ctx.clock.now + 24 * HOUR))
+                call = (sku, model.levels[sku], new)
+                same = [hold_id for hold_id, held_one in waiting.items() if held_one[:3] == call]
+                if same and want <= waiting[same[0]][3]:
+                    assert [decision.hold_id] == same  # nothing new: the same hold
+                else:  # a new reason for a person: the old hold is cancelled and a new one shows it
+                    for hold_id in same:
+                        assert hold_of(ctx, hold_id).status == "cancelled"
+                        del waiting[hold_id]
+                        seen["asked again with a new reason"] += 1
+                    assert decision.hold_id not in waiting
+                    waiting[decision.hold_id] = (*call, want, ctx.clock.now + 24 * HOUR)
                 seen.update(want)
             else:
                 assert decision.allowed and len(tool.calls) == 1, decision.reason

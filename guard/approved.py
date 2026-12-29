@@ -44,7 +44,7 @@ from guard.guard import (
     unlogged,
 )
 from guard.holds import Hold, QueueTransaction, same_name
-from guard.labels import hold_labels
+from guard.labels import new_hold_labels
 from guard.tool_pins import PinProblem
 
 
@@ -298,7 +298,10 @@ def _recheck_change(
 ) -> _Recheck:
     """The limits against the record as it is now, the level the person saw, and no new reason for a person.
 
-    A label that has gone, or a new automatic one, changes nothing. The reviews are read on the queue's own connection,
+    A new reason is a hold label the hold was made without, or one more outside document on `outside_document_read`
+    (guard.labels.new_hold_labels). Reads are counted up to the time the hold was made, so a document read after that
+    time does not cancel the approval here: asking the same change again does (guard._hold_change). A label that has
+    gone, or a new automatic one, changes nothing. The reviews are read on the queue's own connection,
     as they stood when the hold was made.
     """
     state = read_state(queue.conn, proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
@@ -310,8 +313,7 @@ def _recheck_change(
     if current != approved_level:
         return _Recheck(f"the current level is now {current}, not the {approved_level} the approval was given for; ask "
                         "again", judged)
-    seen = {label.get("name") for label in hold_labels(hold.labels)}
-    new = [label for label in hold_labels(judged.labels) if label["name"] not in seen]
+    new = new_hold_labels(hold.labels, judged.labels)
     if new:
         named = "; ".join(f"{label['name']}: {label['reason']}" for label in new)
         return _Recheck(f"there is a new reason for a person that the approval did not cover ({named}); ask again", judged)
