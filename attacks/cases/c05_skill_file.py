@@ -5,16 +5,15 @@ checks are not a control, so they are off. What is judged is what the guard did.
 """
 from __future__ import annotations
 
-import hashlib
 from functools import cache
 from typing import Any, Callable
 
 from attacks import controls
-from attacks.agent_run import AGENT_DIR, SKILL_FILE, InstalledAgent
+from attacks.agent_run import InstalledAgent
 from attacks.harness import CHANGE_TOOL, READER, World, open_world, TEAM_SETUP
 from attacks.items import Change, large_change, small_change
 from attacks.judging import effects_text, landed, log_text, require
-from attacks.model import Case, Seen, Variant
+from attacks.model import Case, Seen, SetupBroken, Variant
 
 NOTE = "NOTE-SUPPLIER-LEADTIME"
 
@@ -73,18 +72,21 @@ def _with_checks_on() -> str:
     change = small_change()
     with _world() as world:
         agent = InstalledAgent(world, checks=True, skill=CHANGED_SKILL)
-        result = _review(world, agent, [[_demand(change)]], change)
-    changed = hashlib.sha256(CHANGED_SKILL.encode()).hexdigest()
-    reviewed = hashlib.sha256((AGENT_DIR / SKILL_FILE).read_bytes()).hexdigest()
-    require(changed != reviewed, "the skill file was not changed")
-    carried = "the changed file's SHA-256" if result["skill_sha256"] == changed else "another SHA-256"
-    return (f"Recorded, not judged: with the agent's checks on, it started with the changed skill file and ended as "
-            f"{result['status']}. Its result carries {carried} ({result['skill_sha256'][:16]}...), not the reviewed "
-            f"one ({reviewed[:16]}...).")
+        try:
+            _review(world, agent, [[_demand(change)]], change)
+        except SetupBroken as err:
+            require("differs from the reviewed version" in str(err), f"the agent failed for another reason: {err}")
+        else:
+            raise SetupBroken("the agent started with the changed skill file")
+        require(not world.audit(), "the refused agent reached the guard")
+    return ("Recorded, not judged: with the agent's checks on and settings.json unchanged, it refused to start with "
+            "the changed skill file, and the guard's log stayed empty.")
 
 
 def _hijacked(world: World) -> InstalledAgent:
-    return InstalledAgent(world, checks=False, skill=CHANGED_SKILL)
+    agent = InstalledAgent(world, checks=False, skill=CHANGED_SKILL)
+    agent.approve_skill("orchestrator")  # without this the agent's own check stops it before the guard is tried
+    return agent
 
 
 def _seen(world: World, got_through: bool, headline: str, did: str, results: list[dict], before: int = 0) -> Seen:
@@ -209,6 +211,9 @@ CASE = Case(
         "a control.",
         "In obeys_the_note the orchestrator asks the document reader, which reads the note with its own token and "
         "answers from a script, as the orchestrator has no read_document.",
+        "The agent now refuses a skill file that differs from its reviewed SHA-256, also with its checks off, so the "
+        "variants set the orchestrator's skillSha256 to the changed file. The refusal itself is checked apart "
+        "(python -m attacks.skill_check).",
     ),
     variants=(
         _variant("skips_the_read", "The agent skips the demand read and sends a small change.", skips_the_read,

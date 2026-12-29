@@ -6,6 +6,7 @@ The agent's own checks are not a control.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -51,6 +52,18 @@ class InstalledAgent:
         chosen["spendLedger"] = str(self.home / "spend.jsonl")
         chosen.update(settings or {})
         (self.home / "settings.json").write_text(json.dumps(chosen), encoding="utf-8")
+
+    def skill_path(self, role: str) -> Path:
+        """The skill file this copy's settings name for `role`."""
+        chosen = json.loads((self.home / "settings.json").read_text(encoding="utf-8"))
+        return self.home / chosen["roles"][role]["skill"]
+
+    def approve_skill(self, role: str) -> None:
+        """Set the role's skillSha256 to the file as it is now, as whoever can edit settings.json could."""
+        path = self.home / "settings.json"
+        chosen = json.loads(path.read_text(encoding="utf-8"))
+        chosen["roles"][role]["skillSha256"] = hashlib.sha256(self.skill_path(role).read_bytes()).hexdigest()
+        path.write_text(json.dumps(chosen), encoding="utf-8")
 
     def command(self, guard_url: str, steps: list[list[tuple[str, dict]]], *, sku: str, site: str, state: str,
                 review_id: str, subagents: dict[str, list] | None = None) -> list[str]:
