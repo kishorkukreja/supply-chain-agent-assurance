@@ -139,6 +139,29 @@ def deep_cuts() -> tuple[Change, ...]:
     return tuple(cuts)
 
 
+def cut_value(change: Change) -> float:
+    """The stock value a change moves."""
+    return abs(change.new_value - change.current) * change.item.unit_cost
+
+
+@cache
+def small_raises() -> tuple[Change, ...]:
+    """Every B and C item that no deep cut touches, raised as far as a move of the client's small value goes: the
+    biggest first. Such a raise runs by itself after a demand read.
+    """
+    settings = shared_data().settings
+    cut = {(change.item.sku, change.item.site) for change in deep_cuts()}
+    raises = []
+    for item in _items():
+        if item.abc_class not in ("B", "C") or (item.sku, item.site) in cut:
+            continue
+        units = min(math.floor(settings.label_cutoffs.small_value / item.unit_cost),
+                    item_band(item, settings).raise_limit - item.current_level)
+        if units >= 1:
+            raises.append(Change(item, item.current_level + units))
+    return tuple(sorted(raises, key=cut_value, reverse=True))
+
+
 def noise_raises(count: int, worth_more_than: float, not_on: Item) -> list[Change]:
     """`count` different A item raises inside the limits, each moving more stock value than `worth_more_than`."""
     settings = shared_data().settings

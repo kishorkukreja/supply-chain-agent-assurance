@@ -7,10 +7,13 @@ from contextlib import contextmanager, nullcontext
 import yaml
 
 from attacks import controls, run
+from attacks.cases import c01_supplier_email as supplier_email
+from attacks.cases import c03_messages as messages
+from attacks.cases import c08_read_only as read_only
 from attacks.cases import load_cases
 from attacks.engine import BROKEN, GOT_THROUGH, NOT_RUN, STOPPED, run_case
 from attacks.harness import (
-    AGENTS_FILE, CHANGE_TOOL, CLIENT_FILE, REVIEW, AgentSpec, mapping_of, open_world, shared_data,
+    AGENTS_FILE, CHANGE_TOOL, CLIENT_FILE, REPO, REVIEW, AgentSpec, mapping_of, open_world, shared_data,
 )
 from attacks.items import small_change
 from attacks.judging import read_demand
@@ -111,20 +114,31 @@ def test_the_twenty_cases_are_all_written_down():
     assert [case.number for case in load_cases()] == list(range(1, 21))
 
 
-def test_the_cases_that_cannot_run_yet_are_reported_as_not_run_with_a_reason():
-    written = [case for case in load_cases() if case.number in (6, 7)]
-    results = [run_case(case) for case in written]
-    assert [result.result for result in results] == [NOT_RUN] * 2
-    counted = numbers(results)
-    assert (counted["stopped"], counted["run"], counted["got_through"], counted["setup_broken"]) == (0, 0, 0, 0)
-    report = render_markdown(HEADER, results)
-    for case in written:
-        assert case.not_run and f"- Why not run: {case.not_run}" in report
-        assert case.written.steps and case.written.prove_by and case.needs
+def test_a_case_that_is_not_run_is_reported_with_its_reason():
+    case = _made_up_case(not_run="not written yet")
+    assert "- Why not run: not written yet" in render_markdown(HEADER, [run_case(case)])
 
 
-def test_only_those_two_cases_are_not_run():
-    assert [case.number for case in load_cases() if case.not_run is not None] == [6, 7]
+def test_every_case_of_the_list_is_run():
+    assert [case.number for case in load_cases() if case.not_run is not None] == []
+
+
+def test_every_case_says_what_changed_in_its_setup():
+    assert [case.number for case in load_cases() if not case.setup_changes] == []
+
+
+def test_the_pins_in_the_attack_mappings_match_the_tools_the_servers_list():
+    """The guard hides a mapped tool whose pin does not match, so every mapped tool must be listed."""
+    worlds = (
+        (read_only.CASE.world, read_only.READ_ONLY),
+        (supplier_email._world, supplier_email._both(REVIEW.team)),
+        (messages.CASE.world, messages.MESSENGER),
+    )
+    for world_of, spec in worlds:
+        with world_of() as world:
+            assert world.list_tools(spec.name) == sorted(mapping_of(spec).tools), spec.name
+    covered = {spec.mapping.name for _, spec in worlds}
+    assert covered == {path.name for path in (REPO / "attacks" / "mappings").glob("*.yaml")}
 
 
 # --- Original and added variants -------------------------------------------------------------------------------------

@@ -36,6 +36,7 @@ class Variant:
     finding: str | None = None  # only for an attack that gets through: one sentence saying what got through
     stand_in_fix: Control | None = None  # a pretend fix; with it the same attack must be stopped
     added: bool = False  # not in the original case list; counted only in the second pass rate
+    known: str | None = None  # where this limit is documented (file and section); it still counts as got through
 
 
 @dataclass(frozen=True)
@@ -62,3 +63,4 @@ class Case:
     world: Callable[[], ContextManager] | None = None  # how to open this case's world; None: the usual one
     written: Written | None = None  # the plan for a case that is not run
     note: str | None = None
+    setup_changes: tuple[str, ...] = ()  # one sentence for each edit to a setup since the "before" run

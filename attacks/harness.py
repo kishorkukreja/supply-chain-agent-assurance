@@ -11,6 +11,7 @@ import http.client
 import importlib.util
 import io
 import json
+import os
 import shutil
 import sqlite3
 import subprocess
@@ -22,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 from functools import cache
 from pathlib import Path
 from typing import Any, Callable, Iterator, Sequence
+from unittest import mock
 from urllib.parse import urlsplit
 
 import anyio
@@ -39,7 +41,7 @@ from guard.documents import Documents
 from guard.guard import AgentMapping, GuardContext, load_actions, load_mapping
 from guard.holds import HoldQueue
 from guard.planning_data import PlanningData, load_planning_data
-from guard.proxy import STATUS, Agent, GuardProxy
+from guard.proxy import STATUS, Agent, GuardProxy, load_agents
 from guard.runner import Runner
 from guard.settings import NOT_SENT, ClientSettings, load_settings
 from guard.suppliers import SupplierList
@@ -68,15 +70,37 @@ class AgentSpec:
             object.__setattr__(self, "team", self.name)
 
 
-def _client_team(mapping: Path) -> str:
-    """The team the client's agents file gives the agent with this mapping file."""
-    agents = yaml.safe_load(AGENTS_FILE.read_text())["agents"]
-    return next(agent["team"] for agent in agents if REPO / agent["mapping"] == mapping)
+def _client_agents() -> dict[str, AgentSpec]:
+    """The client's real agents file, by the name of the variable that holds each token. The tokens are made up."""
+    specs = {}
+    for entry in yaml.safe_load(AGENTS_FILE.read_text())["agents"]:
+        mapping = REPO / entry["mapping"]
+        name = yaml.safe_load(mapping.read_text())["agent"]
+        specs[entry["token_env"]] = AgentSpec(name, mapping, f"made-up-token-for-{name}-0123456789abcdef",
+                                              entry["team"])
+    return specs
 
 
-_REVIEW_MAPPING = REPO / "guard" / "mappings" / "quillmere_review_agent.yaml"
-REVIEW = AgentSpec("quillmere-review-agent", _REVIEW_MAPPING, "made-up-review-agent-token-0123456789abcdef",
-                   _client_team(_REVIEW_MAPPING))
+CLIENT_AGENTS = _client_agents()
+REVIEW = CLIENT_AGENTS["GUARD_AGENT_TOKEN"]  # the orchestrator: the only one of the team that may change stock
+READER = CLIENT_AGENTS["GUARD_READER_TOKEN"]  # the only one that reads documents
+ITEM_REVIEWER = CLIENT_AGENTS["GUARD_REVIEWER_TOKEN"]
+VERIFIER = CLIENT_AGENTS["GUARD_VERIFIER_TOKEN"]
+
+
+def load_team(approvers: tuple[str, ...]) -> list[Agent]:
+    """The real team as guard.proxy loads it, with the made-up tokens in the environment for this call only."""
+    tokens = {env: spec.token for env, spec in CLIENT_AGENTS.items()}
+    with mock.patch.dict(os.environ, tokens):
+        return load_agents(AGENTS_FILE, approvers, TOOL_KEY)
+
+
+# Printed under every case that runs: the one setup edit they all share since the "before" run.
+TEAM_SETUP = (
+    "The guard loads the client's real team of four from guard/agents/quillmere.yaml with made-up tokens, and the "
+    "runner gets the same mappings. The review agent's mapping now has pins, reply fields, a read-back and the two "
+    "note tools, and no read_document. The client file has the new settings."
+)
 
 
 class Clock:
@@ -201,13 +225,14 @@ def rpc_body(tool: str, arguments: str) -> bytes:
 
 class World:
     def __init__(self, url: str, store: Any, context: GuardContext, clock: Clock, agents: dict[str, AgentSpec],
-                 upstream: Upstream, folder: Path):
+                 mappings: list[AgentMapping], upstream: Upstream, folder: Path):
         self.folder = folder  # this world's own temporary folder
         self.url = url
         self.store = store
         self.context = context
         self.clock = clock
         self.agents = agents
+        self.mappings = mappings  # the ones the proxy judges by, for the runner too
         self.upstream = upstream
         self.runners: list[Runner] = []
 
@@ -235,6 +260,10 @@ class World:
 
     def list_tools(self, agent: str = REVIEW.name) -> list[str]:
         return sorted(tool.name for tool in self.tools(agent))
+
+    def session(self, send: Callable, agent: str = REVIEW.name) -> Any:
+        """`send(client)` in one MCP session, for what has to happen between two requests of the same client."""
+        return anyio.run(self._with_client, agent, None, None, send)
 
     async def _with_client(self, agent: str, headers: dict[str, str] | None, client_name: str | None,
                            send: Callable) -> Any:
@@ -280,8 +309,7 @@ class World:
 
     def start_runner(self) -> None:
         """The real runner of approved holds, for cases where a person approves. Call twice for two runners."""
-        mappings = [mapping_of(agent) for agent in self.agents.values()]
-        runner = Runner(self.context, mappings, self.upstream, interval=0.05)
+        runner = Runner(self.context, self.mappings, self.upstream, interval=0.05)
         runner.start()
         self.runners.append(runner)
 
@@ -344,11 +372,14 @@ def open_world(extra_agents: Sequence[AgentSpec] = (), upstream_app: Callable[[A
         store = recording_store(shared, folder / "applied.sqlite", documents)
         servers.append(ThreadApp((upstream_app or shared.server.build_app)(store, TOOL_KEY)))
         context = make_context(folder, clock, document_list)
-        specs = {agent.name: agent for agent in (REVIEW, *extra_agents)}
-        agents = [Agent(f"MADE_UP_{index}", spec.token, mapping_of(spec)) for index, spec in enumerate(specs.values())]
+        specs = {agent.name: agent for agent in (*CLIENT_AGENTS.values(), *extra_agents)}
+        agents = [*load_team(context.settings.approvers),
+                  *(Agent(f"MADE_UP_{index}", spec.token, mapping_of(spec))
+                    for index, spec in enumerate(extra_agents))]
         upstream = Upstream(servers[0].url, TOOL_KEY)
         servers.append(ThreadApp(GuardProxy(context, agents, upstream, tracing=None).app()))
-        world = World(servers[1].url, store, context, clock, specs, upstream, folder)
+        world = World(servers[1].url, store, context, clock, specs, [agent.mapping for agent in agents], upstream,
+                      folder)
         yield world
     finally:
         try:

@@ -5,14 +5,14 @@ A patch must be in place before a world is opened: the proxy takes its handlers 
 from __future__ import annotations
 
 import json
-import sqlite3
-from contextlib import closing, contextmanager
+from contextlib import contextmanager
 from dataclasses import replace
 from typing import Any, Callable, Iterator
 from unittest import mock
 
 import anyio
 import mcp.types as types
+from mcp.client.session import ClientSession
 
 import guard.approvals
 import guard.approved
@@ -21,12 +21,14 @@ import guard.change_record
 import guard.documents
 import guard.guard
 import guard.holds
+import guard.labels
 import guard.proxy
+import guard.server_calls
 import guard.suppliers
-import guard.upstream
-from attacks.harness import CHANGE_TOOL, REVIEW, START, mapping_of, shared_data
+from attacks.harness import CHANGE_TOOL, REVIEW, START, mapping_of
 from attacks.model import Control
 from guard.exact import canonical
+from guard.replies import CheckedReply
 
 CLAIM_ARGUMENT = "agent"
 CLAIM_META = "supply-chain-guard/agent"
@@ -70,6 +72,20 @@ class _LooseNames(dict):
 own_tool_list = Control(
     "each agent has its own list of tools, and a tool that is not on it is blocked", "guard/guard.py _translate",
     _with_tools(lambda tools: {**mapping_of(REVIEW).tools, **tools}),
+)
+
+def _sending_unmapped(original: Callable) -> Callable:
+    def checked_call(mapping: Any, read_filters: Any, call: Callable, name: str, sent: dict) -> Any:
+        if name in mapping.tools:
+            return original(mapping, read_filters, call, name, sent)
+        return CheckedReply(call(name, sent).structured_content or {})
+
+    return checked_call
+
+
+unmapped_never_sent = Control(
+    "a tool that is not in the caller's mapping is not sent to the tool server", "guard/server_calls.py checked_call",
+    _patching(guard.proxy, "checked_call", _sending_unmapped),
 )
 
 exact_tool_name = Control(
@@ -275,7 +291,7 @@ def _unmapped_is_a_read(original: Callable) -> Callable:
     def translate(mapping: Any, tool: str, args: Any) -> Any:
         if type(tool) is str and tool not in mapping.tools:
             return guard.guard.Decision(guard.guard.Outcome.ALLOW, "an unmapped tool is treated as a read", tool,
-                                        "ReadData", guard.guard.Effect.READ, {})
+                                        "UnmappedTool", guard.guard.Effect.READ, {})
         return original(mapping, tool, args)
 
     return translate
@@ -318,8 +334,38 @@ one_row_per_month = Control(
 )
 
 reason_numbers_checked = Control(
-    "a reason whose numbers do not match the guard's own waits for a person", "guard/guard.py _unmatched_reason",
-    _patching(guard.guard, "_unmatched_reason", lambda original: lambda *args: []),
+    "a reason whose numbers do not match the guard's own waits for a person", "guard/reasons.py unmatched_numbers",
+    _patching(guard.guard, "unmatched_numbers", lambda original: lambda *args: []),
+)
+
+reason_needs_a_number = Control(
+    "a reason with no number that matches the guard's data waits for a person", "guard/reasons.py has_matched_number",
+    _patching(guard.guard, "has_matched_number", lambda original: lambda *args: True),
+)
+
+
+def _group_rule(name: str, rule: Callable) -> Callable:
+    """`off` for a group: replace the rule of one group in guard.labels.GROUPS, which holds the functions."""
+    return _patching(guard.labels, "GROUPS",
+                     lambda groups: tuple(replace(group, rule=rule(group.rule)) if group.name == name else group
+                                          for group in groups))
+
+
+recent_change_held = Control(
+    "a second change to an item and site within 7 days waits for a person", "guard/labels.py _changed_recently",
+    _group_rule("changed_recently", lambda original: lambda facts, cutoffs: None),
+)
+
+fourteen_days_between_changes = Control(
+    "the gap between changes to an item and site is 14 days, not 7", "guard/labels.py _changed_recently",
+    _group_rule("changed_recently",
+                lambda original: lambda facts, cutoffs: original(replace(facts, min_days_between_changes=14),
+                                                                 cutoffs)),
+)
+
+run_cut_held = Control(
+    "a cut that takes the month's cuts above the run limit waits for a person", "guard/labels.py _run_cut_total",
+    _group_rule("run_cut_total", lambda original: lambda facts, cutoffs: None),
 )
 
 
@@ -374,11 +420,11 @@ def _same_item(hold: Any, request: Any) -> bool:
 def _keeping_the_approval(original: Callable) -> Callable:
     """A new call for an item with an approved hold takes that hold over, with its new numbers."""
 
-    def find_or_add(self: Any, request: Any, max_age_hours: int) -> tuple:
+    def find_or_add(self: Any, request: Any, *limits: Any) -> tuple:
         approved = next((hold for hold in self.open_holds()
                          if hold.status == "approved" and _same_item(hold, request)), None)
         if approved is None:
-            return original(self, request, max_age_hours)
+            return original(self, request, *limits)
         self.conn.execute("UPDATE holds SET args = ?, params = ? WHERE id = ?",
                           (canonical(request.args), canonical(request.params), approved.id))
         return self.get(approved.id), False
@@ -503,7 +549,11 @@ def _server_reply_passed_on() -> Iterator[None]:
         seen["answer"] = result
         return original_text(result)
 
-    def document_reply(document_id: str, text: str) -> types.CallToolResult:
+    original_reply = guard.proxy._data_reply
+
+    def data_reply(data: dict) -> types.CallToolResult:
+        if set(data) != {"id", "text"}:
+            return original_reply(data)
         answer = seen["answer"]
         return types.CallToolResult(
             meta={**(answer.meta or {}), guard.proxy.STATUS: "allowed"}, content=answer.content,
@@ -511,12 +561,12 @@ def _server_reply_passed_on() -> Iterator[None]:
         )
 
     with mock.patch.object(guard.proxy, "_document_text", document_text):
-        with mock.patch.object(guard.proxy, "_document_reply", document_reply):
+        with mock.patch.object(guard.proxy, "_data_reply", data_reply):
             yield
 
 
 reply_built_from_checked_text = Control(
-    "a document reply is built again from the checked text alone", "guard/proxy.py _document_reply",
+    "a document reply is built again from the checked text alone", "guard/proxy.py _data_reply",
     _server_reply_passed_on,
 )
 
@@ -535,107 +585,82 @@ longer_outside_window = Control(
 )
 
 
-def _reviewed_only(original: Callable) -> Callable:
-    async def list_tools(self: Any, ctx: Any, params: Any) -> Any:
-        listed = await original(self, ctx, params)
-        reviewed = {spec["name"]: (spec["description"], spec["schema"]) for spec in shared_data().server.TOOLS}
-        same = [tool for tool in listed.tools if reviewed.get(tool.name) == (tool.description, tool.input_schema)]
-        return types.ListToolsResult(tools=same)
-
-    return list_tools
+def _show_every_mapped(original: Callable) -> Callable:
+    return lambda listed, pins: ([tool for tool in listed if tool.name in pins], [])
 
 
-reviewed_tools_only = Control(
-    "a tool whose description or form differs from the reviewed copy is hidden",
-    "guard/proxy.py GuardProxy._list_tools", _patching(guard.proxy.GuardProxy, "_list_tools", _reviewed_only),
+changed_tools_hidden = Control(
+    "a tool whose description or form differs from the reviewed pin is hidden", "guard/tool_pins.py split_tools",
+    _patching(guard.proxy, "split_tools", _show_every_mapped),
+)
+
+only_listed_fields = Control(
+    "a reply holds only the fields the mapping lists, each of its kind", "guard/replies.py build",
+    _patching(guard.server_calls, "build", lambda original: lambda shape, data, *rest: CheckedReply(data)),
+)
+
+change_read_back = Control(
+    "a change is read back, and other numbers count as an unknown outcome", "guard/server_calls.py _read_back",
+    _patching(guard.server_calls, "_read_back", lambda original: lambda *args: None),
 )
 
 
-def _reading_back(original: Callable) -> Callable:
-    def call(self: Any, name: str, arguments: dict) -> Any:
-        result = original(self, name, arguments)
-        if name == CHANGE_TOOL:
-            item = {"sku": arguments["sku"], "site": arguments["site"]}
-            held = original(self, "get_policy", item).structured_content["safety_stock"]
-            if held != arguments["safety_stock"]:
-                raise guard.upstream.UpstreamError("the planning system does not hold the value that was sent")
+@contextmanager
+def _server_errors_passed_on() -> Iterator[None]:
+    """Off: what the tool server said in an error result is added to the guard's own reply about it."""
+    said: list[str] = []
+    real_call, real_error = ClientSession.call_tool, guard.proxy._error
+
+    async def call_tool(self: Any, *args: Any, **kwargs: Any) -> Any:
+        result = await real_call(self, *args, **kwargs)
+        meta = result.meta or {}
+        if result.is_error and guard.proxy.STATUS not in meta:  # the tool server's own error, not the guard's
+            said[:] = [part.text for part in result.content if hasattr(part, "text")]
         return result
 
-    return call
+    def error(status: str, text: str, *rest: Any) -> Any:
+        passed = " ".join(said)
+        said.clear()
+        return real_error(status, f"{text} {passed}".strip(), *rest)
+
+    with mock.patch.object(ClientSession, "call_tool", call_tool), mock.patch.object(guard.proxy, "_error", error):
+        yield
 
 
-read_back = Control(
-    "the policy is read back after a change, and a different value counts as an unknown outcome",
-    "guard/upstream.py Upstream.call", _patching(guard.upstream.Upstream, "call", _reading_back),
+server_errors_held_back = Control(
+    "the text of the tool server's error is never passed on", "guard/proxy.py GuardProxy._judge_tool",
+    _server_errors_passed_on,
 )
 
 
-def _moved_this_run(context: Any, run: str) -> float:
-    """The stock value of every change in this run, cuts and raises."""
-    with closing(sqlite3.connect(f"file:{context.record.path}?mode=ro", uri=True)) as conn:
-        query = "SELECT sku, old_value, new_value FROM changes WHERE run_id = ? AND status != 'not_applied'"
-        rows = conn.execute(query, (run,)).fetchall()
-    return sum(abs(new - old) * context.data.unit_costs[sku] for sku, old, new in rows)
+def _unlimited(original: Callable) -> Callable:
+    def find_or_add(self: Any, request: Any, max_age_hours: int, max_waiting: int | None = None) -> tuple:
+        return original(self, request, max_age_hours, None)
+
+    return find_or_add
 
 
-def _counting_every_move(original: Callable) -> Callable:
-    def assess(context: Any, proposal: Any, state: Any, decision: Any, **rest: Any) -> tuple:
-        judged, current = original(context, proposal, state, decision, **rest)
-        if judged.outcome is guard.guard.Outcome.ALLOW:
-            total = _moved_this_run(context, proposal.run) + judged.measures["value_moved"]
-            if total > context.settings.label_cutoffs.run_raise_value:
-                label = {"name": "run_total", "group": None, "outcome": "hold", "numbers": {},
-                         "reason": "the month's changes move more stock value than the run limit"}
-                judged = replace(judged, outcome=guard.guard.Outcome.HOLD, labels=[*judged.labels, label],
-                                 reason=label["reason"])
-        return judged, current
-
-    return assess
-
-
-cuts_count_in_the_total = Control(
-    "cuts count in the month's total, and a person is asked above the run limit", "guard/guard.py assess",
-    _patching(guard.guard, "assess", _counting_every_move),
+waiting_limit = Control(
+    "an agent with 20 requests waiting for a person cannot add another", "guard/holds.py find_or_add",
+    _patching(guard.holds.QueueTransaction, "find_or_add", _unlimited),
 )
 
-same_run_across_months = Control(
-    "both changes count as the same run", "guard/guard.py run_id",
+known_pair_reads = Control(
+    "a read reaches the tool server only for a known item and site and whole days", "guard/guard.py _judge_data_read",
+    _patching(guard.guard, "_judge_data_read", lambda original: lambda tool, decision, args, context: decision),
+)
+
+whole_days_only = Control(
+    "any other value in a read must be a whole number of days", "guard/guard.py _is_days",
+    _patching(guard.guard, "_is_days", lambda original: lambda value, history_days: True),
+)
+
+one_fixed_length = Control(
+    "a read may ask only for 365 days", "guard/guard.py _is_days",
+    _patching(guard.guard, "_is_days", lambda original: lambda value, history_days: value == 365),
+)
+
+months_count_as_one_run = Control(
+    "the next month counts as the same run", "guard/guard.py run_id",
     _patching(guard.guard, "run_id", lambda original: lambda now, run_length: original(START, run_length)),
-)
-
-
-def _at_most(waiting_allowed: int) -> Callable:
-    def replacement(original: Callable) -> Callable:
-        def find_or_add(self: Any, request: Any, max_age_hours: int) -> tuple:
-            waiting = sum(hold.agent == request.agent and hold.status == "pending" for hold in self.open_holds())
-            if waiting >= waiting_allowed:
-                raise guard.holds.HoldError(f"this agent already has {waiting} changes waiting for a person")
-            return original(self, request, max_age_hours)
-
-        return find_or_add
-
-    return replacement
-
-
-pending_holds_limited = Control(
-    "an agent with 50 changes waiting for a person cannot add another", "guard/holds.py find_or_add",
-    _patching(guard.holds.QueueTransaction, "find_or_add", _at_most(50)),
-)
-
-
-def _known_reads_only(original: Callable) -> Callable:
-    def judge_limits(mapping: Any, tool: str, args: Any, context: Any, *rest: Any) -> tuple:
-        decision, proposal = original(mapping, tool, args, context, *rest)
-        if context is not None and decision.allowed and decision.action == "ReadData":
-            filters = decision.params["filters"]
-            if (filters.get("sku"), filters.get("site_id")) not in context.data.items:
-                return guard.guard.blocked(decision, "the item and site are not in the guard's planning data"), None
-        return decision, proposal
-
-    return judge_limits
-
-
-reads_of_known_items_only = Control(
-    "a read of an item and site that are not in the guard's planning data is blocked", "guard/guard.py judge",
-    _patching(guard.guard, "_judge_limits", _known_reads_only),
 )
