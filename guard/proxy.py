@@ -43,7 +43,7 @@ from guard.runner import Runner
 from guard.server_calls import checked_call
 from guard.settings import REPO_DIR, ClientSettings, client_clock, load_settings
 from guard.suppliers import SupplierList
-from guard.tool_pins import split_tools
+from guard.tool_pins import check_pins, split_tools
 from guard.tracing import GuardTracing, parse_traceparent, request_traceparent
 from guard.upstream import Upstream
 
@@ -182,7 +182,8 @@ class GuardProxy:
 
         try:
             decision, result = await anyio.to_thread.run_sync(
-                lambda: guarded_call(agent.mapping, name, arguments, tool_fn, self.context, trace_id),
+                lambda: guarded_call(agent.mapping, name, arguments, tool_fn, self.context, trace_id,
+                                     pin_check=lambda: check_pins(agent.mapping, name, self.upstream.list_tools)),
                 abandon_on_cancel=False, limiter=self.limiter,
             )
         except ToolRanError:

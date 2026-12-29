@@ -12,6 +12,9 @@ from mcp.client.streamable_http import streamable_http_client
 import mcp.types as types
 
 
+LIST_TIMEOUT = 5.0  # seconds. A list is read before every call, and a change is a call and a read back of 20 s each.
+
+
 class UpstreamError(RuntimeError):
     """The upstream call did not produce a usable, successful result."""
 
@@ -41,14 +44,17 @@ class Upstream:
         return result
 
     def list_tools(self) -> types.ListToolsResult:
+        """The tool server's one page of tools. A list with a next page is refused, since the rest is not read."""
         return anyio.run(self._list_tools)
 
     async def _list_tools(self) -> types.ListToolsResult:
-        with anyio.fail_after(self.timeout):
+        with anyio.fail_after(min(self.timeout, LIST_TIMEOUT)):
             async with self._connect() as client:
                 result = await client.session.list_tools()
         if not isinstance(result, types.ListToolsResult):
             raise UpstreamError("the tool server returned an unsupported tool list")
+        if result.next_cursor is not None:
+            raise UpstreamError("the tool server's list has more than one page")
         return result
 
     @asynccontextmanager

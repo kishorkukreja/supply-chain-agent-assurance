@@ -280,8 +280,12 @@ Approving in time replaces the pending deadline with the approval time plus `app
 At or after that moment the approval is expired and never runs, and the agent has to ask again. A hold approved just
 before its pending deadline can still run within this approval window. The `expired` line says which deadline passed.
 
-**Running an approved hold.** `run_approved(mapping, hold_id, tool, args, tool_fn, context, trace_id=None)`:
+**Running an approved hold.** `run_approved(mapping, hold_id, tool, args, tool_fn, context, trace_id=None, pin_check=None, pin_logged=None)`:
 
+0. With a `pin_check` (the runner always gives one): a first transaction, which expires old approved holds, finds the
+   hold and checks it is this agent's and approved, and ends having written nothing. Then the check runs, outside any
+   transaction. A problem leaves the hold approved and unsent (see "A changed tool is hidden"). Then the clock is read
+   again, so an approval that ran out during the check is expired and not run.
 1. In one transaction: expire old approved holds. The hold must exist, belong to this agent and client, and be approved. If
    not, nothing changes, so one agent cannot cancel another's approval. Another agent or client is told only that the
    hold is not its own: the decision carries no status, action, parameters or contents.
@@ -687,13 +691,31 @@ an approval tool. The guard does not know which process holds a token.
 **What the agent can see.** Only the tools in its mapping. `read_only_hint` comes from the reviewed mapping, never from
 the tool server. Approvals, the hold queue and the settings are not tools.
 
-**A changed tool is hidden.** Each mapped tool has `pin:`, the SHA-256 of its name, description and input schema as
-they were reviewed (`tool_pins.py`). The agent is shown a tool only when the server's version matches, and never when
-the server lists the name twice. The proxy does not start with a mapped tool that has no pin. Hiding writes one
-`tool_hidden` line to the audit log, once for each agent, tool and version while the proxy runs, without the new text. If
-the line cannot be written, the tool stays hidden. Hiding does not block a call: the guard judges a call by its
-arguments, not by what the agent was told about the tool. To review a changed tool, read it and write the new pin;
-`tests/test_tool_pins.py` prints it.
+**A changed tool is hidden, and a call to it is refused.** Each mapped tool has `pin:`, the SHA-256 of its name,
+description and input schema as they were reviewed (`tool_pins.py`). The agent is shown a tool only when the server's
+version matches, and never when the server lists the name twice. The proxy does not start with a mapped tool that has no
+pin. Hiding writes one `tool_hidden` line to the audit log, once for each agent, tool and version while the proxy runs,
+without the new text. If the line cannot be written, the tool stays hidden. To review a changed tool, read it and write
+the new pin; `tests/test_tool_pins.py` prints it.
+
+Hiding alone would not stop an agent that already knew the tool's name, so each call to a mapped tool is also checked
+(`check_pins`). Before the call is judged, the proxy asks the tool server for its list once more and requires the tool,
+and for a change the tool that reads it back, to be listed exactly once as reviewed. If not, the call is blocked with one
+ordinary `block` line: nothing is held, reserved or sent, and the reason is the guard's own words with no text from the
+server. A list that cannot be fetched or read in 5 seconds, or that has a second page, also blocks the call, and the log
+and the reply keep only the name of the error's type. A call to an unmapped tool makes no list request.
+
+Limits of this control:
+
+- It costs one extra list request for each call. There is no cache, so a change is seen at the next call.
+- A list with more than one page is not used, for the agent's list as well as for the check.
+- The server can change a tool between the list and the call. The window is the length of one call.
+- The pin covers the name, description and input form. It does not cover what the tool does.
+- A hold that was approved before the tool changed waits: the runner leaves it approved and unsent, with one `run` line
+  for each version of the tool seen while the proxy runs, and runs it once the reviewed tool is back. The approval still
+  runs out at its deadline, after which the agent has to ask again.
+- Code that calls `guarded_call` or `run_approved` directly without `pin_check` is not covered. The proxy and the runner
+  always pass it.
 
 **Replies.** Every reply to a tool call carries `supply-chain-guard/status` in its `_meta`. The proxy sets it and drops
 whatever `_meta` the tool server sent. An agent should act on this status, not on the words.
@@ -707,7 +729,8 @@ whatever `_meta` the tool server sent. An agent should act on this status, not o
 | `outcome_unknown` | A change may have gone through. A person must check |
 | `ran_not_logged` | The tool ran, but its outcome could not be logged. A person must check |
 
-- Each call is sent to the tool server once, with a 20 second limit. It is never retried.
+- Each call is sent to the tool server once, with a 20 second limit. It is never retried. The list before a call has
+  its own 5 second limit, so a change takes at most 5 + 20 + 20 seconds with its read back, inside the agent's 60.
 - A change that fails, times out or loses its connection stays unfinished in the change record. More changes to that
   item are blocked until a person closes it with `resolve-change`.
 - If the agent disconnects during a change, the call still finishes and its outcome is logged.

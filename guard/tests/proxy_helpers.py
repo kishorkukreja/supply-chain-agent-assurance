@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -126,6 +127,11 @@ class CountingTools:
                               "required": ["sku", "site", "safety_stock", "reorder_point", "reason"]},
                 annotations=types.ToolAnnotations(read_only_hint=True, destructive_hint=False), title="upstream title",
             ),
+            types.Tool(
+                name="level_read", description="Read one made-up level.",
+                input_schema={**common, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}},
+                              "required": ["sku", "site"]},
+            ),
             types.Tool(name="hidden_lookup", description="A tool absent from the agent mapping.",
                        input_schema={**common, "properties": {}, "required": []}),
         ]
@@ -185,9 +191,9 @@ def mapping_file(tmp_path: Path, name: str = "made-up-writer", change: bool = Tr
             "read_back": {"tool": "level_read", "args": {"sku": "$sku", "site": "$site"},
                           "expect": {"safety_stock": "$safety_stock", "reorder_point": "$reorder_point"}},
         }
-        # The guard's read back. The server does not list it, so no agent is shown it and its pin matches nothing.
+        # The guard's read back. The server lists it, so an agent with this mapping is shown it too.
         tools["level_read"] = {
-            "action": "ReadData", "pin": "0" * 64,
+            "action": "ReadData",
             "params": {"dataset": "items", "filters": {"sku": "$sku", "site_id": "$site"}},
             "returns": {"sku": "sku", "site": "site", "safety_stock": "whole", "reorder_point": "whole"},
         }
@@ -201,6 +207,16 @@ def mapping_file(tmp_path: Path, name: str = "made-up-writer", change: bool = Tr
 
 def load_test_mapping(path: Path):
     return load_mapping(path, load_actions())
+
+
+def pinned(mapping, listed: list[types.Tool]):
+    """The mapping with each listed tool's pin set from that tool, as a reviewer would. Other tools keep theirs."""
+    by_name = {tool.name: tool for tool in listed}
+    return replace(mapping, tools={
+        name: replace(mapped, pin=tool_pin(name, by_name[name].description, by_name[name].input_schema))
+        if name in by_name else mapped
+        for name, mapped in mapping.tools.items()
+    })
 
 
 def agents_file(tmp_path: Path, entries: list[dict], filename: str = "agents.yaml") -> Path:

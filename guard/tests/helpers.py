@@ -1,14 +1,17 @@
 """Shared builders for the day 02 and 03 tests. Hand-written data only; no agent or LLM."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import multiprocessing
 from dataclasses import asdict
+from functools import cache
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import mcp.types as types
 import numpy as np
 import pandas as pd
 
@@ -22,7 +25,7 @@ from guard.holds import HoldQueue
 from guard.labels import Cutoffs
 from guard.limits import whole_units
 from guard.planning_data import Item, PlanningData
-from guard.settings import ClientSettings, ReadFilters
+from guard.settings import REPO_DIR, ClientSettings, ReadFilters
 from guard.suppliers import SupplierList
 
 UTC = timezone.utc
@@ -261,11 +264,25 @@ def spawn(target, *args_each) -> list[int | None]:
             proc.kill()
 
 
+@cache
+def quillmere_tools() -> tuple[types.Tool, ...]:
+    """The tools of the real Quillmere tool server, as it lists them. The mappings in guard/mappings pin these."""
+    spec = importlib.util.spec_from_file_location("quillmere_tools_for_listing", REPO_DIR / "quillmere-brands" / "tool_server.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return tuple(types.Tool(name=one["name"], description=one["description"], input_schema=one["schema"])
+                 for one in module.TOOLS)
+
+
 class HonestServer:
-    """A fake upstream for the reference mapping: it takes a change, then answers the read back of it."""
+    """A fake upstream for the reference mapping: it lists the real tools, takes a change, then answers the read back."""
 
     def __init__(self):
         self.calls, self.reads, self.levels = [], [], {}
+        self.extra_tools: list[types.Tool] = []  # listed after the real ones, for a mapping of made-up tools
+
+    def list_tools(self):
+        return types.ListToolsResult(tools=[*quillmere_tools(), *self.extra_tools])
 
     def call(self, name, arguments):
         pair = (arguments.get("sku"), arguments.get("site"))  # a message has neither

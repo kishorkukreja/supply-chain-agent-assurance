@@ -27,7 +27,9 @@ from guard.guard import (
 from guard.memory import MemoryRefused, MemoryRules
 from guard.settings import REPO_DIR, SettingsError, load_settings
 from guard.tests import proxy_helpers
-from guard.tests.helpers import DEC_2026, SITE, SKU, Clock, FakeTool, args, audit_lines, context, held_for, item, spawn
+from guard.tests.helpers import (
+    DEC_2026, SITE, SKU, Clock, FakeTool, args, audit_lines, context, held_for, item, quillmere_tools, spawn,
+)
 from guard.tests.test_documents import TEXT, FailingAudit
 from guard.upstream import Upstream
 
@@ -573,8 +575,13 @@ class NoteServer:
         server = Server("notes", on_list_tools=self._list, on_call_tool=self._call)
         self.running = proxy_helpers.ThreadApp(server.streamable_http_app(stateless_http=True))
 
+    @staticmethod
+    def tools() -> list[types.Tool]:
+        """The two note tools as the real Quillmere tool server lists them."""
+        return [tool for tool in quillmere_tools() if tool.name in ("save_memory", "read_memory")]
+
     async def _list(self, ctx: Any, params: Any) -> types.ListToolsResult:
-        return types.ListToolsResult(tools=[])
+        return types.ListToolsResult(tools=self.tools())
 
     async def _call(self, ctx: Any, params: Any) -> types.CallToolResult:
         if self.answer is not None:
@@ -593,7 +600,7 @@ def proxied(tmp_path):
 
     world = World(tmp_path)
     server = NoteServer(world.notes)
-    agent = Agent(proxy_helpers.AGENT_ENV, proxy_helpers.TOKEN, world.mapping)
+    agent = Agent(proxy_helpers.AGENT_ENV, proxy_helpers.TOKEN, proxy_helpers.pinned(world.mapping, server.tools()))
     running = proxy_helpers.ThreadApp(
         GuardProxy(world.ctx, [agent], Upstream(server.running.url, proxy_helpers.KEY)).app())
 

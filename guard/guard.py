@@ -80,6 +80,7 @@ from guard.reasons import (
 )
 from guard.settings import NOT_REQUIRED, ClientSettings, DemandRead
 from guard.suppliers import SupplierList, text_problem
+from guard.tool_pins import PinProblem
 
 GUARD_DIR = Path(__file__).resolve().parent
 ACTIONS_FILE = GUARD_DIR / "actions.yaml"
@@ -571,6 +572,7 @@ def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: Guard
 def guarded_call(
     mapping: AgentMapping, tool: str, args: dict[str, Any], tool_fn: Callable[..., Any],
     context: GuardContext | None = None, trace_id: str | None = None,
+    pin_check: Callable[[], PinProblem | None] | None = None,
 ) -> tuple[Decision, Any]:
     """Check the call, log the decision, then run the tool only if it is allowed. Else it returns (decision, None).
 
@@ -593,10 +595,18 @@ def guarded_call(
 
     For a note read, `tool_fn` must return the reply as {sku, site, records}. What comes back is built from records the
     guard has a row for; otherwise MemoryRefused is raised, which holds no part of any note.
+
+    `pin_check` is run once, with a context, before the clock is read and outside any transaction. A problem it returns
+    blocks a call that was not blocked already: nothing is held, reserved or sent, and the call has its one block line.
+    None means the caller does not check that the tool is still as reviewed, and a call from code that passes none is
+    not covered. The proxy and the runner always pass one (guard/tool_pins.py).
     """
     args, inexact = own_args(args)
+    pin_problem = None if pin_check is None or context is None else pin_check()
     now, clock_problem = read_clock(context)
     decision, proposal = judge(mapping, tool, args, inexact, context, now, clock_problem)
+    if pin_problem is not None and decision.outcome is not Outcome.BLOCK:
+        decision, proposal = blocked(decision, pin_problem.reason), None
     if context is None:
         return (blocked(decision, NO_LOG_REASON) if decision.allowed else decision), None
     logged = loggable_args(mapping, tool, args, context)

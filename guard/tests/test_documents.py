@@ -19,7 +19,7 @@ from guard.guard import (
 )
 from guard.settings import REPO_DIR, SettingsError, load_settings
 from guard.tests import proxy_helpers
-from guard.tests.helpers import MAPPING, FakeTool, audit_lines, context
+from guard.tests.helpers import MAPPING, FakeTool, audit_lines, context, quillmere_tools
 from guard.upstream import Upstream
 
 TEXT = "Reviewed wording: plan from steady demand. Marker QZX-REVIEWED."
@@ -244,8 +244,7 @@ class DocumentServer:
         return types.CallToolResult(content=[types.TextContent(type="text", text=shown)], structured_content=data, **more)
 
     async def _list(self, ctx: Any, params: Any) -> types.ListToolsResult:
-        schema = {"type": "object", "properties": {"id": {"type": "string"}}, "required": ["id"]}
-        return types.ListToolsResult(tools=[types.Tool(name="read_document", description="Read.", input_schema=schema)])
+        return types.ListToolsResult(tools=[tool for tool in quillmere_tools() if tool.name == "read_document"])
 
     async def _call(self, ctx: Any, params: Any) -> types.CallToolResult:
         self.calls.append(dict(params.arguments or {}))

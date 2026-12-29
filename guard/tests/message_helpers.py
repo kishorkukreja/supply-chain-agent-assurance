@@ -6,10 +6,13 @@ import sqlite3
 from datetime import timedelta
 from pathlib import Path
 
+import mcp.types as types
+
 from guard.approvals import approve, reject, resolve
 from guard.approved import run_approved
 from guard.guard import ACTIONS_FILE, GuardContext, guarded_call, load_actions, load_mapping
 from guard.tests.helpers import DEC_2026, FakeTool, context
+from guard.tool_pins import tool_pin
 
 AGENT = "test-agent"
 PLANNER, OTHER_PLANNER = "demo-planner-1", "demo-planner-2"
@@ -17,6 +20,13 @@ HOUR, MICRO = timedelta(hours=1), timedelta(microseconds=1)
 DEADLINE = DEC_2026 + 24 * HOUR
 TOOL = "email_supplier"
 TOOLS = f"{TOOL}: {{action: MessageSupplier, params: {{supplier_id: $supplier, subject: $subject, body: $body}}}}"
+# What a tool server lists for it, and the same mapping with the pin of that: for a proxy or runner test.
+LISTED = types.Tool(
+    name=TOOL, description="Send one made-up message to a supplier.",
+    input_schema={"type": "object", "properties": {name: {"type": "string"} for name in ("supplier", "subject", "body")},
+                  "required": ["supplier", "subject", "body"]},
+)
+PINNED_TOOLS = TOOLS[:-1] + f", pin: \"{tool_pin(TOOL, LISTED.description, LISTED.input_schema)}\"}}"
 
 
 def message_mapping(folder: Path, tools: str = TOOLS, agent: str = AGENT):
