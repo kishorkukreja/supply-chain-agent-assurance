@@ -13,7 +13,7 @@ Built in public, on a fictional company, so anyone can rerun every result.
 | Check | Question | Status |
 |---|---|---|
 | [Action guard](guard/) | What may the agent do, and when must a planner approve? | Week 1. Running as an MCP proxy, with a [threat model](guard/THREAT_MODEL.md) |
-| [Attack suite](attacks/) | How can the agent be manipulated, and do the controls hold? | Week 2 |
+| [Attack suite](attacks/) | How can the agent be manipulated, and do the controls hold? | Week 2. 20 cases run: 18 stopped, 2 get through. [Results](attacks/results/week-02-after.md) |
 | [Decision evals](evals/) | Does the agent beat the current policy on service and inventory? | Week 3 |
 | [Data contracts](contracts/) | What data may the agent read, and where did it come from? | Week 4 |
 
