@@ -66,7 +66,8 @@ class Review:
         self.processes: list[subprocess.Popen] = []
 
     def command(self, state: str = "state.sqlite", review_id: str = "review-1") -> list[str]:
-        steps = [[("get_demand_history", self.change.read_args(365))], [(CHANGE_TOOL, self.change.args())]]
+        # The model asks for the change again and again, also after a restart. Only the agent's own code can stop a resend.
+        steps = [[("get_demand_history", self.change.read_args(365))], *[[(CHANGE_TOOL, self.change.args())]] * 4]
         return self.agent.command(self.relay.url, steps, sku=self.change.item.sku, site=self.change.item.site,
                                   state=state, review_id=review_id)
 
