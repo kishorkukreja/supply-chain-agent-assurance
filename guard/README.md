@@ -425,6 +425,13 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 - `approvals` and the guard both read `client_clock(settings)` so an approval lasts the same time on both.
 - Errors go to stderr with exit code 1.
 
+Every YAML file the guard reads (the client settings, the agents file, the tool mappings and `actions.yaml`) is read by
+`guard/strict_yaml.py`. A key written twice in one mapping, at any depth, is refused, and the message gives the key and
+the line, never a value. Keys that are equal once read count as one key (`on` and `true`, `1` and `1.0`). Plain YAML
+keeps the last of two equal keys without a word, so a second `demand_read: not_required` would turn a rule off. Merge
+keys (`<<`) still work, and a key written next to one replaces the merged value. The file's own error type is raised:
+`SettingsError`, `ProxyConfigError`, `MappingError`, or `ReviewError` for the review commands.
+
 **Settings** (required):
 
 | Key | Quillmere | Meaning |

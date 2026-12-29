@@ -61,7 +61,6 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-import yaml
 
 from guard.audit import AuditError, AuditLog, ToolRanError, entry
 from guard.change_record import ChangeRecord, Connection, RecordError, RecordState, Verdict, read_state, start_change
@@ -87,7 +86,7 @@ from guard.linked import component_problem, linked_problem, linked_value
 from guard.memory import (
     MemoryRefused, NoteRecord, find, keep, kind_problem, note_hash, reply_records, text_problem as note_text_problem,
 )
-from guard import read_record
+from guard import read_record, strict_yaml
 from guard.planning_data import Item, PlanningData
 from guard.read_record import CLOCK_TOLERANCE, UNREADABLE_LINE, ClockError, ReadRecordError
 from guard.reviews import Review, ReviewError, open_at, read_reviews
@@ -330,7 +329,10 @@ def _parse_read_back(change: ToolMapping, spec: Any, tools: dict[str, ToolMappin
 
 
 def _read_yaml(path: Path) -> dict:
-    doc = yaml.safe_load(Path(path).read_text())
+    try:
+        doc = strict_yaml.load(Path(path).read_text())
+    except strict_yaml.DuplicateKeyError as err:
+        raise MappingError(f"{path}: {err}") from err
     if not isinstance(doc, dict):
         raise MappingError(f"{path}: expected a YAML mapping at the top level")
     return doc

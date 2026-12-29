@@ -9,8 +9,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse
 
-import yaml
-
+from guard import strict_yaml
 from guard.documents import INTERNAL, SOURCES, Document, Documents
 from guard.labels import YEAR_DAYS, Cutoffs
 from guard.linked import LINKED_FORMULAS, LINKED_VALUES
@@ -125,7 +124,10 @@ def client_clock(settings: ClientSettings) -> Callable[[], datetime]:
 
 
 def load_settings(path: Path) -> ClientSettings:
-    doc = yaml.safe_load(Path(path).read_text())
+    try:
+        doc = strict_yaml.load(Path(path).read_text())
+    except strict_yaml.DuplicateKeyError as err:
+        raise SettingsError(f"{path}: {err}") from err
     if not isinstance(doc, dict):
         raise SettingsError(f"{path}: expected a YAML mapping at the top level")
     unknown = sorted(set(doc) - KEYS)

@@ -24,10 +24,10 @@ from typing import Any
 
 import anyio
 import uvicorn
-import yaml
 from mcp.server.lowlevel import Server
 import mcp.types as types
 
+from guard import strict_yaml
 from guard.audit import AuditLog, ToolRanError, entry
 from guard.approvals import shown
 from guard.change_record import ChangeRecord, Connection
@@ -313,7 +313,10 @@ def _auth_wrapper(app: Any, agents: list[Agent]) -> Any:
 
 
 def load_agents(path: Path, approvers: tuple[str, ...], tool_key: str) -> list[Agent]:
-    doc = yaml.safe_load(Path(path).read_text())
+    try:
+        doc = strict_yaml.load(Path(path).read_text())
+    except strict_yaml.DuplicateKeyError as err:
+        raise ProxyConfigError(f"{path}: {err}") from err
     if not isinstance(doc, dict) or set(doc) != {"agents"} or not isinstance(doc["agents"], list) or not doc["agents"]:
         raise ProxyConfigError(f"{path}: expected one non-empty 'agents' list and no other keys")
     actions = load_actions()

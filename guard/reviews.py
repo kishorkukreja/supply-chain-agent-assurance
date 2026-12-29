@@ -34,6 +34,7 @@ from typing import Sequence
 
 import yaml
 
+from guard import strict_yaml
 from guard.approvals import shown
 from guard.audit import AuditLog, entry
 from guard.change_record import ChangeRecord, Clock, Connection, RecordError, read_time, transaction, utc
@@ -272,7 +273,7 @@ def _line(audit: AuditLog, now: datetime, event: str, review: Review, person: st
 def read_roster(path: Path) -> list[tuple[str, str]]:
     """(agent name, team) of every agent in an agents file. It needs no token, so a person can run it anywhere."""
     try:
-        specs = yaml.safe_load(Path(path).read_text())
+        specs = strict_yaml.load(Path(path).read_text())
         specs = specs.get("agents") if type(specs) is dict else None
         if type(specs) is not list or not specs:
             raise ReviewError(f"{path}: expected one non-empty 'agents' list")
@@ -282,7 +283,7 @@ def read_roster(path: Path) -> list[tuple[str, str]]:
                 raise ReviewError(f"{path}: every agent needs a mapping and a team")
             mapping = Path(spec["mapping"])
             mapping = mapping if mapping.is_absolute() else REPO_DIR / mapping
-            doc = yaml.safe_load(mapping.read_text())
+            doc = strict_yaml.load(mapping.read_text())
             roster.append((str(doc.get("agent", mapping.stem)), spec["team"]))
     except (OSError, yaml.YAMLError, AttributeError) as err:
         raise ReviewError(f"{path} or a mapping it names cannot be read: {err}") from err
