@@ -39,6 +39,7 @@ from guard.guard import (
 from guard.holds import HoldQueue, same_name
 from guard.memory import MemoryRefused, saved_reply
 from guard.planning_data import load_planning_data
+from guard.reviews import add_table
 from guard.runner import Runner
 from guard.server_calls import checked_call
 from guard.settings import REPO_DIR, ClientSettings, client_clock, load_settings
@@ -355,8 +356,9 @@ def create_stores(settings: ClientSettings) -> None:
         raise ProxyConfigError(f"refusing to create stores because these already exist: {', '.join(existing)}")
     ChangeRecord.create(settings.record_path)
     HoldQueue.create(settings.record_path)
+    add_table(settings.record_path)
     AuditLog.create(settings.audit_path, clock_offset_days=settings.clock_offset_days)
-    print(f"created change record and hold queue in {settings.record_path}")
+    print(f"created change record, hold queue and reviews table in {settings.record_path}")
     print(f"created audit log {settings.audit_path}")
 
 

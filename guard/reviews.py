@@ -1,0 +1,345 @@
+"""Open reviews (day 09): which items a team is reviewing, until when. The guard's own record, in the change record.
+
+    python -m guard.reviews --client <settings.yaml> <command>
+
+    add-table                                  add the reviews table to an existing change record
+    open --agents FILE --team T --item SKU SITE [--item SKU SITE ...] [--hours N] --as NAME
+    close ID --as NAME
+    list                                       the reviews that are not closed, and the ones past their time
+
+A person or a launcher opens and closes a review with this command. No mapped tool reaches it, so the agent cannot.
+The name given with --as is written down, not proven: whoever deploys the guard keeps the agent's account away from
+this command and from the files it uses. Nothing in the guard's rules reads the record yet.
+
+A review lasts at most MAX_HOURS. Rows are never deleted or changed except to close them, so a past moment can be asked
+about. Every operation is one transaction, and its audit line is written before the commit: if the line cannot be
+written, nothing is committed.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+from dataclasses import dataclass, replace
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Callable, Sequence
+
+import yaml
+
+from guard.approvals import shown
+from guard.audit import AuditLog, entry
+from guard.change_record import ChangeRecord, Connection, RecordError, transaction, utc
+from guard.holds import same_name
+from guard.settings import REPO_DIR, client_clock, load_settings
+
+VERSION_KEY = "reviews_schema_version"
+VERSION = "1"
+MAX_HOURS = 24
+SCHEMA = """CREATE TABLE reviews(
+  id INTEGER PRIMARY KEY,
+  client TEXT NOT NULL, team TEXT NOT NULL, pairs TEXT NOT NULL,
+  opened_at TEXT NOT NULL, expires_at TEXT NOT NULL, opened_by TEXT NOT NULL,
+  closed_at TEXT, closed_by TEXT)"""
+COLUMNS = ["id", "client", "team", "pairs", "opened_at", "expires_at", "opened_by", "closed_at", "closed_by"]
+ADD_TABLE = "python -m guard.reviews --client <settings.yaml> add-table"
+SHOWN_ITEMS = 3  # items of one review that `list` names
+
+
+class ReviewError(RecordError):
+    """A review cannot be opened, closed or read as asked."""
+
+
+@dataclass(frozen=True)
+class Review:
+    id: int
+    client: str
+    team: str
+    pairs: tuple[tuple[str, str], ...]  # (sku, site), at least one
+    opened_at: datetime  # all times are UTC
+    expires_at: datetime
+    opened_by: str
+    closed_at: datetime | None
+    closed_by: str | None
+
+
+# --- Reading --------------------------------------------------------------------------------------------------------
+
+
+def parse_review(row: Sequence[object]) -> Review:
+    """One row of the table as a Review, or ReviewError. Nothing is repaired or skipped."""
+    review_id, client, team, pairs, opened, expires, opened_by, closed, closed_by = row
+
+    def bad(problem: str) -> ReviewError:
+        return ReviewError(f"the reviews table holds an unreadable row (id {review_id!r:.40}): {problem}")
+
+    if type(review_id) is not int or review_id < 1:
+        raise bad("the id is not a whole number above 0")
+    for name, value in (("client", client), ("team", team), ("opened_by", opened_by)):
+        if not _text(value):
+            raise bad(f"{name} is blank or not text")
+    kept = _pairs(pairs)
+    if kept is None:
+        raise bad("pairs is not a non-empty list of different [sku, site] pairs of text")
+    start, end = _time(opened), _time(expires)
+    if start is None or end is None:
+        raise bad("opened_at or expires_at is not a time with a time zone")
+    if not start < end <= start + timedelta(hours=MAX_HOURS):
+        raise bad(f"expires_at is not after opened_at, or is more than {MAX_HOURS} hours after it")
+    stop = None if closed is None else _time(closed)
+    if closed is not None and (stop is None or stop < start):
+        raise bad("closed_at is not a time with a time zone, or is before opened_at")
+    if (closed is None) != (closed_by is None) or (closed_by is not None and not _text(closed_by)):
+        raise bad("closed_at and closed_by must both be there, and closed_by must be text")
+    return Review(review_id, client, team, kept, start, end, opened_by, stop, closed_by)
+
+
+def _text(value: object) -> bool:
+    return type(value) is str and bool(value.strip())
+
+
+def _time(value: object) -> datetime | None:
+    if type(value) is not str:
+        return None
+    try:
+        found = datetime.fromisoformat(value)
+        return None if found.utcoffset() is None else found.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
+        return None
+
+
+def _pairs(value: object) -> tuple[tuple[str, str], ...] | None:
+    if type(value) is not str:
+        return None
+    try:
+        found = json.loads(value)
+    except (ValueError, RecursionError):
+        return None
+    if type(found) is not list or not found:
+        return None
+    pairs = []
+    for item in found:
+        if type(item) is not list or len(item) != 2 or not all(_text(part) for part in item):
+            return None
+        pairs.append((item[0], item[1]))
+    return tuple(pairs) if len(set(pairs)) == len(pairs) else None
+
+
+def read_reviews(conn: sqlite3.Connection, client: str) -> list[Review]:
+    """Every review of `client`, oldest first, on a transaction's connection.
+
+    The table, its version and every row of every client must be sound: the client field may be the damaged one.
+    """
+    _check_table(conn)
+    rows = conn.execute(f"SELECT {', '.join(COLUMNS)} FROM reviews ORDER BY id").fetchall()
+    return [review for review in map(parse_review, rows) if review.client == client]
+
+
+def open_at(reviews: Sequence[Review], team: str, at: datetime) -> list[Review]:
+    """The reviews of `team` that were open at `at`: opened, not yet expired, not closed. A past moment works."""
+    if at.utcoffset() is None:
+        raise ValueError("open_at needs a time zone aware datetime")
+    return [review for review in reviews if review.team == team and review.opened_at <= at < review.expires_at
+            and (review.closed_at is None or at < review.closed_at)]
+
+
+def _columns(conn: sqlite3.Connection) -> list[str]:
+    return [row[1] for row in conn.execute("PRAGMA table_info(reviews)")]
+
+
+def _version(conn: sqlite3.Connection) -> tuple | None:
+    return conn.execute("SELECT value FROM meta WHERE key = ?", (VERSION_KEY,)).fetchone()
+
+
+def _check_table(conn: sqlite3.Connection) -> None:
+    if _columns(conn) != COLUMNS or _version(conn) != (VERSION,):
+        raise ReviewError(f"the reviews table is missing, damaged or not version {VERSION}; a missing one is added "
+                          f"with: {ADD_TABLE}; that never repairs or replaces one")
+
+
+# --- Writing --------------------------------------------------------------------------------------------------------
+
+
+def add_table(path: Path) -> bool:
+    """Add the table to an existing change record: True if added, False if it was already there.
+
+    It touches nothing else and never starts a record. A table with the wrong columns or version is refused.
+    """
+    ChangeRecord.open(path)
+    with transaction(path) as conn:
+        if not _columns(conn) and _version(conn) is None:
+            conn.execute(SCHEMA)
+            conn.execute("INSERT INTO meta VALUES (?, ?)", (VERSION_KEY, VERSION))
+            return True
+        _check_table(conn)
+    return False
+
+
+def open_review(
+    path: Path, audit: AuditLog, roster: Sequence[tuple[str, str]], *, client: str, team: str,
+    pairs: Sequence[tuple[str, str]], hours: int, person: str, now: datetime,
+) -> Review:
+    """Open a review of these (sku, site) pairs for `team` and write its audit line, in one transaction.
+
+    `roster` is (agent name, team) for every agent, from read_roster. The team must be in it, and the person must not
+    be one of the agents.
+    """
+    _check_new(roster, client, team, pairs, hours, person, now)
+    stored = json.dumps([list(pair) for pair in pairs])
+    with transaction(path) as conn:
+        read_reviews(conn, client)  # a damaged table is refused before anything is added to it
+        opened = conn.execute(
+            "INSERT INTO reviews (client, team, pairs, opened_at, expires_at, opened_by) VALUES (?, ?, ?, ?, ?, ?)",
+            (client, team, stored, utc(now), utc(now + timedelta(hours=hours)), person),
+        ).lastrowid
+        row = conn.execute(f"SELECT {', '.join(COLUMNS)} FROM reviews WHERE id = ?", (opened,)).fetchone()
+        review = parse_review(row)
+        _line(audit, now, "review_opened", review, person, f"review #{opened} opened for team {team} by {person}")
+    return review
+
+
+def _check_new(
+    roster: Sequence[tuple[str, str]], client: str, team: str, pairs: Sequence[tuple[str, str]], hours: object,
+    person: str, now: datetime,
+) -> None:
+    if now.utcoffset() is None:
+        raise ReviewError("the clock gave a time without a time zone")
+    if not all(_text(value) for value in (client, team, person)):
+        raise ReviewError("a review needs a client, a team and a person, each as non-blank text")
+    if type(hours) is not int or not 1 <= hours <= MAX_HOURS:
+        raise ReviewError(f"hours must be a whole number from 1 to {MAX_HOURS}")
+    if not pairs or not all(type(pair) in (tuple, list) and len(pair) == 2 and all(map(_text, pair)) for pair in pairs):
+        raise ReviewError("a review needs at least one item, each with a sku and a site as non-blank text")
+    if len({tuple(pair) for pair in pairs}) != len(pairs):
+        raise ReviewError("the same item is listed twice")
+    if team not in {name for _, name in roster}:
+        raise ReviewError("that team is not in the agents file")
+    if any(same_name(person, agent) for agent, _ in roster):
+        raise ReviewError("an agent never opens or closes a review: the name is an agent's")
+
+
+def close_review(
+    path: Path, audit: AuditLog, *, client: str, review_id: int, person: str, now: datetime,
+) -> tuple[Review, bool]:
+    """Close a review, also one past its time. Returns it and True; False, with nothing written, if it was closed."""
+    if now.utcoffset() is None or not _text(person):
+        raise ReviewError("closing a review needs a clock with a time zone and a person's name")
+    with transaction(path) as conn:
+        found = [review for review in read_reviews(conn, client) if type(review_id) is int and review.id == review_id]
+        if not found:
+            raise ReviewError(f"there is no review #{review_id} for client {client!r}")
+        review = found[0]
+        if review.closed_at is not None:
+            return review, False
+        if now < review.opened_at:
+            raise ReviewError(f"the clock reads {now.isoformat()}, earlier than review #{review_id} was opened")
+        conn.execute("UPDATE reviews SET closed_at = ?, closed_by = ? WHERE id = ?", (utc(now), person, review_id))
+        closed = replace(review, closed_at=now.astimezone(timezone.utc), closed_by=person)
+        _line(audit, now, "review_closed", closed, person, f"review #{review_id} closed by {person}")
+    return closed, True
+
+
+def _line(audit: AuditLog, now: datetime, event: str, review: Review, person: str, reason: str) -> None:
+    audit.write(entry(
+        at=now, event=event, client=review.client, agent=None, tool="reviews", outcome="allow", reason=reason,
+        person=person, measures={"review_id": review.id, "team": review.team, "expires_at": utc(review.expires_at),
+                                 "pairs": [list(pair) for pair in review.pairs]},
+    ))
+
+
+def read_roster(path: Path) -> list[tuple[str, str]]:
+    """(agent name, team) of every agent in an agents file. It needs no token, so a person can run it anywhere."""
+    try:
+        specs = yaml.safe_load(Path(path).read_text())
+        specs = specs.get("agents") if type(specs) is dict else None
+        if type(specs) is not list or not specs:
+            raise ReviewError(f"{path}: expected one non-empty 'agents' list")
+        roster = []
+        for spec in specs:
+            if type(spec) is not dict or type(spec.get("mapping")) is not str or not _text(spec.get("team")):
+                raise ReviewError(f"{path}: every agent needs a mapping and a team")
+            mapping = Path(spec["mapping"])
+            mapping = mapping if mapping.is_absolute() else REPO_DIR / mapping
+            doc = yaml.safe_load(mapping.read_text())
+            roster.append((str(doc.get("agent", mapping.stem)), spec["team"]))
+    except (OSError, yaml.YAMLError, AttributeError) as err:
+        raise ReviewError(f"{path} or a mapping it names cannot be read: {err}") from err
+    return roster
+
+
+# --- The command ----------------------------------------------------------------------------------------------------
+
+
+def summary(review: Review, now: datetime) -> str:
+    state = "expired, not closed" if now >= review.expires_at else "starts later" if now < review.opened_at else "open"
+    items = ", ".join(f"{shown(sku)} at {shown(site)}" for sku, site in review.pairs[:SHOWN_ITEMS])
+    more = len(review.pairs) - SHOWN_ITEMS
+    return (f"#{review.id}  {state}  team {shown(review.team)}  until {review.expires_at.isoformat()}  "
+            f"by {shown(review.opened_by)}  {items}" + (f" and {more} more" if more > 0 else ""))
+
+
+class _Parser(argparse.ArgumentParser):
+    def error(self, message: str):
+        raise ValueError(f"{message} (see --help)")
+
+
+def _parser() -> argparse.ArgumentParser:
+    parser = _Parser(prog="python -m guard.reviews", description="Open and close reviews.")
+    parser.add_argument("--client", required=True, help="the client's settings file")
+    commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
+    commands.add_parser("add-table", help="add the reviews table to an existing change record")
+    commands.add_parser("list", help="the reviews that are not closed")
+    opening = commands.add_parser("open", help="open a review")
+    opening.add_argument("--agents", required=True, help="the agents file: it names the teams and the agents")
+    opening.add_argument("--team", required=True)
+    opening.add_argument("--item", nargs=2, action="append", required=True, metavar=("SKU", "SITE"))
+    opening.add_argument("--hours", type=int, default=1, help=f"1 to {MAX_HOURS}")
+    closing = commands.add_parser("close", help="close a review")
+    closing.add_argument("id", type=int)
+    for command in (opening, closing):
+        command.add_argument("--as", dest="person", required=True, help="your name; it is written down, not proven")
+    return parser
+
+
+def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> list[str]:
+    settings = load_settings(options.client)
+    path = settings.record_path
+    if options.command == "add-table":
+        added = add_table(path)
+        where = shown(str(path))
+        return [f"added the reviews table to {where}" if added else f"{where} already has it; nothing changed"]
+    now = (client_clock(settings) if clock is None else clock)()
+    if options.command == "list":
+        with Connection(path) as conn:
+            reviews = [review for review in read_reviews(conn, settings.client) if review.closed_at is None]
+        return [summary(review, now) for review in reviews] or ["no open reviews"]
+    audit = AuditLog.open(settings.audit_path, clock_offset_days=settings.clock_offset_days)
+    if options.command == "open":
+        review = open_review(path, audit, read_roster(options.agents), client=settings.client, team=options.team,
+                             pairs=[tuple(pair) for pair in options.item], hours=options.hours, person=options.person,
+                             now=now)
+        return [f"review {review.id} opened for team {shown(review.team)} on {len(review.pairs)} item(s) until "
+                f"{review.expires_at.isoformat()}; close it with: close {review.id} --as NAME"]
+    review, closed = close_review(path, audit, client=settings.client, review_id=options.id,
+                                  person=options.person, now=now)
+    if closed:
+        return [f"review {review.id} is closed"]
+    when, who = review.closed_at.isoformat(), shown(str(review.closed_by))
+    return [f"review {review.id} was already closed at {when} by {who}; nothing changed"]
+
+
+def main(argv: list[str] | None = None, clock: Callable[[], datetime] | None = None) -> int:
+    try:
+        for line in _run(_parser().parse_args(argv), clock):
+            print(line)
+    except Exception as err:  # a message, never a traceback
+        print(f"error: {shown(str(err) or type(err).__name__)}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    for stream in (sys.stdout, sys.stderr):
+        stream.reconfigure(errors="backslashreplace")  # a terminal that cannot show a character gets an escape
+    sys.exit(main())

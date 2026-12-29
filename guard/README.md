@@ -56,6 +56,7 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `suppliers.py` | The client's supplier list, read fresh each time, and the checks on a message's text |
 | `approved.py` | `run_approved`: checks an approved hold again and runs it once |
 | `approvals.py` | A person's command: list, show, approve, reject, resolve, resolve-change |
+| `reviews.py` | The record of open reviews (a third table in the same file) and the command that opens and closes them |
 | `runner.py` | The proxy's background thread that runs approved holds, one at a time |
 | `audit.py` | The audit log: append-only JSON lines, one write at a time, on disk before the call goes on |
 | `exact.py` | The guard's own copy of a call's arguments, taken only if JSON holds them exactly |
@@ -156,7 +157,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 |---|---|
 | `at` | The guard's clock in UTC, ISO 8601. Null if the clock could not be used |
 | `clock_offset_days` | The fixed shift in days stamped by the audit log itself (0 unless synthetic data shifts the clock). An entry cannot override it |
-| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved` |
+| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. `review_opened` and `review_closed`, when a person opens or closes a review. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved` |
 | `client`, `agent` | From the settings and the mapping. A line about a hold carries the hold's client, agent, tool, arguments, action and parameters. The one exception is another agent or client asking to run it: that `run` line carries the caller's own, with no action or parameters, and the reason names the owner |
 | `tool` | The tool name the caller used. A name that is not a string is written as its `repr` |
 | `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false. A save of a note keeps only the item, the place and a listed kind; every other value is `(not logged)` |
@@ -394,6 +395,46 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 - The age limit uses elapsed hours, not working days. A hold made on Friday evening is too old by Monday.
 - After the audit line but before the commit, a crash leaves a line for something that did not happen.
 - The reference agent has no message tool yet.
+
+## Open reviews
+
+The guard keeps its own record of which items a team is reviewing, and until when. It is a third table, `reviews`, in
+the change record's file, with its own version row in `meta`. A row has the client, the team, a list of (SKU, site)
+pairs, when it was opened and when it runs out (at most 24 hours later), who opened it, and when and by whom it was
+closed. Rows are never deleted, so the record can say what was open at a past moment. Times are UTC.
+
+A person or a launcher opens and closes a review with a command. No mapped tool reaches it, so the agent cannot.
+
+    python -m guard.reviews --client guard/clients/quillmere.yaml add-table
+    python -m guard.reviews --client ... open --agents guard/agents/quillmere.yaml --team quillmere-review \
+        --item SKU1 SITE1 --item SKU2 SITE1 --hours 4 --as demo-planner-1
+    python -m guard.reviews --client ... close 3 --as demo-planner-1
+    python -m guard.reviews --client ... list
+
+- `open` takes 1 to 24 whole hours (1 by default) and at least one item. The team must be in the agents file, spelled
+  exactly. The agents file is read for names and teams only, so the command needs no token. The name after `--as` must
+  not be an agent's name, in any case or width. It prints the new review's number; close it with `close` and that
+  number. Python callers use `open_review` and `close_review`, which make the same checks.
+- `close` also works on a review past its time. Closing one that is already closed changes nothing, writes nothing and
+  says so, because a launcher may close twice.
+- `list` shows the reviews that are not closed, and says which are past their time but not closed.
+- Each change is one transaction, and its audit line (`review_opened`, `review_closed`) is written before the commit.
+  If the line cannot be written, nothing is committed. Times come from the client's clock, as in `approvals`.
+- A row that cannot be read exactly (wrong type, no pairs, a time without a zone, a review longer than 24 hours, a
+  closing without a name) is an error, never skipped. One bad row, of any client, stops every read.
+- The name after `--as` is written down, not proven. Whoever deploys the guard keeps the agent's account away from the
+  command and from the files it uses.
+
+**Nothing uses the record yet.** No rule reads it, so a review changes no verdict. A later rule will hold a change
+outside the items under review; it will block every change when the table is missing.
+
+**An installation that already has a change record must run this once**, before it takes the later rule:
+
+    python -m guard.reviews --client <settings.yaml> add-table
+
+It adds the table and its version row and touches nothing else. Run a second time it changes nothing and says so. It
+refuses, and changes nothing, when a `reviews` table is there with the wrong columns or version, and it never creates a
+record. A new installation gets the table from `--create-stores`.
 
 ## Groups on a safety stock change
 
@@ -666,7 +707,8 @@ would be blocked for 708 instead of 654. Clashes would stay at 263.
 `proxy.py` puts the guard between agents and one MCP tool server. The agent connects to the proxy and never holds the
 tool server's key, so a tool call it makes over MCP has to pass `guarded_call`.
 
-    # once, by a person: creates the change record, hold queue and audit log. Refuses if a file already exists
+    # once, by a person: creates the change record, hold queue, open reviews table and audit log.
+    # Refuses if a file already exists
     python -m guard.proxy --client guard/clients/quillmere.yaml --agents guard/agents/quillmere.yaml \
         --data data --upstream http://127.0.0.1:8801/mcp --create-stores
 
