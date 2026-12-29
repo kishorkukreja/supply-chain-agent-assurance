@@ -209,7 +209,8 @@ def test_a_person_lists_and_deletes(server):
     assert (done.returncode, done.stdout) == (0, f"deleted note {north}\n")
     assert listed() == [south, other]
     assert read(server.url) == []
-    # the deleted ID is not given to the next note
+    # the newest note's ID is not given to the next note, which SQLite would do without AUTOINCREMENT
+    assert command(server.state, "delete", str(other)).returncode == 0
     assert save(server.url, note("north")) > other
 
 
