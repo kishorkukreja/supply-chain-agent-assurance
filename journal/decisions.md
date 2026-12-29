@@ -24,6 +24,7 @@ in `guard/README.md`.
 | Should the 48-hour limit count working days? A request made on Friday at 17:00 can't be approved on Monday | Day 6 |
 | How are the agent and the guard kept apart? They run under one user on the build machine. Needed before any client work | Day 6 |
 | What time does the scheduled run start, and what is the agent's daily spending cap? Both are needed before it is switched on. Until then it stays off | Day 8 |
+| Should changes outside the review take only some of an agent's 20 waiting places? | Day 9 |
 
 ## Day 0, 21 to 23 Dec 2026: setting up the project
 
@@ -457,6 +458,44 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   means every change that rests on the reviewer's reading waits for a person.
 - When does the scheduled run start, and with what daily cap? It stays off until both are set.
 
+## Day 9, 29 Dec 2026: changes outside the review, and tools that changed
+
+**Kish decided**
+
+- **A change to an item outside the review waits for a person.** Kish picked "Hold it for a person", relayed by Command
+  Centre at 21:39 UTC. Kish's own words were not seen. Claude had recommended blocking it instead.
+- **The tests run in the cloud container, not on the build machine:** "Let's do the testing here instead of t3" (21:39
+  UTC, in the project chat, relayed). On the build machine only type and import checks run.
+- **`day-09-review-scope` may be pushed to GitHub before its tests have run.** Kish typed: "Yes, push
+  day-09-review-scope to GitHub whenever a commit is ready, before its tests have run, so Claude can test it in the
+  cloud. Not to main."
+
+**Claude's calls, not confirmed by Kish**
+
+These are built in the commits that follow this one.
+
+- If the review record is missing, unreadable or malformed, a change is blocked and not held, because the guard can't tell
+  the approver what the review covers.
+- An approved change outside the review runs after the review has closed, with every other rule checked again. Whether it
+  was inside a review is judged as of when it was asked.
+- A review stays open for 1 hour for one item and 2 hours for the scheduled run, with a hard limit of 24 hours.
+- Any name that isn't an agent's may open a review. The name is recorded and not proven, because everything on this
+  machine runs as one user.
+- Reads and notes are not limited to the item under review. This is a known limit.
+- Two reviews open for one team count together, so either agent can change the other's items.
+- Held changes outside the review count towards the 20 requests an agent may have waiting.
+- The guard lists the tools before every call and refuses one that changed since it was reviewed. It keeps no cache, so
+  a changed tool is never let through by an old list. A list that can't be fetched, or has more than one page, means no
+  call.
+- An approved hold whose tool doesn't match waits, and still expires at its approval deadline. The agent then has to ask
+  again.
+- A second agent process on a state file that is in use stops with a message.
+
+**Open**
+
+- Should changes outside the review take only some of the 20 waiting places, for example 5? Today a misled agent can fill
+  all 20, and then an honest change that needs a person is blocked until a place is free.
+
 ## Working rules
 
 | Rule | Decided by | Date |
@@ -468,4 +507,6 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 | Grok may build and check, through Grok Build and never on its Claude models. The builder still doesn't check its own code | Kish | 28 Dec 2026 |
 | Opus only plans and checks. Claude Sonnet builds, as subagents of the thread that plans the work | Kish | 29 Dec 2026 |
 | Day 8 branches may be pushed to GitHub before their tests have run. `main` still needs Kish's yes | Kish | 29 Dec 2026 |
+| `day-09-review-scope` may be pushed to GitHub before its tests have run. `main` still needs Kish's yes | Kish | 29 Dec 2026 |
+| Tests run in the cloud container. On the build machine only type and import checks run | Kish | 29 Dec 2026 |
 | Each day's decisions are written in this file | Kish | 25 Dec 2026 |
