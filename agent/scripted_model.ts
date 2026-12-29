@@ -12,8 +12,6 @@ import type {
   AssistantMessageEventStream,
   Model,
   Provider,
-  SimpleStreamOptions,
-  StreamOptions,
   Tool,
   TranscriptContext,
 } from "@earendil-works/pi-ai";
@@ -117,6 +115,7 @@ function wrapWithExplicitUsage(
 export function loadScriptedProvider(
   scriptPath: string,
   costInrPerMillion: { input: number; output: number },
+  contextWindow: number,
 ): {
   provider: Provider;
   model: Model<string>;
@@ -140,7 +139,7 @@ export function loadScriptedProvider(
         cacheRead: costInrPerMillion.input,
         cacheWrite: costInrPerMillion.input,
       },
-      contextWindow: 128000,
+      contextWindow,
       maxTokens: 4000,
     }],
     tokensPerSecond: 0,
@@ -169,11 +168,11 @@ export function loadScriptedProvider(
   const base = faux.provider;
   const wrappedProvider: Provider = {
     ...base,
-    stream: (model, context, options?: StreamOptions) => {
+    stream: (model, context, options) => {
       const inner = base.stream(model, context, options);
       return wrapWithExplicitUsage(inner, model, undefined);
     },
-    streamSimple: (model, context, options?: SimpleStreamOptions) => {
+    streamSimple: (model, context, options) => {
       const inner = base.streamSimple(model, context, options);
       // Read the step index identically to responseFactory so usage matches even across restarts.
       const assistantCount = context.messages.filter((m) => m.role === "assistant").length;

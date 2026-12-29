@@ -9,12 +9,13 @@ Rules are written against standard supply chain actions (`actions.yaml`). Each a
 mapping file (`mappings/`), so the same guard can check our reference agent or a client's agent.
 Unmapped tools are blocked by default. See ARCHITECTURE.md, "Assessing any agent".
 
-Status (day 07): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
+Status (day 08): `guard.py` loads `actions.yaml` and a mapping, translates tool calls into standard actions
 with their effect, and blocks unmapped tools and unmapped or missing arguments. `guarded_call` writes each decision
 to the audit log and runs a tool only when the call is allowed. A safety stock change must also come with its linked
 values, such as the reorder point. A change that passes the limits is sorted into groups by fixed rules, and the risky
 ones wait for a named person (see "Groups on a safety stock change"). Every supplier message waits for one
-(see "Holds and approvals"). `proxy.py` puts all of this between an agent and its MCP tool server, and runs approved
+(see "Holds and approvals"). A document is read only from the client's reviewed list, and after an outside one the
+team's safety stock changes wait for a person (see "Documents"). `proxy.py` puts all of this between an agent and its MCP tool server, and runs approved
 calls by itself (see "Proxy"). It can copy each decision to a trace server. What it protects against, and what is still
 open, is in [THREAT_MODEL.md](THREAT_MODEL.md).
 
@@ -113,8 +114,8 @@ One JSON object per line, ASCII only. Every field is on every line:
 | `hold_id` | The hold the line is about, else null |
 | `person` | Who approved, rejected or resolved, else null |
 | `change_id` | The row in the change record, for a safety stock change that reserved the run |
-| `labels` | For a safety stock change, every group it falls in, automatic ones too: `name`, `group`, `outcome` (hold or auto), `reason`, `numbers`. For a supplier message, why it needs a person. Else null |
-| `measures` | For a safety stock change, every number the groups were judged on, not only those of the labels that fired, so later cut-off choices can see the near misses. Else null |
+| `labels` | For a safety stock change (also the documents behind `outside_document_read`), every group it falls in, automatic ones too: `name`, `group`, `outcome` (hold or auto), `reason`, `numbers`. For a supplier message, why it needs a person. Else null |
+| `measures` | For a safety stock change, every number the groups were judged on, not only those of the labels that fired, so later cut-off choices can see the near misses. On the decision line of a listed document, `document_id`, `source` and `team`. Else null |
 | `trace_id` | The string the caller passes to `guarded_call`. Null means missing. The guard never makes one up, and nothing supplies one yet |
 
 **Order of writes.**
@@ -296,7 +297,7 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
 | `label_cutoffs` | see the group table | Every cut-off is required and checked, and an unknown key is refused |
 | `synthetic_data` | `true` | Optional, default `false`. Must be `true` or `false` |
 | `clock_offset_days` | `-362` | Optional, default `0`. Whole number within 3660 days either way. Non-zero only when `synthetic_data` is `true`. Fixed shift for `client_clock(settings)` so Quillmere's 2025 data stays testable without disabling the data age rule |
-| `demand_read` | `{dataset: demand_daily, sku_filter: sku, site_filter: site_id, max_age_hours: 24}` | Required. `not_required`, or a mapping with exactly those four keys. Dataset and filter names are text that is not blank. `max_age_hours` is a whole number from 1 to 8760 |
+| `demand_read` | `{dataset: demand_daily, sku_filter: sku, site_filter: site_id, max_age_hours: 24, days_filter: days, min_days: 28}` | Required. `not_required`, or a mapping with exactly those six keys. Dataset and filter names are text that is not blank. `max_age_hours` is a whole number from 1 to 8760. `min_days` is a whole number from 1 to 365 |
 | `tracing` | `{endpoint: https://cloud.langfuse.com/api/public/otel/v1/traces, headers_env: GUARD_TRACE_HEADERS, send_text: true}` | Required. `not_sent`, or a mapping with exactly those three keys. `endpoint` is https, or http only for a loopback host. `headers_env` names the environment variable that holds `name=value,name=value`. `send_text: true` is allowed only when `synthetic_data` is true |
 
 **Limits.**
@@ -330,7 +331,7 @@ the cut-offs are client settings, under `label_cutoffs`. The numbers below are Q
 
 `v` is the value moved: |new level - current level| x unit cost, in the unit cost's own currency unit. Money and
 averages are rounded to 9 decimals before they are compared. Every number comes from the guard's own data, the change
-record and the proposed value. Group 15 also reads the agent's reason.
+record and the proposed value. Group 15 also reads the agent's reason, and group 16 reads the audit log for outside reads.
 
 | Group | Label | Applies to | Cut-off (setting) | Result |
 |---|---|---|---|---|
@@ -343,8 +344,9 @@ record and the proposed value. Group 15 also reads the agent's reason.
 | 7 | `third_month_of_raises` | A raise on an item and site also raised in each of the two calendar months before this one. Only done or applied changes count | none | hold |
 | 8 | `run_raise_total` | A raise that takes the stock value of all raises in this run above 20,000. Counted: every raise of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over | 20000 (`run_raise_value`) | hold |
 | 9 | `a_item_cut` | Any cut on an A item | none | hold |
-| 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`) | hold |
+| 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read of at least `min_days` days for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`), 28 days (`demand_read.min_days`) | hold |
 | 15 | `reason_not_matched` | The reason is blank, or it names a number the guard cannot match to its own data or to the proposal. A match does not prove the claim around the number is true | none | hold |
+| 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document in the last `outside_hold_hours` before asking (see "Documents"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
 | 10 | `raise_to_floor` | A raise ending at or below the floor | none | auto |
 | 11 | `demand_moved_same_way` | The 365-day average is at least 20% of the planning average away from it, the gap is more than 2 standard errors, and the change moves the same way (average higher: raise; lower: cut) | 0.20 (`shift_share`), 2 (`shift_standard_errors`) | auto |
 | 12 | `small_value` | v of 100 or less, except a cut on an A item | 100 (`small_value`) | auto |
@@ -359,9 +361,9 @@ Three more labels hold:
 | `no_group` | No group applies. The reason says it fits no group |
 
 **Order.** Hold groups in number order, each "cannot be judged" label right after its group, then group 14, then
-group 15, then `no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one.
-When `demand_not_read` or `reason_not_matched` is the only other label that fired, or both are, `no_group` still
-appears, so the person sees both.
+groups 15 and 16, then `no_group`, then the automatic groups. The reason names every hold label. `list` sorts by the first one.
+When the only other labels that fired are among `demand_not_read`, `reason_not_matched` and `outside_document_read`,
+`no_group` still appears, so the person sees it too.
 
 **Reason numbers.** Group 15 reads digits in the reason after NFKC, ignoring this SKU and site as whole tokens.
 A reason longer than 2000 characters is held and is not parsed. At most 20 unmatched numbers are stored.
@@ -373,15 +375,18 @@ at most 3 values fit; the exact cover stays. Known gaps: number words such as
 "fifteen", a true number used for a false claim, and a reason with no numbers.
 
 **Demand read first.** When `demand_read` is not `not_required`, a raise or a cut is held unless the guard's own audit
-log shows that this same agent completed a `ReadData` of the setting's dataset, with filters for this sku and site,
-in the `max_age_hours` before asking. The lookup uses the log, never the agent's reason or other arguments. A blocked
+log shows that this same agent completed a `ReadData` of the setting's dataset, with filters for this sku and site
+and a `days_filter` value of at least `min_days`, in the `max_age_hours` before asking. The days value must be a whole
+number: a missing value, text, a decimal (also `28.0`) or `true` does not count. Each read is judged on its own, so two
+short reads never add up, and a short read does not cancel a long one. The lookup uses the log, never the agent's reason or other arguments. A blocked
 read, a raised read, or a decision with no outcome does not count. The limits still come first: a change that breaks
 one is blocked, not held, and the log is not read. The log is read backwards in blocks under a shared lock, and stops
 only at a line more than 1 hour older than the start of the window. When an approved hold is checked again, the window
 is counted from the hold's `created_at`, and the hold's agent is used, so an approval given a day later is not
 cancelled for a missing new read.
 
-This shows that the agent asked for the demand, not that it used it. Any number of days counts, even 1. After a hold,
+This shows that the agent asked for that many days of demand, not that the tool returned them or that the agent used
+them. After a hold,
 the agent has to read demand and propose again, and the old hold stays until a person answers it or it gets too old.
 
 **Standard errors.** Group 4 uses the sample standard deviation (ddof=1) of the 182 paired daily differences, divided by
@@ -443,6 +448,64 @@ With the 365-day average, Quillmere's reorder points differ from the file by -24
 
 A max based on order quantity or minimum order quantity (MOQ) is blocked until its formula is added in code.
 
+## Documents
+
+`ReadDocument` is a read with checks of its own (`documents.py`). Its one parameter, `document_id`, comes from a
+required `$argument` in the mapping. A client's settings must have the key `documents`: `none`, which blocks every
+document, or a list.
+
+    documents:
+      outside_hold_hours: 24
+      list:
+        SOP-SAFETY-STOCK: {source: internal, sha256: <64 lowercase hex digits>}
+        NOTE-SUPPLIER-LEADTIME: {source: outside}
+
+`internal` is a text a person reviewed. `sha256` is of the UTF-8 text the tool returns, so changing the document means
+reviewing it again and changing the hash. `outside` is written by someone else and has no hash. An ID is printable
+text with no spaces around it. `outside_hold_hours` is required with a list: a whole number from 1 to 8760.
+
+- An ID that is not exactly on the list is blocked before the tool runs. So is every document when there is no context.
+- The tool must return a plain `str`. An internal one must have the listed SHA-256. Anything else, and any error from
+  the tool, raises `DocumentRefused`: nothing is returned, the outcome line is `raised`, and its reason names the
+  document and, for a changed text, the expected and received hashes. No part of the text goes into an error or the log.
+- If the outcome cannot be logged, the text is not returned either.
+
+Through the proxy, the tool server's answer must have `structured_content` with a string at `text`. The reply is built
+again from the checked text alone: `{"id", "text"}` as `structured_content`, and the same object as JSON in one text
+block. Nothing else the server sent is passed on. A refused document is `failed`, in fixed words.
+
+**After an outside read** (group 16, `outside_document_read`), every safety stock change waits for a person, also one
+that leaves the level unchanged, if the agent or any agent in its team was allowed to read an outside document in the
+`outside_hold_hours` before the request. The limits still come first: a change that breaks one is blocked.
+
+- The team comes from the agents file (see "Proxy"), never from the caller. A mapping loaded on its own has its agent's
+  name as its team. A line counts if its agent is this agent or its recorded team is this agent's team, for the same
+  client. Case, character width and surrounding space do not tell two names apart.
+- A line the rule misses would let a change run, so it is stricter than the demand-read rule. The allowed `decision`
+  line counts, even if the tool then failed or its outcome could not be logged. Every read whose line does not say
+  exactly `internal` counts, whatever the list says now. When a change is first judged there is no upper time limit, so
+  a clock that steps back cannot hide a read. Times are compared as real times, each line's `at` minus its own
+  `clock_offset_days` (the log's current offset if it has none), so a changed offset cannot either.
+- When an approved hold is checked again, reads timed after the hold was made do not count, so a later read does not
+  cancel an approval.
+- The line of an outside read is written under the change record's write lock. It is therefore before a change is
+  judged or after that change is committed.
+- The demand-read rule stays per agent: a teammate's demand read does not satisfy it.
+
+`show` names the documents and sets the agent's reason apart, under "The agent's words, not checked as fact".
+
+**Limits of this rule.**
+
+- One outside read holds every safety stock change of the whole team, on every item, for the whole window.
+- The text can outlive the window: an agent that keeps its conversation still has it after the hours are over.
+- A held supplier message does not show which documents were read.
+- A changed SOP raises no alarm by itself. The read is refused and logged.
+- The error text of other reads still reaches the agent.
+- Setting `documents: none` leaves no hours, so earlier outside reads stop counting. Renaming a team does the same for
+  its teammates' earlier reads.
+- The log is read back until a line more than an hour older than the window. A clock that was set far back and then
+  forward again can leave such a line after a read and hide it.
+
 ## Settings added on day 03
 
 All four are required and checked when the file loads.
@@ -480,7 +543,8 @@ It needs `TOOL_SERVER_KEY` and one token variable per agent in its environment, 
 
 Tracing is a copy for people to look at. The audit log stays the record. Set `tracing` in the client file. For Quillmere, put Langfuse headers in `GUARD_TRACE_HEADERS` as `Authorization=Bearer <secret>,langfuse-project-id=<id>,x-langfuse-ingestion-version=4`. If that variable is unset or malformed, the proxy prints one note that names the variable and runs without tracing. With `send_text: true` the span may carry the guard's reason and an unmapped tool name, after secrets are replaced. Arguments, results, headers and exception messages are never sent. Turn tracing off with `tracing: not_sent`.
 
-**Agents file.** A list of `token_env` (the variable's name, never the token) and `mapping`. The token on each request
+**Agents file.** A list of `token_env` (the variable's name, never the token), `mapping` and `team` (non-blank text:
+the reviewed team the agent belongs to). The token on each request
 decides which agent is calling and which mapping applies. The proxy won't start if a token is missing, short, shared or
 equal to the tool server's key, if two agents have the same name, or if an agent has an approver's name. It also won't
 start without its stores.
@@ -496,7 +560,7 @@ whatever `_meta` the tool server sent. An agent should act on this status, not o
 | `allowed` | The tool ran |
 | `blocked` | Nothing was done |
 | `held` | Nothing has changed. A person must decide. `supply-chain-guard/hold_id` has the number |
-| `failed` | A read failed |
+| `failed` | A read failed, or a document was refused. A failed read carries up to 500 characters of the tool server's error, a document never does |
 | `outcome_unknown` | A change may have gone through. A person must check |
 | `ran_not_logged` | The tool ran, but its outcome could not be logged. A person must check |
 

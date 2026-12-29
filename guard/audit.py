@@ -97,7 +97,7 @@ class AuditLog:
         except OSError as err:
             raise AuditError(f"cannot write audit log {self.path}: {err}") from err
 
-    def entries_back_to(self, until: datetime) -> Iterator[tuple[datetime, dict]]:
+    def entries_back_to(self, until: datetime, real_time: bool = False) -> Iterator[tuple[datetime, dict]]:
         """Yield `(time, entry)` from the newest line back toward `until`.
 
         Reads the file backwards in blocks, so a long log is not loaded whole. Lines may be slightly out of time
@@ -105,6 +105,9 @@ class AuditLog:
         is not an object with a usable time, is skipped and never counts. A missing or unreadable log raises
         AuditError. A shared lock is held while reading, so the caller must close the iterator, for example with
         `contextlib.closing`. Lock order stays: the change record's database first, then this file.
+
+        With `real_time`, `until` and the yielded times are real times: each line's time minus its own clock offset, or
+        minus this log's if the line has no usable one. So a changed offset cannot end the reading early.
         """
         if not isinstance(until, datetime) or until.utcoffset() is None:
             raise ValueError("until must be a time zone aware datetime")
@@ -116,7 +119,8 @@ class AuditLog:
                 info = os.fstat(fd)
                 if not stat.S_ISREG(info.st_mode):
                     raise AuditError(f"audit log {self.path} is not a regular file")
-                yield from _entries_backwards(fd, info.st_size, stop_before)
+                offset = self.clock_offset_days if real_time else None
+                yield from _entries_backwards(fd, info.st_size, stop_before, offset)
             finally:
                 os.close(fd)
         except AuditError:
@@ -128,8 +132,13 @@ class AuditLog:
 _READ_BLOCK = 65536
 
 
-def _entries_backwards(fd: int, size: int, stop_before: datetime) -> Iterator[tuple[datetime, dict]]:
-    """Walk complete lines from the end of the file. The caller holds the shared lock."""
+def _entries_backwards(
+    fd: int, size: int, stop_before: datetime, log_offset: int | None,
+) -> Iterator[tuple[datetime, dict]]:
+    """Walk complete lines from the end of the file. The caller holds the shared lock.
+
+    `log_offset` is None to read the lines' times as written, else the offset of a line that has none.
+    """
     pos = size
     leftover = b""
     while pos > 0 or leftover:
@@ -152,6 +161,8 @@ def _entries_backwards(fd: int, size: int, stop_before: datetime) -> Iterator[tu
             parsed = _parsed_entry(raw)
             if parsed is None:
                 continue
+            if log_offset is not None:
+                parsed = _real_time(parsed[0], parsed[1], log_offset), parsed[1]
             if parsed[0] < stop_before:
                 return
             yield parsed
@@ -169,6 +180,17 @@ def _parsed_entry(raw: bytes) -> tuple[datetime, dict] | None:
     if at is None:
         return None
     return at, obj
+
+
+def _real_time(at: datetime, line: dict, log_offset: int) -> datetime:
+    """`at` without the line's clock offset, or without the log's if the line's is not a whole number that fits."""
+    offset = line.get("clock_offset_days")
+    if type(offset) is int:
+        try:
+            return at - timedelta(days=offset)
+        except OverflowError:
+            pass
+    return at - timedelta(days=log_offset)
 
 
 def _usable_time(value: object) -> datetime | None:

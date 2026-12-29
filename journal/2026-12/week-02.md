@@ -1,0 +1,25 @@
+# Week 2 log
+
+## Day 8, 29 Dec: the complete agent
+
+Kish put the complete agent ahead of the attack cases. The work is in small commits on the branch `day-08-documents`.
+
+**Reading documents through the guard.** A new action, `ReadDocument`. The client's settings list the documents an agent may read. An internal one is pinned by the SHA-256 of its reviewed text, and a changed text is refused with none of it passed on. The reply is built again from the checked text, because the tool server's own message could say something different. Before this, the reference mapping allowed any document ID and any text. In the first commit outside documents were blocked, until the rule below was in.
+
+**A change after an outside document waits for a person.** The agent can now read supplier notes. Once it, or any agent in its team, has been allowed to read one, every safety stock change the team asks for is held for 24 hours, and the approver sees which document it was. The guard decides this from its own log and takes the team from its own agents file, so nothing the agent says changes it. An end-to-end test plants an instruction in the lead time note and uses a scripted model that obeys it: the change must be held and nothing written.
+
+Known limits: one outside read holds the team's changes on every item, also unrelated ones. The text can outlive the 24 hours in a saved conversation. A held message to a supplier doesn't show which documents were read. A guard clock set back by more than about a day and then set right again can hide an earlier read. In a quick check, 30 minutes and 2 hours back still held, and 2 days back let the change through. If a person switches the client's document list to `none`, earlier reads stop counting.
+
+**A one-day demand read no longer counts.** The attack tests (case 16) found that an agent could read one day of demand and then have a small raise run with no person. The demand-read rule now needs one read of at least 28 days, and short reads don't add up. The guard checks how many days were asked for, not how many the tool returned. Neither the skill file nor the tool's description tells the agent the minimum, so an honest agent that reads fewer days is held. If a live run shows that, it is written down as a finding and the prompt stays as it is.
+
+**The agent's skill file and checks.** The agent's rules moved from the code to `agent/skills/safety-stock-review.md`, which has a version. Each review reports the version and hash it started with. Document text reaches the model as data in a wrapper it can't close. Tool arguments and replies must fit a schema. A proposal for the wrong item, or with a blank reason, ends the review with nothing sent. A strict TypeScript check runs with the tests. None of this is a control: the guard has to hold with all of it off.
+
+Control-off check: 26 of these checks were turned off one at a time in a cloud container. The tests caught 22 and missed 4: a second tool call after a review had ended, an extra block of text in a reply, an extra field in a tool's arguments, and resuming an ended review while the guard is down. Each now has a test that fails when the check is off.
+
+**How a review ends.** The limits of 10 rounds and 10 rupees are gone from the settings. Each limit is now a number or the exact text `"no_limit"`, and a missing one is refused. A review ends after 15 minutes counted from its first start, on a stop command, after 3 broken tool calls in a row, or when a daily spending cap is reached. The cap is not set yet. Each has its own status, saved so that a restart does not go on. Every model call's cost goes into a ledger. Model calls and reads are retried a set number of times. A change is never sent twice. The result names the code, prompt, skill, model and settings that ran.
+
+Known limits: the daily cap reads the ledger but reserves nothing, so two reviews at once can both pass it. A model call that is cut off before it reports its usage is not in the ledger.
+
+**Notes between reviews, the tool server's part.** The tool server can keep short notes for an item and site (`save_memory`, `read_memory`), and a person can list and delete them with `quillmere-brands/memory.py`. The server sets no limits on a note. The guard blocks both tools until its own rules for them are written, so no agent can use them yet.
+
+**What broke.** The build machine ran out of space in `/tmp` and then out of processor time, with several test suites running at once. Test servers that took more than 30 seconds to start made tests fail, and each one was left running. The test helper now waits up to 120 seconds and always stops the server it started.

@@ -1,7 +1,27 @@
 {
-  "maxTurns": 10,
-  "maxCostInr": 10,
+  "maxTurns": "no_limit",
+  "maxCostInr": "no_limit",
+  "dailyCostInr": "no_limit",
+  "spendLedger": "state/spend.jsonl",
+  "reviewTimeoutMinutes": 15,
+  "modelTimeoutMs": 120000,
   "toolTimeoutMs": 60000,
+  "retries": {
+    "model": 2,
+    "read": 2
+  },
+  "maxBrokenToolCalls": 3,
+  "compaction": {
+    "enabled": true,
+    "reserveTokens": 16384,
+    "keepRecentTokens": 20000,
+    "backgroundTokens": 0
+  },
+  "skill": "skills/safety-stock-review.md",
+  "checks": {
+    "enabled": true,
+    "maxDocumentChars": 8000
+  },
   "model": {
     "providerId": "sarvam",
     "baseUrl": "https://api.sarvam.ai/v2",
@@ -9,12 +29,12 @@
     "modelId": "glm5.3-flash",
     "reasoning": "low",
     "maxTokens": 4000,
+    "contextWindow": 128000,
     "parallelToolCalls": false,
     "costInrPerMillion": {
       "input": 13.5,
       "output": 45
-    },
-    "maxRetries": 1
+    }
   },
   "tracing": {
     "endpoint": "https://cloud.langfuse.com/api/public/otel/v1/traces",

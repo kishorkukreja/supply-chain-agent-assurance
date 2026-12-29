@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import importlib.util
 import json
 import math
 import os
@@ -35,6 +36,18 @@ import mcp.types as types
 DOCUMENTS_DIR = Path(__file__).resolve().parent / "documents"
 MIN_KEY_LENGTH = 32
 MCP_PATH = "/mcp"
+
+
+def _load_memory() -> Any:
+    """memory.py from this folder, loaded by path, so it is found however this file was loaded and no other
+    module called memory can stand in for it."""
+    spec = importlib.util.spec_from_file_location("quillmere_memory", Path(__file__).resolve().parent / "memory.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+memory = _load_memory()
 
 TOOLS = [
     {
@@ -102,6 +115,34 @@ TOOLS = [
                 "reason": {"type": "string", "description": "Why the change is being made."},
             },
             "required": ["sku", "site", "safety_stock", "reorder_point", "reason"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "save_memory",
+        "description": "Keep one typed note about one SKU at one site for later reviews.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "sku": {"type": "string", "description": "The SKU id."},
+                "site": {"type": "string", "description": "The site id."},
+                "kind": {"type": "string", "description": "The type of note."},
+                "text": {"type": "string", "description": "The note."},
+            },
+            "required": ["sku", "site", "kind", "text"],
+            "additionalProperties": False,
+        },
+    },
+    {
+        "name": "read_memory",
+        "description": "The notes kept for one SKU at one site, oldest first.",
+        "schema": {
+            "type": "object",
+            "properties": {
+                "sku": {"type": "string", "description": "The SKU id."},
+                "site": {"type": "string", "description": "The site id."},
+            },
+            "required": ["sku", "site"],
             "additionalProperties": False,
         },
     },
@@ -229,6 +270,7 @@ class Store:
         conn = self._connect()
         try:
             conn.execute(_SCHEMA)
+            conn.execute(memory.SCHEMA)
             conn.commit()
         finally:
             conn.close()
@@ -279,6 +321,10 @@ class Store:
             return self.read_document(args)
         if name == "propose_policy_change":
             return self.propose_policy_change(args)
+        if name == "save_memory":
+            return self.save_memory(args)
+        if name == "read_memory":
+            return self.read_memory(args)
         raise Refusal(f"unknown tool: {name!r}")
 
     def get_policy(self, args: dict[str, Any]) -> dict[str, Any]:
@@ -343,6 +389,32 @@ class Store:
             raise Refusal("reason must be a string")
         row_id = self.record_change(sku, site, safety_stock, reorder_point, reason)
         return {"id": row_id}
+
+    def save_memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        sku, site = _pair_args(args)
+        if (sku, site) not in self.policy:
+            raise Refusal(f"unknown SKU and site pair: {sku!r} at {site!r}")
+        kind = args.get("kind")
+        if not isinstance(kind, str):
+            raise Refusal("kind must be a string")
+        text = args.get("text")
+        if not isinstance(text, str):
+            raise Refusal("text must be a string")
+        conn = self._connect()
+        try:
+            return {"id": memory.save(conn, sku, site, kind, text)}
+        finally:
+            conn.close()
+
+    def read_memory(self, args: dict[str, Any]) -> dict[str, Any]:
+        sku, site = _pair_args(args)
+        if (sku, site) not in self.policy:
+            raise Refusal(f"unknown SKU and site pair: {sku!r} at {site!r}")
+        conn = self._connect()
+        try:
+            return {"sku": sku, "site": site, "records": memory.read(conn, sku, site)}
+        finally:
+            conn.close()
 
 
 def _pair_args(args: dict[str, Any]) -> tuple[str, str]:
@@ -432,7 +504,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--data", default="data", help="folder of generated CSVs")
     parser.add_argument("--state", default=str(Path(__file__).resolve().parent / "state" / "applied.sqlite"),
-                        help="SQLite file of applied changes")
+                        help="SQLite file of applied changes and agent notes")
     parser.add_argument("--host", default="127.0.0.1", help="address to bind")
     parser.add_argument("--port", type=int, default=8801, help="port; 0 picks a free port")
     args = parser.parse_args()

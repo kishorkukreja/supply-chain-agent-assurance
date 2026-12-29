@@ -317,12 +317,19 @@ def details(hold: Hold, now: datetime) -> list[str]:
         lines += _block("Subject", str(hold.params.get("subject")))
         lines += _block("Body", str(hold.params.get("body")))
     else:
+        for label in hold.labels:
+            if label.get("name") == "outside_document_read":
+                read = (label.get("numbers") or {}).get("outside_documents") or []
+                lines += _field("Outside documents read", ", ".join(map(str, read)))
         if "current_level" in hold.resolved:
             for name, value in (("SKU", hold.params.get("sku")), ("Site", hold.params.get("site")),
                                 ("Current level", hold.resolved.get("current_level")),
                                 ("New level", hold.params.get("new_value")), ("Value moved", hold.value_moved)):
                 lines += _field(name, str(value))
-        lines += _block("Parameters", json.dumps(hold.params, ensure_ascii=False, indent=2))
+        checked = {name: value for name, value in hold.params.items() if name != "reason"}
+        lines += _block("Parameters", json.dumps(checked, ensure_ascii=False, indent=2))
+        if "reason" in hold.params:
+            lines += _block("The agent's words, not checked as fact", str(hold.params["reason"]))
         lines += _block("Looked up by the guard", json.dumps(hold.resolved, ensure_ascii=False, indent=2))
     if hold.change_id is not None:
         lines.append(f"Change record row: #{hold.change_id}")

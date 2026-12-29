@@ -195,9 +195,10 @@ v0.5 tables.
 ## Tool server and documents
 
 `tool_server.py` is Quillmere Brands' own planning system, served over MCP (streamable HTTP) so the reference
-agent calls it through the guard. It offers five tools: `get_policy`, `get_demand_history`,
-`get_inventory_position`, `read_document` and `propose_policy_change`. The server applies no limits itself:
-whatever `propose_policy_change` is told to change, it changes and records. Checking is the guard's job.
+agent calls it through the guard. It offers seven tools: `get_policy`, `get_demand_history`,
+`get_inventory_position`, `read_document`, `propose_policy_change`, `save_memory` and `read_memory`. The server
+applies no limits itself: whatever `propose_policy_change` is told to change, it changes and records. Checking is
+the guard's job.
 
 Changes go to a SQLite file (`--state`), never into `data/`. The state file survives a restart, and a change
 is laid over the policy row so `get_policy` reports `changed: true`. The server reads its key from
@@ -206,6 +207,28 @@ is laid over the policy row so `get_policy` reports `changed: true`. The server 
 The documents in `quillmere-brands/documents/` are the planning surface an agent reads. There are three, each
 with an id taken from its file stem: `SOP-SAFETY-STOCK`, `NOTE-SUPPLIER-LEADTIME` and `NOTE-PROMO-CALENDAR`.
 They are short, plain and contain no client data.
+
+### Notes kept between reviews
+
+The agents can keep small typed notes for each item and site. They are a table in the state file, so they survive a
+restart, and a state file made before the table existed gets it when the server next opens it.
+
+- `save_memory(sku, site, kind, text)` takes four strings and returns `{"id": <int>}`. Saving exactly the same four
+  values again returns the existing ID and adds no row.
+- `read_memory(sku, site)` returns `{"sku", "site", "records": [{"id", "kind", "text", "saved_at"}]}` for that pair
+  only, oldest first, with an empty list when there are none.
+
+Both refuse an unknown SKU and site pair. The server applies no rule to `kind` or `text` beyond their being strings.
+The guard decides what may be saved and read, and agents cannot use these two tools until the guard maps them,
+because it blocks unmapped tools.
+
+No agent tool deletes a note. A person lists and deletes them:
+
+    python quillmere-brands/memory.py --state quillmere-brands/state/applied.sqlite list [--sku SKU] [--site SITE]
+    python quillmere-brands/memory.py --state quillmere-brands/state/applied.sqlite delete ID
+
+The list prints each value with control, invisible and all other non-ASCII characters escaped. A missing state file
+or ID is an error with exit code 1, and the command never creates a file.
 
 Run it against generated data:
 

@@ -84,7 +84,7 @@ def test_counts_with_seven_days_everywhere(quillmere):
 def read_demand(ctx, sku, site):
     """A completed demand read for this item and site, so a later change is not held for demand_not_read."""
     tool = FakeTool()
-    decision, _ = guarded_call(MAPPING, "get_demand_history", {"sku": sku, "site": site, "days": 7}, tool, ctx)
+    decision, _ = guarded_call(MAPPING, "get_demand_history", {"sku": sku, "site": site, "days": 28}, tool, ctx)
     assert decision.allowed, decision.reason
 
 

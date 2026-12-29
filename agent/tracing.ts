@@ -138,6 +138,15 @@ export class TraceSession {
     }
   }
 
+  /** IDs and hashes only: these are sent also when text sending is off. */
+  setRootAttributes(attributes: Record<string, string>): void {
+    try {
+      this.root?.setAttributes(attributes);
+    } catch {
+      // Tracing must not change the review result.
+    }
+  }
+
   finishRoot(message: string, status: string): void {
     if (!this.root) {
       return;

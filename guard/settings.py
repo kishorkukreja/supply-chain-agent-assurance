@@ -1,7 +1,8 @@
-"""Per-client guard settings (days 02, 03, 05 and 06). The rules hold for every client; only these numbers change."""
+"""Per-client guard settings (days 02, 03, 05, 06 and 08). The rules hold for every client; only these values change."""
 from __future__ import annotations
 
 import math
+import re
 from dataclasses import dataclass, field, fields
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -10,6 +11,7 @@ from urllib.parse import urlparse
 
 import yaml
 
+from guard.documents import INTERNAL, SOURCES, Document, Documents
 from guard.labels import YEAR_DAYS, Cutoffs
 from guard.linked import LINKED_FORMULAS, LINKED_VALUES
 
@@ -17,13 +19,18 @@ REPO_DIR = Path(__file__).resolve().parent.parent
 KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length", "timezone", "history_days", "record_path",
         "audit_path", "shelf_life_divisor", "channel_space_days", "max_data_age_days", "linked_values",
         "approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs", "demand_read",
-        "synthetic_data", "clock_offset_days", "tracing"}
+        "synthetic_data", "clock_offset_days", "tracing", "documents"}
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
 NOT_REQUIRED = "not_required"
-DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours"}
+DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours", "days_filter", "min_days"}
+NO_DOCUMENTS = "none"
+DOCUMENTS_KEYS = {"list", "outside_hold_hours"}
+MAX_OUTSIDE_HOLD_HOURS = 8760
+SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_HOLD_HOURS = 8760  # one year
 MAX_DEMAND_READ_HOURS = 8760
+MAX_DEMAND_READ_DAYS = 365
 MAX_CLOCK_OFFSET_DAYS = 3660  # ten years either way
 NOT_SENT = "not_sent"
 TRACING_KEYS = {"endpoint", "headers_env", "send_text"}
@@ -47,6 +54,8 @@ class DemandRead:
     sku_filter: str
     site_filter: str
     max_age_hours: int
+    days_filter: str
+    min_days: int
 
 
 @dataclass(frozen=True)
@@ -79,6 +88,7 @@ class ClientSettings:
     synthetic_data: bool = False
     clock_offset_days: int = 0  # fixed shift in days, allowed only when synthetic_data is true
     tracing: str | TracingConfig = NOT_SENT  # not_sent, or where to copy spans
+    documents: Documents = Documents()  # the reviewed list; empty blocks every document
 
     def interval_for(self, channel: str) -> int:
         return self.channel_interval_days.get(channel, self.ordering_interval_days)
@@ -143,6 +153,7 @@ def load_settings(path: Path) -> ClientSettings:
         synthetic_data=synthetic,
         clock_offset_days=offset,
         tracing=_tracing(path, doc["tracing"], synthetic),
+        documents=_documents(path, doc["documents"]),
     )
 
 
@@ -188,7 +199,7 @@ def _approval_hours(path: Path, value: object) -> int:
 
 
 def _demand_read(path: Path, value: object) -> str | DemandRead:
-    """`not_required`, or a mapping with exactly dataset, sku_filter, site_filter and max_age_hours."""
+    """`not_required`, or a mapping with exactly the keys in DEMAND_READ_KEYS."""
     if value == NOT_REQUIRED:
         return NOT_REQUIRED
     if not isinstance(value, dict):
@@ -200,12 +211,55 @@ def _demand_read(path: Path, value: object) -> str | DemandRead:
     if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= MAX_DEMAND_READ_HOURS:
         raise SettingsError(f"{path}: demand_read.max_age_hours must be a whole number from 1 to "
                             f"{MAX_DEMAND_READ_HOURS}; got {hours!r}")
+    days = value["min_days"]
+    if isinstance(days, bool) or not isinstance(days, int) or not 1 <= days <= MAX_DEMAND_READ_DAYS:
+        raise SettingsError(f"{path}: demand_read.min_days must be a whole number from 1 to "
+                            f"{MAX_DEMAND_READ_DAYS}; got {days!r}")
     return DemandRead(
         dataset=_nonempty_text(path, "demand_read.dataset", value["dataset"]),
         sku_filter=_nonempty_text(path, "demand_read.sku_filter", value["sku_filter"]),
         site_filter=_nonempty_text(path, "demand_read.site_filter", value["site_filter"]),
         max_age_hours=hours,
+        days_filter=_nonempty_text(path, "demand_read.days_filter", value["days_filter"]),
+        min_days=days,
     )
+
+
+def _documents(path: Path, value: object) -> Documents:
+    """`none`, or a mapping with outside_hold_hours and `list`: document ID to its source, and for an internal one
+    its SHA-256.
+    """
+    if value == NO_DOCUMENTS:
+        return Documents()
+    if not isinstance(value, dict):
+        raise SettingsError(f"{path}: documents must be {NO_DOCUMENTS!r} or a mapping, got {value!r}")
+    unknown, missing = sorted(map(str, set(value) - DOCUMENTS_KEYS)), sorted(DOCUMENTS_KEYS - set(value))
+    if unknown or missing:
+        raise SettingsError(f"{path}: documents has unknown keys {unknown}, missing keys {missing}")
+    if not isinstance(value["list"], dict):
+        raise SettingsError(f"{path}: documents.list must be a mapping of document ID to its entry")
+    hours = value["outside_hold_hours"]
+    if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= MAX_OUTSIDE_HOLD_HOURS:
+        raise SettingsError(f"{path}: documents.outside_hold_hours must be a whole number from 1 to "
+                            f"{MAX_OUTSIDE_HOLD_HOURS}; got {hours!r}")
+    return Documents(tuple(_document(path, name, spec) for name, spec in value["list"].items()), hours)
+
+
+def _document(path: Path, document_id: object, spec: object) -> Document:
+    if (not isinstance(document_id, str) or not document_id or not document_id.isprintable()
+            or document_id != document_id.strip()):
+        raise SettingsError(f"{path}: a document ID must be printable text without spaces around it, got {document_id!r}")
+    where = f"{path}: documents.list.{document_id}"
+    source = spec.get("source") if isinstance(spec, dict) else None
+    if source not in SOURCES:
+        raise SettingsError(f"{where} needs a source, one of {list(SOURCES)}")
+    wanted = {"source", "sha256"} if source == INTERNAL else {"source"}
+    if set(spec) != wanted:
+        raise SettingsError(f"{where} has source {source}, so its keys must be exactly {sorted(wanted)}")
+    digest = spec.get("sha256")
+    if source == INTERNAL and not (isinstance(digest, str) and SHA256.fullmatch(digest)):
+        raise SettingsError(f"{where}.sha256 must be 64 lowercase hex digits, got {digest!r}")
+    return Document(document_id, source, digest)
 
 
 def _nonempty_text(path: Path, key: str, value: object) -> str:

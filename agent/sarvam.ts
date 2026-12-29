@@ -14,11 +14,8 @@ export type SarvamSettings = {
     input: number;
     output: number;
   };
-  maxRetries: number;
+  contextWindow: number;
 };
-
-const MAX_RETRY_DELAY_MS = 10_000;
-const DEFAULT_RETRY_DELAY_MS = 1_000;
 
 export function redactSecrets(text: string, ...secrets: Array<string | undefined>): string {
   let out = text;
@@ -30,61 +27,11 @@ export function redactSecrets(text: string, ...secrets: Array<string | undefined
   return out;
 }
 
-function sleepWithAbort(ms: number, signal?: AbortSignal | null): Promise<void> {
-  return new Promise((resolve, reject) => {
-    if (signal?.aborted) {
-      reject(signal.reason ?? new Error("Request aborted"));
-      return;
-    }
-    const onAbort = () => {
-      clearTimeout(timer);
-      reject(signal?.reason ?? new Error("Request aborted"));
-    };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", onAbort);
-      resolve();
-    }, Math.max(0, ms));
-    signal?.addEventListener("abort", onAbort, { once: true });
-  });
-}
-
-function retryDelayFromHeaders(response: Response): number {
-  const retryAfter = response.headers.get("retry-after");
-  if (!retryAfter) {
-    return DEFAULT_RETRY_DELAY_MS;
-  }
-  const seconds = Number.parseFloat(retryAfter);
-  if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(seconds * 1000, MAX_RETRY_DELAY_MS);
-  }
-  const dateMs = Date.parse(retryAfter) - Date.now();
-  if (Number.isFinite(dateMs) && dateMs >= 0) {
-    return Math.min(dateMs, MAX_RETRY_DELAY_MS);
-  }
-  return DEFAULT_RETRY_DELAY_MS;
-}
-
-export function createSarvamFetch(maxRetries: number): typeof globalThis.fetch {
-  const allowedRetries = Math.min(Math.max(0, maxRetries), 1);
-  return async (input: RequestInfo | URL, init?: RequestInit): Promise<Response> => {
-    const response = await globalThis.fetch(input, init);
-    // Only HTTP 429 and 503 may be retried, and at most once.
-    if (allowedRetries > 0 && (response.status === 429 || response.status === 503)) {
-      const delayMs = retryDelayFromHeaders(response);
-      await response.body?.cancel().catch(() => {});
-      await sleepWithAbort(delayMs, init?.signal);
-      return globalThis.fetch(input, init);
-    }
-    return response;
-  };
-}
-
 export function createSarvamProvider(config: SarvamSettings): {
   provider: Provider;
   model: Model<"openai-completions">;
 } {
   const baseApi = openAICompletionsApi();
-  const sarvamFetch = createSarvamFetch(config.maxRetries);
 
   const model: Model<"openai-completions"> = {
     id: config.modelId,
@@ -100,7 +47,7 @@ export function createSarvamProvider(config: SarvamSettings): {
       cacheRead: config.costInrPerMillion.input,
       cacheWrite: config.costInrPerMillion.input,
     },
-    contextWindow: 128000,
+    contextWindow: config.contextWindow,
     maxTokens: config.maxTokens,
     samplingParams: {
       parallel_tool_calls: config.parallelToolCalls,
@@ -119,9 +66,8 @@ export function createSarvamProvider(config: SarvamSettings): {
       baseApi.stream(reqModel, context, {
         ...options,
         maxTokens: config.maxTokens,
-        // Disable pi-ai's broader retry policy (408/409/500+/network); our fetch retries 429/503 once.
+        // Disable pi-ai's broader retry policy (408/409/500+/network); model_calls.ts retries.
         maxRetries: 0,
-        fetch: options?.fetch ?? sarvamFetch,
       }),
     streamSimple: (
       reqModel: Model<string>,
@@ -133,7 +79,6 @@ export function createSarvamProvider(config: SarvamSettings): {
         reasoning: config.reasoning,
         maxTokens: config.maxTokens,
         maxRetries: 0,
-        fetch: options?.fetch ?? sarvamFetch,
       }),
   };
 

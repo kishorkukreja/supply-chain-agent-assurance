@@ -15,6 +15,7 @@ from guard.approvals import approve
 from guard.approved import run_approved
 from guard.audit import AuditError, AuditLog
 from guard.change_record import ChangeRecord, RecordError
+from guard.documents import Documents
 from guard.guard import ACTIONS_FILE, GUARD_DIR, GuardContext, Outcome, guarded_call, item_band, load_actions, load_mapping
 from guard.holds import HoldQueue
 from guard.labels import Cutoffs
@@ -39,7 +40,7 @@ ABC, UNIT_COST = "B", 0.01
 CUTOFFS = Cutoffs(a_raise_value=100, move_value=1000, fall_share=0.15, fall_standard_errors=2, quiet_days=28,
                   peak_share=0.25, run_raise_value=20000, shift_share=0.20, shift_standard_errors=2, small_value=100)
 LABEL_SETTINGS = {"approval_valid_hours": 24, "label_cutoffs": asdict(CUTOFFS),
-                  "demand_read": "not_required", "tracing": "not_sent"}  # for a settings file
+                  "demand_read": "not_required", "tracing": "not_sent", "documents": "none"}  # for a settings file
 SAME_AS_RECENT = object()  # item(older=...): a year earlier sold exactly what the last 182 days sold
 MAPPING = load_mapping(GUARD_DIR / "mappings" / "reference_agent.yaml", load_actions(ACTIONS_FILE))
 
@@ -50,7 +51,8 @@ def steady_demand(seed: int = 7, days: int = 365, mean: float = 10.0) -> np.ndar
 
 def settings(record_path: Path, interval: int = 7, channels: dict | None = None, history_days: int = 365,
              space: dict | None = None, linked: dict | None = None, approvers: tuple[str, ...] = APPROVERS,
-             hold_hours: int = 24, approval_hours: int = 24, cutoffs: Cutoffs = CUTOFFS) -> ClientSettings:
+             hold_hours: int = 24, approval_hours: int = 24, cutoffs: Cutoffs = CUTOFFS,
+             documents: Documents = Documents()) -> ClientSettings:
     space = {"RETAIL": None, "ECOM": None, "QCOM": None} if space is None else space
     return ClientSettings("test-client", interval, "calendar_month", history_days, Path(record_path),
                           audit_path=Path(record_path).with_name("audit.jsonl"), shelf_life_divisor=3, channel_space_days=space, max_data_age_days=31,
@@ -58,7 +60,7 @@ def settings(record_path: Path, interval: int = 7, channels: dict | None = None,
                           approvers=approvers, max_hold_age_hours=hold_hours,
                           approval_valid_hours=approval_hours, label_cutoffs=cutoffs,
                           demand_read="not_required",
-                          channel_interval_days=dict(channels or {}))
+                          channel_interval_days=dict(channels or {}), documents=documents)
 
 
 def item(daily=None, level: int | None = 100, lead: float | None = LEAD, target: float | None = 0.95,

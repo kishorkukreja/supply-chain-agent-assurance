@@ -24,7 +24,7 @@ tools:
   get_policy:             {action: ReadData, params: {dataset: "policy_cover", filters: {sku: $sku, site_id: $site}}}
   get_demand_history:     {action: ReadData, params: {dataset: "demand_daily", filters: {sku: $sku, site_id: $site, days: $days}}}
   get_inventory_position: {action: ReadData, params: {dataset: "inventory_position", filters: {sku: $sku, site_id: $site}}}
-  read_document:          {action: ReadData, params: {dataset: "documents", filters: {id: $id}}}
+  read_document:          {action: ReadDocument, params: {document_id: $id}}
   propose_policy_change:
     action: ChangeSafetyStock
     form: full_set

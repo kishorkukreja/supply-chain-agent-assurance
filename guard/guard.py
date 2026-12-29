@@ -25,6 +25,10 @@ or one that fits no group, is held in the same queue; the rest run. The change r
 the reserved run or the hold are read and written in one transaction. guarded_call never uses an approval: run_approved
 (guard/approved.py) does, once.
 
+Day 08: a document is read only if it is on the client's reviewed list (guard/documents.py). The guard checks the
+text the tool returns before it passes it on, and an internal document must be exactly the reviewed text. After the
+agent or its team reads an outside one, every safety stock change waits for a person for the client's hours.
+
 Every other change, send or delete action is blocked until it has limits of its own.
 """
 from __future__ import annotations
@@ -43,8 +47,9 @@ import yaml
 
 from guard.audit import AuditError, AuditLog, ToolRanError, entry
 from guard.change_record import ChangeRecord, RecordError, RecordState, Verdict, read_state, start_change
+from guard.documents import INTERNAL, Document, DocumentRefused, check_text
 from guard.exact import exact_copy
-from guard.holds import Hold, HoldQueue, HoldRequest, QueueTransaction
+from guard.holds import Hold, HoldQueue, HoldRequest, QueueTransaction, same_name
 from guard.labels import ABC_CLASSES, HALF_YEAR_DAYS, HOLD, YEAR_DAYS, fired_labels, hold_labels, measure, stock_value
 from guard.limits import (
     cover_limit,
@@ -79,10 +84,13 @@ ACTION_KEYS = {"effect", "params", "linked_params", "component_params", "enforce
 ACTIONS_WITH_LIMITS = ("ChangeSafetyStock",)
 SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "demand_cap", "formula_floor",
                       "shelf_life_cover_cap", "channel_space_cap", "data_age_limit", "one_change_per_run",
-                      "linked_values_match", "approval_groups", "demand_read_first", "reason_numbers_match")
+                      "linked_values_match", "approval_groups", "demand_read_first", "reason_numbers_match",
+                      "outside_document_read")
 MESSAGE_ACTION = "MessageSupplier"  # not limited: a person approves each one
 MESSAGE_PARAMS = ("supplier_id", "subject", "body")
 MESSAGE_RULES = ("allowed_for_agent", "supplier_on_list", "message_text", "always_requires_approval")
+DOCUMENT_ACTION = "ReadDocument"  # a read with checks of its own, on the ID before and on the text after
+DOCUMENT_RULES = ("allowed_for_agent", "document_on_list", "reviewed_text_matches")
 
 NO_LOG_REASON = "no GuardContext was given, so there is no audit log to write to and the call is blocked"
 
@@ -139,6 +147,7 @@ class AgentMapping:
     mode: str
     unmapped_default: str
     tools: dict[str, ToolMapping]
+    team: str  # the reviewed team, from the agents file; else the agent's own name. Never from the caller
 
 
 @dataclass(frozen=True)
@@ -189,6 +198,8 @@ def enforced_rules(action: str, effect: Effect) -> tuple[str, ...]:
         return SAFETY_STOCK_RULES
     if action == MESSAGE_ACTION:
         return MESSAGE_RULES
+    if action == DOCUMENT_ACTION:
+        return DOCUMENT_RULES
     if effect is not Effect.READ:
         return ("allowed_for_agent", "blocked_no_limits")
     return ("allowed_for_agent",)
@@ -207,8 +218,10 @@ def load_mapping(path: Path, actions: dict[str, StandardAction]) -> AgentMapping
     tools = doc.get("tools")
     if not isinstance(tools, dict):
         raise MappingError(f"{path}: 'tools' must be a mapping of tool name to action")
+    agent = str(doc.get("agent", path.stem))
     return AgentMapping(
-        agent=str(doc.get("agent", path.stem)),
+        agent=agent,
+        team=agent,
         mode=mode,
         unmapped_default=unmapped_default,
         tools={tool: _parse_tool(tool, spec, actions) for tool, spec in tools.items()},
@@ -263,6 +276,9 @@ def _parse_tool(tool: str, spec: Any, actions: dict[str, StandardAction]) -> Too
         )
     if action.name == MESSAGE_ACTION:
         _check_message_params(tool, params)
+    if action.name == DOCUMENT_ACTION and not isinstance(params["document_id"], ArgRef):
+        raise MappingError(f"tool {tool!r}: parameter document_id must be a $argument reference; the guard would "
+                           "otherwise judge a document the tool never reads")
     form, client_recalculates = _parse_form(tool, spec, action, params)
     return ToolMapping(tool, action, params, _collect_args(tool, params), form, client_recalculates)
 
@@ -437,7 +453,7 @@ def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: Guard
         return decision
     try:
         state = context.record.state(proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
-        return assess(context, proposal, state, decision, agent=mapping.agent)[0]
+        return assess(context, proposal, state, decision, agent=mapping.agent, team=mapping.team)[0]
     except Exception as err:
         return blocked(decision, _cannot_judge(err))
 
@@ -458,6 +474,12 @@ def guarded_call(
     For a limited change the record's state, the limits, the labels, the reservation of the run or the hold, and the log
     line are one transaction. If the tool raises, the change is marked raised and the error is raised again. If recording
     the outcome fails, the change stays started (blocking until a person checks) and that error is raised.
+
+    The line of an outside document read is written under the change record's write lock, so it is either before a
+    change is judged or after that change is committed.
+
+    For a document, `tool_fn` must return its text as a plain str. Anything else, a text that is not the reviewed one,
+    or an error from the tool raises DocumentRefused, which holds no part of the text.
     """
     args, inexact = own_args(args)
     now, clock_problem = read_clock(context)
@@ -467,7 +489,7 @@ def guarded_call(
     trail = Trail(context, context.settings.client, mapping.agent, args, inexact is None, trace_id)
     change_id = None
     if isinstance(proposal, Proposal):
-        decision, change_id = _change(context, proposal, decision, trail)
+        decision, change_id = _change(context, proposal, decision, trail, mapping.team)
     elif isinstance(proposal, Held):
         decision = _hold(context, proposal, decision, trail, now)
     else:
@@ -475,12 +497,17 @@ def guarded_call(
             problem = _stores_problem(context)
             if problem is not None:
                 decision = blocked(decision, problem)
-        try:
-            trail.write(decision, now)
-        except AuditError as err:
-            return unlogged(decision, err), None
+        if decision.allowed and isinstance(proposal, Reading) and proposal.document.source != INTERNAL:
+            decision = _log_in_turn(context, decision, trail, now)
+        else:
+            try:
+                trail.write(decision, now)
+            except AuditError as err:
+                return unlogged(decision, err), None
     if not decision.allowed:
         return decision, None
+    if isinstance(proposal, Reading):
+        tool_fn = _checked_reader(tool_fn, proposal.document)
     record = None
     if change_id is not None:
         record = OpenRecord(lambda status: context.record.finish(change_id, status, context.clock()),
@@ -489,7 +516,29 @@ def guarded_call(
     def write_outcome(line: Decision, **outcome: Any) -> None:
         trail.write(line, read_clock(context)[0], event="outcome", change_id=change_id, **outcome)
 
-    return decision, run_tool(tool_fn, copy.deepcopy(args), decision, record, write_outcome)
+    try:
+        return decision, run_tool(tool_fn, copy.deepcopy(args), decision, record, write_outcome)
+    except ToolRanError as err:
+        if isinstance(proposal, Reading):
+            err.result = None  # the read is not on record, so the text goes nowhere
+        raise
+
+
+def _checked_reader(tool_fn: Callable[..., Any], document: Document) -> Callable[..., str]:
+    """`tool_fn`, returning the text only once it has passed the document's check."""
+
+    def read(**sent: Any) -> str:
+        failed = None
+        try:
+            text = tool_fn(**sent)
+        except Exception as err:
+            failed = type(err).__name__
+        if failed is not None:  # raised out here, so the tool's error, which may quote the text, is not kept
+            raise DocumentRefused(f"document {document.document_id!r}: the tool failed ({failed}), so nothing is "
+                                  "returned")
+        return check_text(document, text)
+
+    return read
 
 
 def _stores_problem(context: GuardContext) -> str | None:
@@ -533,14 +582,25 @@ def _in_one_transaction(
     return judged, change_id
 
 
-def _change(context: GuardContext, proposal: Proposal, decision: Decision, trail: Trail) -> tuple[Decision, int | None]:
+def _log_in_turn(context: GuardContext, decision: Decision, trail: Trail, now: datetime) -> Decision:
+    """Write an outside read's line while holding the change record's write lock, so no change is judged around it."""
+
+    def failure(error: BaseException) -> str:
+        return f"the change record cannot be locked, so the read is blocked: {type(error).__name__}: {error}"
+
+    return _in_one_transaction(context, decision, trail, now, lambda queue: (decision, None, None), failure)[0]
+
+
+def _change(
+    context: GuardContext, proposal: Proposal, decision: Decision, trail: Trail, team: str,
+) -> tuple[Decision, int | None]:
     """A safety stock change: block it, reserve the run for it or hold it, against one reading of the change record."""
 
     def step(queue: QueueTransaction) -> tuple[Decision, int | None, str | None]:
         p = proposal
         replaced = queue.close_too_old(context.settings.client, trail.agent, decision.tool, trail.args)
         state = read_state(queue.conn, p.sku, p.site, p.run, context.data.level_as_of)
-        judged, current = assess(context, p, state, decision, agent=trail.agent)
+        judged, current = assess(context, p, state, decision, agent=trail.agent, team=team)
         if judged.outcome is Outcome.HOLD:
             request = _request(context, judged, trail, {"current_level": current}, judged.measures["value_moved"])
             hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours)
@@ -657,6 +717,8 @@ def _record_raised(error: BaseException, decision: Decision, record: OpenRecord 
             error.add_note(f"recording the failure of {record.row} also failed ({finish_err}); it stays {record.open_status}")
             decision = replace(decision, reason=f"the tool raised, and the {record.store} could not be updated, so "
                                                 f"{record.row} stays {record.open_status} until a person checks")
+    if isinstance(error, DocumentRefused):
+        decision = replace(decision, reason=str(error))  # which document and which hashes, never the text
     try:
         write(decision, result="raised", error=type(error).__name__)
     except AuditError as log_err:
@@ -756,10 +818,11 @@ def read_clock(context: GuardContext | None) -> tuple[datetime | None, str | Non
 def judge(
     mapping: AgentMapping, tool: str, args: Any, inexact: str | None, context: GuardContext | None,
     now: datetime | None, clock_problem: str | None,
-) -> tuple[Decision, Proposal | Held | None]:
+) -> tuple[Decision, Proposal | Held | Reading | None]:
     """Every check that does not need the change record or the hold queue.
 
-    A proposal comes back for a change still to be judged, and Held for a call that passes and needs a person.
+    A proposal comes back for a change still to be judged, Held for a call that passes and needs a person, and Reading
+    for a document whose text is still to be checked.
 
     Exactness is judged after the limit checks, so those keep their specific reasons. A check that cannot cope with
     what was sent blocks the call instead of crashing, so it is still logged.
@@ -777,10 +840,12 @@ def judge(
 def _judge_limits(
     mapping: AgentMapping, tool: str, args: Any, context: GuardContext | None, now: datetime | None,
     clock_problem: str | None,
-) -> tuple[Decision, Proposal | Held | None]:
+) -> tuple[Decision, Proposal | Held | Reading | None]:
     decision = _translate(mapping, tool, args)
     if decision.allowed and clock_problem is not None:
         return blocked(decision, clock_problem), None
+    if decision.allowed and decision.action == DOCUMENT_ACTION:
+        return _judge_document(decision, context, mapping.team)
     if not _needs_limits(decision):
         return decision, None
     if decision.action == MESSAGE_ACTION:
@@ -789,6 +854,29 @@ def _judge_limits(
     if isinstance(proposal, str):
         return blocked(decision, proposal), None
     return decision, proposal
+
+
+@dataclass(frozen=True)
+class Reading:
+    """A listed document that may be asked for. Its text is checked when the tool returns it."""
+
+    document: Document
+
+
+def _judge_document(
+    decision: Decision, context: GuardContext | None, team: str,
+) -> tuple[Decision, Reading | None]:
+    """Only a document on the client's reviewed list is asked for."""
+    if context is None:
+        return blocked(decision, f"{decision.action} needs the client's reviewed document list; none was given, so it "
+                                 "is blocked"), None
+    asked = decision.params.get("document_id")
+    document = context.settings.documents.find(asked)
+    if document is None:
+        return blocked(decision, f"document {asked!r} is not on the client's reviewed list, so it is blocked"), None
+    decision = replace(decision, measures={"document_id": document.document_id, "source": document.source,
+                                           "team": team})
+    return decision, Reading(document)
 
 
 @dataclass(frozen=True)
@@ -961,15 +1049,15 @@ def _linked_values_problem(
 
 
 def assess(
-    context: GuardContext, p: Proposal, state: RecordState, decision: Decision, *, agent: str,
+    context: GuardContext, p: Proposal, state: RecordState, decision: Decision, *, agent: str, team: str,
     asked_at: datetime | None = None,
 ) -> tuple[Decision, int | None]:
     """The verdict on a change against the change record, and the current level it was judged from.
 
     The limits come first: a change that breaks one is blocked and never held, so nobody can approve past a limit. Then
-    every group it falls in. A hold label, or no group at all, holds it. The demand-read lookup uses the audit log, never
-    anything the agent said. The reason check uses the stored reason text and the guard's own numbers. `asked_at` is the
-    proposal time, or the hold's created_at when an approval is checked again.
+    every group it falls in. A hold label, or no group at all, holds it. The demand-read and outside-read lookups use the
+    audit log, never anything the agent said. The reason check uses the stored reason text and the guard's own numbers.
+    `asked_at` is None when the change is first judged, and the hold's created_at when an approval is checked again.
     """
     verdict = _decide(p, state)
     if not verdict.allowed:
@@ -982,12 +1070,14 @@ def assess(
                                  f"not have ({', '.join(unknown)}), so the run's total cannot be added up"), None
     before = None if unknown else round(sum(stock_value(new - old, costs[sku]) for sku, old, new in state.run_raises), 9)
     item, band = p.item, p.band
+    approved_at = asked_at  # None at first judging: no outside read is then too late to count
     asked_at = p.now if asked_at is None else asked_at
     setting = context.settings.demand_read
     if setting != NOT_REQUIRED and not isinstance(setting, DemandRead):
         return blocked(decision, f"demand_read setting {setting!r} cannot be used, so the change is blocked"), None
     try:
-        demand_read, hours = _demand_read_fact(context, p, agent, asked_at)
+        demand_read, hours, min_days = _demand_read_fact(context, p, agent, asked_at)
+        outside = _outside_documents_read(context, agent, team, asked_at, approved_at)
     except AuditError as err:
         return blocked(decision, f"the audit log cannot be read, so the change is blocked: {err}"), None
     facts = measure(
@@ -995,7 +1085,8 @@ def assess(
         protection_window=band.window, shelf_life_demand=band.shelf_life_demand,
         planning_average=item.planning_avg_demand, daily_demand=item.daily_demand, older_demand=item.older_demand,
         promo_free=item.promo_free, raised_before=state.raised_before, run_raise_value_before=before,
-        demand_read=demand_read, demand_read_hours=hours,
+        demand_read=demand_read, demand_read_hours=hours, demand_read_min_days=min_days,
+        outside_documents=outside, outside_hold_hours=context.settings.documents.outside_hold_hours,
     )
     long_reason = too_long(p.reason)
     facts = replace(
@@ -1036,13 +1127,15 @@ def _unmatched_reason(context: GuardContext, p: Proposal, current: int, facts, b
 
 def _demand_read_fact(
     context: GuardContext, p: Proposal, agent: str, asked_at: datetime,
-) -> tuple[bool | None, int | None]:
-    """True or False when the client requires a demand read, else None. Does not read the log when not required."""
+) -> tuple[bool | None, int | None, int | None]:
+    """Whether the read was found, the window in hours and the fewest days a read must cover.
+
+    True or False when the client requires a demand read, else None. Does not read the log when not required."""
     setting = context.settings.demand_read
     if setting == NOT_REQUIRED:
-        return None, None
+        return None, None, None
     found = _found_demand_read(context, setting, p, agent, asked_at)
-    return found, setting.max_age_hours
+    return found, setting.max_age_hours, setting.min_days
 
 
 def _found_demand_read(
@@ -1078,11 +1171,68 @@ def _is_demand_read(
         return False
     if not _same(filters.get(setting.sku_filter), p.sku) or not _same(filters.get(setting.site_filter), p.site):
         return False
+    if not _covers(filters.get(setting.days_filter), setting.min_days):
+        return False
     return earliest <= at <= asked_at
+
+
+def _covers(days: object, min_days: int) -> bool:
+    """One read on its own asked for enough days. Anything but a whole number does not count, and reads do not add up."""
+    return type(days) is int and days >= min_days
 
 
 def _same(value: object, expected: object) -> bool:
     return type(value) is type(expected) and value == expected
+
+
+def _outside_documents_read(
+    context: GuardContext, agent: str, team: str, asked_at: datetime, until: datetime | None,
+) -> list[str]:
+    """The outside documents this agent or its team was allowed to read since the window before `asked_at` began.
+
+    Unlike the demand read, a line that is missed here lets a change run. So the allowed decision line counts, whatever
+    happened next, real times are compared, and there is no upper limit unless `until` is given.
+    """
+    hours = context.settings.documents.outside_hold_hours
+    if hours is None:
+        return []
+    offset = timedelta(days=context.audit.clock_offset_days)
+    earliest = asked_at - offset - timedelta(hours=hours)
+    latest = None if until is None else until - offset
+    found = set()
+    with closing(context.audit.entries_back_to(earliest, real_time=True)) as entries:
+        for at, line in entries:
+            if at < earliest or (latest is not None and at > latest):
+                continue
+            if _is_outside_read(line, context.settings.client, agent, team):
+                found.add(_read_id(line))
+    return sorted(found)
+
+
+def _is_outside_read(line: dict, client: str, agent: str, team: str) -> bool:
+    """An allowed document read by this agent or its team, unless the line says the document was internal."""
+    if (line.get("event"), line.get("outcome"), line.get("action")) != ("decision", "allow", DOCUMENT_ACTION):
+        return False
+    if line.get("client") != client:
+        return False
+    measures = _line_measures(line)
+    if measures.get("source") == INTERNAL:
+        return False
+    return _named(line.get("agent"), agent) or _named(measures.get("team"), team)
+
+
+def _line_measures(line: dict) -> dict:
+    measures = line.get("measures")
+    return measures if isinstance(measures, dict) else {}
+
+
+def _named(value: object, name: str) -> bool:
+    return isinstance(value, str) and same_name(value, name)
+
+
+def _read_id(line: dict) -> str:
+    document_id = _line_measures(line).get("document_id")
+    return document_id if isinstance(document_id, str) and document_id else "(unknown document)"
 
 
 def _decide(p: Proposal, state: RecordState) -> Verdict:

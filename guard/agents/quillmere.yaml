@@ -1,3 +1,4 @@
 agents:
   - token_env: GUARD_AGENT_TOKEN
     mapping: guard/mappings/quillmere_review_agent.yaml
+    team: quillmere-review
