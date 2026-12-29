@@ -103,8 +103,7 @@ class Runner:
             return
 
         def tool_fn(**sent: Any) -> Any:
-            return checked_call(mapping.tools.get(hold.tool), self.context.settings.read_filters, self.upstream.call,
-                                hold.tool, sent)
+            return checked_call(mapping, self.context.settings.read_filters, self.upstream.call, hold.tool, sent)
 
         opened = None
         if self.tracing is not None:

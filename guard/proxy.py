@@ -33,7 +33,8 @@ from guard.change_record import ChangeRecord
 from guard.documents import DocumentRefused
 from guard.guard import (
     DOCUMENT_ACTION, READ_MEMORY_ACTION, SAVE_MEMORY_ACTION, Effect, GuardContext, Outcome, guarded_call, load_actions,
-    load_mapping, needs_returns, read_clock,
+    load_mapping, needs_read_back, needs_returns,
+    read_clock,
 )
 from guard.holds import HoldQueue, same_name
 from guard.memory import MemoryRefused, saved_reply
@@ -177,7 +178,7 @@ class GuardProxy:
                 return saved_reply(self.upstream.call(name, sent).structured_content)
             if document:
                 return _document_text(self.upstream.call(name, sent))
-            return checked_call(mapped, self.context.settings.read_filters, self.upstream.call, name, sent)
+            return checked_call(agent.mapping, self.context.settings.read_filters, self.upstream.call, name, sent)
 
         try:
             decision, result = await anyio.to_thread.run_sync(
@@ -327,6 +328,9 @@ def load_agents(path: Path, approvers: tuple[str, ...], tool_key: str) -> list[A
                 raise ProxyConfigError(f"{mapping_name}: tool {tool.tool!r} has no 'pin', so it cannot be shown")
             if needs_returns(tool) and tool.returns is None:
                 raise ProxyConfigError(f"{mapping_name}: tool {tool.tool!r} has no 'returns', so its reply cannot be "
+                                       "checked")
+            if needs_read_back(tool) and tool.read_back is None:
+                raise ProxyConfigError(f"{mapping_name}: tool {tool.tool!r} has no 'read_back', so a change cannot be "
                                        "checked")
         agents.append(Agent(token_env, token, replace(mapping, team=team)))
     for index, one in enumerate(agents):

@@ -7,6 +7,7 @@ import multiprocessing
 from dataclasses import asdict
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pandas as pd
@@ -250,3 +251,24 @@ def spawn(target, *args_each) -> list[int | None]:
     finally:
         for proc in procs:
             proc.kill()
+
+
+class HonestServer:
+    """A fake upstream for the reference mapping: it takes a change, then answers the read back of it."""
+
+    def __init__(self):
+        self.calls, self.reads, self.levels = [], [], {}
+
+    def call(self, name, arguments):
+        pair = (arguments.get("sku"), arguments.get("site"))  # a message has neither
+        if name != "get_policy":
+            self.calls.append((name, dict(arguments)))
+            self.levels[pair] = dict(arguments)
+            return SimpleNamespace(structured_content={"id": len(self.calls)})
+        self.reads.append((name, dict(arguments)))
+        wrote = self.levels[pair]
+        return SimpleNamespace(structured_content={
+            "sku_id": pair[0], "site_id": pair[1], "geo": "UK", "channel": "RETAIL", "avg_daily_demand": 10.0,
+            "cover_days": 10, "safety_stock": int(wrote["safety_stock"]), "lead_time_days": 2.0,
+            "reorder_point": int(wrote["reorder_point"]), "changed": True,
+        })

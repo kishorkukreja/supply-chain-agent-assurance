@@ -17,6 +17,8 @@
 # The effect (read, change, send, delete) comes from the action in guard/actions.yaml, never from this file.
 # `returns` is the reviewed shape of the tool's reply (guard/replies.py): the agent gets those fields and no others.
 # Every ReadData and ChangeSafetyStock tool needs one, or the proxy does not start.
+# `read_back` is how the guard checks a change once it is sent: the tool to call, its arguments, and which field of its
+# reply must equal which argument of the change. Every ChangeSafetyStock tool needs one.
 
 agent: reference-safety-stock-agent
 mode: enforce            # day 01: only enforce is supported (observe comes later)
@@ -50,6 +52,7 @@ tools:
     action: ChangeSafetyStock
     form: full_set
     returns: {id: whole}
+    read_back: {tool: get_policy, args: {sku: $sku, site: $site}, expect: {safety_stock: $safety_stock, reorder_point: $reorder_point}}
     params: {sku: $sku, site: $site, new_value: $safety_stock, reorder_point: $reorder_point, reason: $reason}
 
 # Example of a client mapping (illustrative tool names, not from any real system):

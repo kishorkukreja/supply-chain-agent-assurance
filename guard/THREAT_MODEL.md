@@ -30,6 +30,7 @@ it sends, and anything a sub-agent returns.
 | 16 | Private text is sent out inside a read, where an item code, a site or a number belongs | A read runs only for an item and site in the guard's data, and any other value must be a whole number of days. The refusal repeats nothing | `test_read_items.py` | A change's reason and a note's text are free text the tool server receives by design. A number can carry a little |
 | 17 | The tool server's reply or error carries instructions | The agent gets only the fields a reviewer listed, each of a kind that holds no free text. Error text is never passed on | `test_replies.py` | A wrong number in the right shape is believed. A tool's description is not part of a reply (threat 18) |
 | 18 | The tool server changes a tool's description or input form after review, to carry instructions | The agent is shown a tool only when it matches the reviewed SHA-256. Hiding is logged once | `test_tool_pins.py` | Hiding does not block a call by name. An agent that kept the old text from before the change still has it. The pin is of what the server lists, not of what the tool does |
+| 19 | The tool server says a change was made, and wrote another number or nothing | After every change the guard reads the level back and compares exact numbers. A difference or a failed read blocks the item until a person resolves it | `test_read_back.py` | A server that lies in the read as well. Another writer can change the level between the change and the read, which also goes to a person |
 
 ## Not covered yet
 

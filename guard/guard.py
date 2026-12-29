@@ -74,7 +74,7 @@ from guard.memory import (
     MemoryRefused, NoteRecord, find, keep, kind_problem, note_hash, reply_records, text_problem as note_text_problem,
 )
 from guard.planning_data import Item, PlanningData
-from guard.replies import CheckedReply, ReplyRefused, ShapeError, parse_shape
+from guard.replies import CheckedReply, ReadBackFailed, ReplyRefused, ShapeError, parse_shape
 from guard.reasons import MAX_UNMATCHED, blank_reason, known_for_change, too_long, unmatched_numbers, window_averages
 from guard.settings import NOT_REQUIRED, ClientSettings, DemandRead
 from guard.suppliers import SupplierList, text_problem
@@ -85,7 +85,8 @@ ACTIONS_FILE = GUARD_DIR / "actions.yaml"
 # Day 01 supports only the strictest settings. observe mode, and holding an unmapped tool for a person, are not built.
 SUPPORTED_MODES = ("enforce",)
 SUPPORTED_UNMAPPED_DEFAULTS = ("block",)
-TOOL_KEYS = {"action", "params", "form", "client_recalculates", "returns", "pin"}
+TOOL_KEYS = {"action", "params", "form", "client_recalculates", "returns", "pin", "read_back"}
+READ_BACK_KEYS = {"tool", "args", "expect"}
 FORMS = ("full_set", "components", "safety_stock_only")
 PIN = re.compile(r"[0-9a-f]{64}")
 ARG_REF = re.compile(r"^\$([A-Za-z_][A-Za-z0-9_]*)( \(optional\))?$")
@@ -161,6 +162,15 @@ class ArgRef:
 
 
 @dataclass(frozen=True)
+class ReadBack:
+    """How a change is read back: which tool to call, and which reply field must hold which argument of the change."""
+
+    tool: str
+    args: dict[str, ArgRef]  # the read's arguments, each filled by one of the change's
+    expect: dict[str, ArgRef]  # reply field -> the change's argument it must equal
+
+
+@dataclass(frozen=True)
 class ToolMapping:
     tool: str
     action: StandardAction
@@ -170,6 +180,7 @@ class ToolMapping:
     client_recalculates: bool = False
     returns: dict[str, Any] | None = None  # the reviewed shape of the tool's reply (guard/replies.py)
     pin: str | None = None  # the hash of the tool as reviewed (guard/tool_pins.py)
+    read_back: ReadBack | None = None  # for a change: how it is checked once it has been sent
 
 
 @dataclass(frozen=True)
@@ -256,13 +267,46 @@ def load_mapping(path: Path, actions: dict[str, StandardAction]) -> AgentMapping
     if not isinstance(tools, dict):
         raise MappingError(f"{path}: 'tools' must be a mapping of tool name to action")
     agent = str(doc.get("agent", path.stem))
-    return AgentMapping(
-        agent=agent,
-        team=agent,
-        mode=mode,
-        unmapped_default=unmapped_default,
-        tools={tool: _parse_tool(tool, spec, actions) for tool, spec in tools.items()},
-    )
+    parsed = {tool: _parse_tool(tool, spec, actions) for tool, spec in tools.items()}
+    for name, spec in tools.items():
+        if "read_back" in spec:
+            parsed[name] = replace(parsed[name], read_back=_parse_read_back(parsed[name], spec["read_back"], parsed))
+    return AgentMapping(agent=agent, team=agent, mode=mode, unmapped_default=unmapped_default, tools=parsed)
+
+
+def needs_read_back(mapped: ToolMapping) -> bool:
+    return mapped.action.name == "ChangeSafetyStock"
+
+
+def _parse_read_back(change: ToolMapping, spec: Any, tools: dict[str, ToolMapping]) -> ReadBack:
+    def refuse(problem: str) -> MappingError:
+        return MappingError(f"tool {change.tool!r}: read_back {problem}")
+
+    if not needs_read_back(change):
+        raise refuse("is only for a change the guard can read back")
+    if not isinstance(spec, dict) or set(spec) != READ_BACK_KEYS:
+        raise refuse(f"must have exactly the keys {sorted(READ_BACK_KEYS)}")
+    filled = {}
+    for key in ("args", "expect"):
+        if not isinstance(spec[key], dict) or not spec[key]:
+            raise refuse(f"'{key}' must be a mapping that is not empty")
+        filled[key] = {name: _parse_value(value) for name, value in spec[key].items()}
+        for value in filled[key].values():
+            if not isinstance(value, ArgRef) or value.optional or change.args.get(value.name, True):
+                raise refuse(f"'{key}' must use only required $arguments of the change")
+    read = tools.get(spec["tool"]) if isinstance(spec["tool"], str) else None
+    if read is None or read.action.name != DATA_ACTION or read.returns is None:
+        raise refuse("must call a mapped ReadData tool that has 'returns'")
+    required = {name for name, optional in read.args.items() if not optional}
+    if not required <= set(filled["args"]) <= set(read.args):
+        raise refuse(f"'args' must give the read its arguments: {sorted(required)}")
+    not_whole = sorted(field for field in filled["expect"] if read.returns.get(field) != "whole")
+    if not_whole:
+        raise refuse(f"'expect' names fields that the read does not return as whole numbers: {not_whole}")
+    new_value = change.params["new_value"].name
+    if new_value not in {value.name for value in filled["expect"].values()}:
+        raise refuse(f"'expect' must compare the new value, ${new_value}")
+    return ReadBack(read.tool, filled["args"], filled["expect"])
 
 
 def _read_yaml(path: Path) -> dict:
@@ -897,8 +941,8 @@ def _record_raised(error: BaseException, decision: Decision, record: OpenRecord 
             error.add_note(f"recording the failure of {record.row} also failed ({finish_err}); it stays {record.open_status}")
             decision = replace(decision, reason=f"the tool raised, and the {record.store} could not be updated, so "
                                                 f"{record.row} stays {record.open_status} until a person checks")
-    if isinstance(error, (DocumentRefused, MemoryRefused, ReplyRefused)):
-        decision = replace(decision, reason=str(error))  # which document, field or how many notes, never the text
+    if isinstance(error, (DocumentRefused, MemoryRefused, ReplyRefused, ReadBackFailed)):
+        decision = replace(decision, reason=str(error))  # the guard's own words and numbers, never text
     try:
         write(decision, result="raised", error=type(error).__name__)
     except AuditError as log_err:

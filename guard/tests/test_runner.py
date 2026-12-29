@@ -10,7 +10,6 @@ import time
 from contextlib import contextmanager
 from dataclasses import replace
 from datetime import timedelta
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -71,16 +70,16 @@ def running(ctx, upstream, mappings=(helpers.MAPPING,), interval=0.01, retry_del
         runner.stop()
 
 
-class FakeUpstream:
+class FakeUpstream(helpers.HonestServer):
     def __init__(self, fail=None):
-        self.calls = []
+        super().__init__()
         self.fail = fail
 
     def call(self, name, arguments):
-        self.calls.append((name, dict(arguments)))
+        reply = super().call(name, arguments)
         if self.fail is not None:
             raise self.fail
-        return SimpleNamespace(structured_content={"id": 1})
+        return reply
 
 
 def _spawn_proxy(client, agents, data, upstream, environment):
@@ -400,14 +399,12 @@ def test_stopping_during_a_run_records_the_outcome(tmp_path):
     approve_hold(ctx, hold_id)
     gate = threading.Event()
 
-    class BlockingUpstream:
-        def __init__(self):
-            self.calls = []
-
+    class BlockingUpstream(helpers.HonestServer):
         def call(self, name, arguments):
-            self.calls.append((name, dict(arguments)))
-            gate.wait(timeout=10)
-            return SimpleNamespace(structured_content={"id": 1})
+            reply = super().call(name, arguments)
+            if name != "get_policy":
+                gate.wait(timeout=10)
+            return reply
 
     upstream = BlockingUpstream()
     runner = Runner(ctx, [helpers.MAPPING], upstream, interval=0.01)
@@ -623,15 +620,12 @@ def test_stop_during_a_run_does_not_start_the_next_approved_hold(tmp_path):
     approve_hold(ctx, h2)
     gate = threading.Event()
 
-    class BlockingUpstream:
-        def __init__(self):
-            self.calls = []
-
+    class BlockingUpstream(helpers.HonestServer):
         def call(self, name, arguments):
-            self.calls.append((name, dict(arguments)))
-            if len(self.calls) == 1:
+            reply = super().call(name, arguments)
+            if name != "get_policy" and len(self.calls) == 1:
                 gate.wait(timeout=10)
-            return SimpleNamespace(structured_content={"id": 1})
+            return reply
 
     upstream = BlockingUpstream()
     runner = Runner(ctx, [helpers.MAPPING], upstream, interval=0.01)

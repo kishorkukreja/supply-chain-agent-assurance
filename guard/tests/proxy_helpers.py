@@ -84,6 +84,7 @@ class CountingTools:
         self.received: list[tuple[str, dict]] = []
         self.listings = 0
         self.behaviour: dict[str, Any] = {}
+        self.levels: dict[tuple, dict] = {}  # what the last set_buffer of each item and site wrote
         self.lock = threading.Lock()
         self.app_server: ThreadApp | None = None
         server = Server("counting-tools", on_list_tools=self._list, on_call_tool=self._call)
@@ -138,6 +139,12 @@ class CountingTools:
         args = dict(params.arguments or {})
         with self.lock:
             self.received.append((name, args))
+        if name == "set_buffer":
+            self.levels[(args["sku"], args["site"])] = args
+        if name == "level_read":
+            wrote = self.levels.get((args["sku"], args["site"]), {})
+            data = {**args, **{field: int(wrote.get(field, 0)) for field in ("safety_stock", "reorder_point")}}
+            return types.CallToolResult(content=[], structured_content=data)
         behaviour = self.behaviour.get(name)
         if behaviour == "drop":
             assert self.app_server is not None
@@ -175,6 +182,14 @@ def mapping_file(tmp_path: Path, name: str = "made-up-writer", change: bool = Tr
             "params": {"sku": "$sku", "site": "$site", "new_value": "$safety_stock",
                        "reorder_point": "$reorder_point", "reason": "$reason"},
             "returns": {"id": "whole"},
+            "read_back": {"tool": "level_read", "args": {"sku": "$sku", "site": "$site"},
+                          "expect": {"safety_stock": "$safety_stock", "reorder_point": "$reorder_point"}},
+        }
+        # The guard's read back. The server does not list it, so no agent is shown it and its pin matches nothing.
+        tools["level_read"] = {
+            "action": "ReadData", "pin": "0" * 64,
+            "params": {"dataset": "items", "filters": {"sku": "$sku", "site_id": "$site"}},
+            "returns": {"sku": "sku", "site": "site", "safety_stock": "whole", "reorder_point": "whole"},
         }
     for spec in CountingTools()._specs():
         if spec.name in tools:

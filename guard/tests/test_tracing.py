@@ -11,7 +11,6 @@ import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -927,10 +926,12 @@ def test_runner_still_runs_an_approved_change_once_when_begin_run_raises(tmp_pat
     approve_hold(ctx, hold_id)
     calls = []
 
-    class Upstream:
+    class Upstream(helpers.HonestServer):
         def call(self, tool, args):
-            calls.append((tool, args))
-            return SimpleNamespace(structured_content={"id": 1})
+            reply = super().call(tool, args)
+            if tool != "get_policy":
+                calls.append((tool, args))
+            return reply
 
     runner = Runner(ctx, [helpers.MAPPING], Upstream(), interval=0.01, retry_delay=10, tracing=Boom())
     runner.start()
@@ -1004,10 +1005,12 @@ def test_runner_still_records_the_run_when_finish_raises(tmp_path):
     approve_hold(ctx, hold_id)
     calls = []
 
-    class Upstream:
+    class Upstream(helpers.HonestServer):
         def call(self, tool, args):
-            calls.append((tool, args))
-            return SimpleNamespace(structured_content={"id": 1})
+            reply = super().call(tool, args)
+            if tool != "get_policy":
+                calls.append((tool, args))
+            return reply
 
     runner = Runner(ctx, [helpers.MAPPING], Upstream(), interval=0.01, retry_delay=10, tracing=FinishBoom())
     hold = next(item for item in ctx.holds.approved_for(ctx.settings.client) if item.id == hold_id)

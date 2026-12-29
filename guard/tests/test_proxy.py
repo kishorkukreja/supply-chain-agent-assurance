@@ -63,7 +63,8 @@ def test_allowed_read_and_change_once_exact_arguments_and_audit(tmp_path, tools,
         changed = asyncio.run(call(url, "item_lookup", read_args(365), mode=mode))
         assert [status(r) for r in (integer, floating, changed)] == ["allowed"] * 3
         assert all(r.is_error is False for r in (integer, floating, changed))
-        received = tools.calls()
+        assert tools.calls("level_read") == [("level_read", {"sku": helpers.SKU, "site": helpers.SITE})]
+        received = [call for call in tools.calls() if call[0] != "level_read"]
         assert len(received) == 3
         assert received[0][1]["value"] == 42 and type(received[0][1]["value"]) is int
         assert received[1] == ("set_buffer", change_args(90.0)) and type(received[1][1]["safety_stock"]) is float

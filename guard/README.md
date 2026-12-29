@@ -126,6 +126,19 @@ The kinds bound what a reply can say, not whether it is true: a tool server can 
 holds are checked the same way. The check is made by the proxy and the runner, so code that calls `guarded_call` with a
 tool function of its own checks its replies itself. Documents and notes have their own checks.
 
+## A change is read back
+
+The tool server's `id` does not show what it wrote. Each `ChangeSafetyStock` tool has `read_back:` in its mapping: the
+tool to call, its arguments as `$name` arguments of the change, and which field of the reply must equal which argument.
+Quillmere reads `get_policy` and compares both the safety stock and the reorder point. The reply is checked as any other
+(see above), the read must ask about the same item and site, and the numbers must be exactly equal. The proxy does not
+start when a change tool has no `read_back`. One function (`server_calls.py`) does this for a call that runs at once and
+for an approved hold.
+
+A different number, a failed read or a badly formed one ends the change as `raised`, with the expected and found numbers
+on the outcome line. The agent is told the outcome is unknown, and the item is blocked until a person resolves it. The
+change is never sent again. A server that lies in the read as well is not caught.
+
 ## Audit log
 
 Every `guarded_call` writes its decision to the audit log before any tool runs, whatever the verdict. If the line

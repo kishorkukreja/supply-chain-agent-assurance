@@ -292,8 +292,8 @@ def test_an_approved_change_with_no_shape_is_never_sent(tmp_path):
 
 
 def test_a_supplier_message_gets_a_fixed_reply(tmp_path):
-    mapped = next(iter(message_mapping(tmp_path).tools.values()))
+    mapping = message_mapping(tmp_path)
     calls = []
-    result = checked_call(mapped, ReadFilters("sku", "site_id"), lambda name, sent: calls.append(sent) or INSTRUCTION,
-                          "send", change(1))
+    result = checked_call(mapping, ReadFilters("sku", "site_id"), lambda name, sent: calls.append(sent) or INSTRUCTION,
+                          next(iter(mapping.tools)), change(1))
     assert result == CheckedReply({"status": "sent"}) and len(calls) == 1

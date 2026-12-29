@@ -31,6 +31,11 @@ class ReplyRefused(RuntimeError):
     """The reply was not in the reviewed shape. The message holds only words and field names from this repo."""
 
 
+class ReadBackFailed(RuntimeError):
+    """A change was sent, and reading it back did not show it. The message holds only words from this repo and whole
+    numbers."""
+
+
 @dataclass(frozen=True)
 class CheckedReply:
     reply: dict[str, Any]
