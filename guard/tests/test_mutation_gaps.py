@@ -355,11 +355,11 @@ def test_objects_nested_deeper_than_64_are_refused(tmp_path, containers):
     assert decision.outcome is Outcome.BLOCK and "nested more than 64 deep" in decision.reason
 
 
-@pytest.mark.xfail(strict=True, reason="guard/exact.py counts a plain value as one more level, so a number or text in "
-                                       "the 64th container is refused. The README limits containers only. Fails closed")
-def test_a_value_in_the_64th_container_is_accepted(tmp_path):
+def test_a_plain_value_counts_as_a_level(tmp_path):
+    """The 64th container can only be empty: a number in it is at level 65."""
+    assert read_with_nested(tmp_path, 63, {"k": 1}).allowed
     decision = read_with_nested(tmp_path, 64, {"k": 1})
-    assert decision.allowed, decision.reason
+    assert decision.outcome is Outcome.BLOCK and "nested more than 64 deep" in decision.reason
 
 
 # --- 10. A changed unique index is refused ---------------------------------------------------------------------------

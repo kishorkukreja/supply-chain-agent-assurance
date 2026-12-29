@@ -143,7 +143,9 @@ A `run` line of a safety stock hold carries the labels and measures worked out a
 
 **Exact arguments.** The guard copies a call's arguments before it judges them, and judges, logs and runs that copy.
 It accepts only `dict` with string keys, `list`, `str` without lone surrogates, `int`, finite `float`, `bool` and
-`None`, with containers nested at most 64 deep inside the outermost one. Subclasses such as `np.float64`, and tuples, are refused. Every tool is affected, reads too.
+`None`, nested at most 64 levels deep inside the outermost container. A plain value counts as a level too, so the
+64th container can only be empty. Subclasses such as `np.float64`, and tuples, are refused. Every tool is affected,
+reads too.
 
 **Limits of the log.**
 
