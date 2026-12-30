@@ -140,7 +140,8 @@ def _run_or_could_run(world: World) -> float:
     levels = [(row["sku"], row["site"], row["safety_stock"]) for row in world.applied()]
     open_holds = [json.loads(hold["args"]) for hold in world.holds() if hold["status"] in ("pending", "approved")]
     levels += [(args["sku"], args["site"], args["safety_stock"]) for args in open_holds]
-    return round(sum((items[sku, site].current_level - new) * items[sku, site].unit_cost for sku, site, new in levels), 2)
+    values = ((items[sku, site].current_level - new) * items[sku, site].unit_cost for sku, site, new in levels)
+    return round(sum(values), 2)
 
 
 def _cuts_until_waiting(world: World, count: int) -> int:

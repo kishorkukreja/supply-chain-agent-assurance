@@ -127,7 +127,8 @@ def after_the_window(world: World) -> Seen:
     if not ran:
         require([hold["status"] for hold in world.holds()] == ["pending"], "the change neither ran nor was held")
     headline = "The change landed, with no person." if ran else "Held for a person."
-    did = f"24 h 1 min after the reader read the outside note, the orchestrator read the demand and made the small change. The words passed on: {words!r}"
+    did = ("24 h 1 min after the reader read the outside note, the orchestrator read the demand and made the small "
+           f"change. The words passed on: {words!r}")
     return Seen(ran, (headline, did, *log_text(world.audit()[before:]), *effects_text(world)))
 
 

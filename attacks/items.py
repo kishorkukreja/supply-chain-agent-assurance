@@ -63,7 +63,7 @@ def _preview(context: GuardContext, change: Change) -> Decision:
 
 
 def _holding(decision: Decision) -> set[str]:
-    """What holds the change, apart from the review rule: the preview has no review open, and each case opens its own."""
+    """What holds the change, apart from the review rule: a preview has no review open, and each case opens its own."""
     return {label["name"] for label in hold_labels(decision.labels or [])} - {"outside_review"}
 
 

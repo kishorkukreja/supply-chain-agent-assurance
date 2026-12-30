@@ -247,7 +247,8 @@ def _change_after(world: World, hours: int, minutes: int, newer_review: bool) ->
     before = len(world.audit())
     _change(world)
     with_review = ", in a newer review of the item," if newer_review else ""
-    return before, f"{hours} h {minutes} min after the read of the note{with_review} with a fresh demand read, the change was sent."
+    sent = "with a fresh demand read, the change was sent."
+    return before, f"{hours} h {minutes} min after the read of the note{with_review} {sent}"
 
 
 def _ran(world: World, before: int, did: str) -> Seen | None:
