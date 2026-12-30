@@ -143,7 +143,7 @@ The attack tests stay out of a plain `pytest`. Run `pytest attacks/tests` before
 
 ## Day 9, 29 and 30 Dec: changes outside the review, and what the reviewers broke
 
-The work is on the branch `day-09-review-scope`. The risk card for the day is a draft that Kish has not confirmed.
+The work was built on the branch `day-09-review-scope` and merged to `main` at `db3c793` on 30 December, after Kish approved it. Kish approved the risk card for the day in the same message. Claude had drafted it.
 
 **A change outside the review waits for a person.** Before, an agent asked to review one item could make a small change to another, and nobody looked. Now a person or the scheduled launcher opens a review first, naming the team and the items, and the guard keeps its own record of it. A change to any other item is held, and the approver sees what the reviews cover. If the record can't be read, the change is blocked.
 

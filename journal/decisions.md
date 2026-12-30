@@ -518,6 +518,9 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   isn't asked again because the total has grown since, if the total was already a reason the approver saw.
 - **An outside read holds changes for 24 hours, and no longer.** Kish picked "Keep 24 hours" for cases 1 and 7, relayed at
   23:49 UTC, own words not seen. After 24 hours a newer review lets the change run. No person has to clear the document.
+- **Day 9 is merged to `main` and its risk card is approved.** Kish typed this in the build thread on 30 Dec: "Yes, merge
+  day-09-review-scope to main at db3c793. The day 9 risk card is approved." Claude had drafted the card. The approval
+  covers that commit and the card. It does not confirm the calls listed below as Claude's.
 
 **Claude's calls, not confirmed by Kish**
 
