@@ -122,6 +122,7 @@ The work is on the branch `day-09-review-scope`. The risk card for the day is a 
 
 - A repeat of an approved request kept the old approval alive after the agent had read an outside document.
 - An outside read could be lost: a damaged log line, a clock that stepped back or an emptied log hid it. The guard now keeps a second record of every outside read, and stops when its clock is behind the latest time it has seen.
+- One blocked call was enough to clear a clock that had stepped back, and a clock that ran ahead left approvals and reviews that lasted too long. The log now carries the latest time it has seen, and the person who confirms the clock clears up the rest.
 - Numbers in a reason could be written so that the check read a different number. The reader is now strict, and holds what it can't read.
 - A new unit cost changed what this month's past cuts counted for. Each change now keeps its own value.
 - A broken reply from the tool server ended up in the guard's error output, through the MCP library's own logging. That is off.

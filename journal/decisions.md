@@ -571,9 +571,24 @@ These are built in the commits that follow this one.
   keeps whatever was tried.
 - A demand read from before the review was opened still counts: any read by the same agent in the last 24 hours does. Kish
   accepted the 24 hours on 28 December. Keeping them now that reviews are opened is Claude's choice.
+- What a last review of the guard's clock found is fixed in two commits. The scope is Claude's choice, not Kish's.
+- Every line of the audit log carries the latest time the log has seen. Only `confirm-clock` lowers it. So a refusal, or a
+  data read, that is written while the clock is behind no longer clears the block.
+- `confirm-clock` also clears up what a clock that ran ahead had stamped later than the confirmed time. It closes those
+  reviews, cancels those pending and approved holds, marks those notes as saved after an outside read, and moves those
+  outside reads back to the confirmed time. Each kind gets a log line with the count and the IDs. Holds that are running or
+  raised are left for a person. An approval can be lost this way, and the agent then has to ask again.
+- A demand read stamped up to five minutes later than the request counts, because two clocks can drift apart a little.
+- When only part of the outside read record is missing, the message says to restore the file from a backup. It no longer
+  names a command that would refuse.
+- Not fixed, and written in the README as limits: a guard that wakes with its clock behind the true time but later than the
+  last time it saw, an outside read made in the day before `add-read-record`, an old log line stamped ahead (it holds for
+  at most 25 hours after the confirm), and a change that keeps the month a wrong clock gave it.
 
 **Replaced or rejected**
 
+- The newest log line's own time as the log's side of the clock rule, replaced by the latest time seen. One blocked call
+  used to clear it.
 - Counting past changes at today's unit cost, replaced by the stored value.
 - All 20 waiting places for changes outside the review, replaced by 5.
 - A step where a person clears an outside document before changes run again. Kish kept the 24 hours instead (above).

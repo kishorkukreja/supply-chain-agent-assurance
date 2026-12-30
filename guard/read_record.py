@@ -18,9 +18,9 @@ otherwise. Everything that needs the tables is blocked. Nothing is repaired or s
 
 The clock rule. Every transaction that judges, holds, approves, reads or saves calls `check_clock` first. If the real
 time now is more than CLOCK_TOLERANCE behind the latest time in `guard_clock`, or behind the latest time the audit log
-has seen (every line carries it as `latest_seen`), the call is blocked with a ClockError. Otherwise `guard_clock` moves up to now. A person puts the clock right and
-then runs confirm-clock (guard/clock_confirm.py), which also clears up what was stamped later than now, writes a line and
-sets the latest time to now. Recording what has already happened
+has seen (every line carries it as `latest_seen`), the call is blocked with a ClockError. Otherwise `guard_clock` moves
+up to now. A person puts the clock right and then runs confirm-clock (guard/clock_confirm.py), which also clears up what
+was stamped later than now, writes a line and sets the latest time to now. Recording what has already happened
 (finishing a hold or a change) is never blocked. A clock that runs ahead when a change is asked is not found here:
 there is no second source of time.
 """

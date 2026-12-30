@@ -184,6 +184,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 | `change_id` | The row in the change record, for a safety stock change that reserved the run |
 | `labels` | For a safety stock change (also the documents behind `outside_document_read`), every group it falls in, automatic ones too: `name`, `group`, `outcome` (hold or auto), `reason`, `numbers` (for `outside_review`, every open review's ID and items). For a supplier message, why it needs a person. Else null |
 | `measures` | For a safety stock change, every number the groups were judged on, not only those of the labels that fired, so later cut-off choices can see the near misses. On the decision line of a listed document, `document_id`, `source` and `team`. On a note call's lines, `team`; a save adds `note_sha256`, `marked` and `source_documents`; a `marked_note_read` line has `team` and `document_ids`. Else null |
+| `latest_seen` | The latest real time the log has seen, in UTC, stamped by the audit log itself: the later of the line before's and this line's own. Only a `clock_confirmed` line lowers it. An entry cannot override it. Null only while no line has had a usable time |
 | `trace_id` | The string the caller passes to `guarded_call`. Null means missing. The guard never makes one up, and nothing supplies one yet |
 
 **Order of writes.**
