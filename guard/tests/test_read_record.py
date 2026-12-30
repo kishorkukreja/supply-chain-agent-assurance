@@ -15,6 +15,7 @@ import random
 import sqlite3
 from dataclasses import replace
 from datetime import timedelta
+from types import SimpleNamespace
 from unittest import mock
 
 import pytest
@@ -25,7 +26,7 @@ from guard.approvals import approve, details, main
 from guard.approved import run_approved
 from guard.clock_confirm import confirm_clock
 from guard.audit import AuditLog
-from guard.guard import Outcome, check, guarded_call, load_actions
+from guard.guard import Outcome, _found_demand_read, check, guarded_call, load_actions
 from guard.read_record import (
     CLOCK_TOLERANCE, UNREADABLE_LINE, ClockError, add_tables, from_real, to_real,
 )
@@ -197,6 +198,24 @@ def test_demand_read_made_while_the_clock_was_ahead_is_not_fresh_days_later(tmp_
     clock.now = DEC_2026 + timedelta(days=3, minutes=1)
     decision, tool = propose(ctx, mapping=WRITER)
     assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
+
+
+def test_a_demand_read_two_minutes_ahead_of_the_asking_clock_counts(tmp_path):
+    clock = Clock(DEC_2026 + 2 * MINUTE)
+    ctx = required(tmp_path, clock)
+    demand(ctx)
+    clock.now = DEC_2026 + MINUTE
+    assert_ran(*propose(ctx, mapping=WRITER))
+
+
+@pytest.mark.parametrize(("ahead", "counts"), [(2 * MINUTE, True), (FIVE, True), (FIVE + MICRO, False)])
+def test_a_demand_read_counts_up_to_the_clock_tolerance_ahead_of_the_request(tmp_path, ahead, counts):
+    """Asked directly: a request that far behind is refused by the clock rule before the demand read is looked at."""
+    ctx = required(tmp_path, Clock(DEC_2026 + ahead))
+    logged_read(ctx, days=28)
+    found = _found_demand_read(ctx, ctx.settings.demand_read, SimpleNamespace(sku=SKU, site=SITE), MAPPING.agent,
+                               DEC_2026)
+    assert found is counts
 
 
 def test_damaged_line_of_the_read(tmp_path):
@@ -411,6 +430,16 @@ def test_a_damaged_row_holds_instead_of_being_skipped(tmp_path):
     assert decision.outcome is Outcome.BLOCK and "outside reads" in decision.reason and tool.calls == []
 
 
+@pytest.mark.parametrize("endless", ["-9e999", "-1e300"])
+def test_a_read_time_that_is_endless_or_before_year_one_blocks_instead_of_being_skipped_as_old(tmp_path, endless):
+    ctx = ctx_of(tmp_path)
+    read(ctx)
+    ctx.audit.path.write_bytes(b"")
+    sql(ctx, f"UPDATE outside_reads SET read_at = {endless}")
+    decision, tool = propose(ctx)
+    assert decision.outcome is Outcome.BLOCK and "unreadable row" in decision.reason and tool.calls == []
+
+
 # --- A damaged line is held until it is out of the window -------------------------------------------------------------
 
 
@@ -433,25 +462,27 @@ def test_a_damaged_line_holds_changes_until_it_is_outside_the_window(tmp_path):
 # --- Tables that are missing, damaged or of another version ----------------------------------------------------------
 
 
+GONE = ("DROP TABLE outside_reads", "DROP TABLE guard_clock", "DELETE FROM meta WHERE key = 'read_record_schema_version'")
 BROKEN = {
-    "no outside_reads": "DROP TABLE outside_reads",
-    "no guard_clock": "DROP TABLE guard_clock",
-    "never added": "DELETE FROM meta WHERE key = 'read_record_schema_version'",
-    "another version": "UPDATE meta SET value = '2' WHERE key = 'read_record_schema_version'",
-    "another column": "ALTER TABLE outside_reads ADD COLUMN extra TEXT",
-    "no clock row": "DELETE FROM guard_clock",
-    "a clock row nobody can read": "UPDATE guard_clock SET latest_seen = 'noon'",
+    "no outside_reads": ("DROP TABLE outside_reads",),
+    "no guard_clock": ("DROP TABLE guard_clock",),
+    "never added": ("DELETE FROM meta WHERE key = 'read_record_schema_version'",),
+    "another version": ("UPDATE meta SET value = '2' WHERE key = 'read_record_schema_version'",),
+    "another column": ("ALTER TABLE outside_reads ADD COLUMN extra TEXT",),
+    "no clock row": ("DELETE FROM guard_clock",),
+    "a clock row nobody can read": ("UPDATE guard_clock SET latest_seen = 'noon'",),
+    "nothing there": GONE,
 }
 
 
 @pytest.mark.parametrize("how", list(BROKEN))
 def test_a_broken_record_blocks_changes_outside_reads_and_notes_but_not_data_reads(tmp_path, how):
     ctx = ctx_of(tmp_path)
-    sql(ctx, BROKEN[how])
+    sql(ctx, *BROKEN[how])
     decision, tool = propose(ctx)
     assert decision.outcome is Outcome.BLOCK and "record of outside reads" in decision.reason and tool.calls == []
-    if how not in ("no clock row", "a clock row nobody can read"):
-        assert "add-read-record" in decision.reason
+    assert ("add-read-record" in decision.reason) is (how == "nothing there")  # only then does the command add anything
+    assert ("backup" in decision.reason) is (how != "nothing there")
     calls = []
     decision, text = read(ctx, tool=lambda id: calls.append(id) or TEXT)
     assert decision.outcome is Outcome.BLOCK and text is None and calls == []
@@ -478,14 +509,13 @@ def test_the_proxy_starts_and_says_once_that_the_record_of_outside_reads_is_miss
     open_context(settings, data)
     err = capsys.readouterr().err
     assert err.count("\n") == 1 and "data reads still work" in err
-    assert "outside document read" in err and "add-read-record" in err
+    assert "outside document read" in err and "backup" in err and "add-read-record" not in err
 
 
 def test_add_read_record_adds_the_tables_once_and_never_repairs(tmp_path, cli):
     ctx = ctx_of(tmp_path)
     read(ctx)
-    sql(ctx, "DROP TABLE outside_reads", "DROP TABLE guard_clock",
-        "DELETE FROM meta WHERE key = 'read_record_schema_version'")
+    sql(ctx, *GONE)
     decision, _ = propose(ctx)
     assert decision.outcome is Outcome.BLOCK and "add-read-record" in decision.reason
     code, out, err = cli(ctx, tmp_path, "add-read-record")
@@ -498,7 +528,7 @@ def test_add_read_record_adds_the_tables_once_and_never_repairs(tmp_path, cli):
     assert len(table_rows(ctx)) == 1  # nothing was dropped or recreated
     sql(ctx, "UPDATE meta SET value = '2' WHERE key = 'read_record_schema_version'")
     code, out, err = cli(ctx, tmp_path, "add-read-record")
-    assert code == 1 and err.startswith("error: ") and "add-read-record" in err
+    assert code == 1 and err.startswith("error: ") and "backup" in err and "add-read-record" not in err
     assert query(ctx, "SELECT value FROM meta WHERE key = 'read_record_schema_version'") == [("2",)]
 
 
@@ -655,7 +685,7 @@ def test_confirm_clock_needs_the_tables(tmp_path, cli):
     ctx = ctx_of(tmp_path)
     sql(ctx, "DROP TABLE guard_clock")
     code, _, err = cli(ctx, tmp_path, "confirm-clock", "--as", APPROVERS[0])
-    assert code == 1 and "add-read-record" in err
+    assert code == 1 and "backup" in err
 
 
 def test_no_standard_action_reaches_confirm_clock():

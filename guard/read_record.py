@@ -13,7 +13,8 @@ Two tables, with a version key of their own in `meta`:
 
 The rule these two serve: an outside read must never be lost, and a demand read must never be counted wrongly. Both
 fail towards holding or blocking. A table that is missing, damaged or not this version raises ReadRecordError, which
-names the command that adds it, and everything that needs the table is blocked. Nothing is repaired or skipped.
+names the command that adds the tables only when none of them is there, and says to restore the file from a backup
+otherwise. Everything that needs the tables is blocked. Nothing is repaired or skipped.
 
 The clock rule. Every transaction that judges, holds, approves, reads or saves calls `check_clock` first. If the real
 time now is more than CLOCK_TOLERANCE behind the latest time in `guard_clock`, or behind the latest time the audit log
@@ -51,6 +52,7 @@ ADD_READ_RECORD = "python -m guard.approvals --client <settings.yaml> add-read-r
 CONFIRM_CLOCK = "python -m guard.approvals --client <settings.yaml> confirm-clock --as NAME"
 UNREADABLE_LINE = "(a log line that cannot be read)"  # how the log's own damaged line is named to a person
 EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+YEAR_ONE = (datetime.min.replace(tzinfo=timezone.utc) - EPOCH).total_seconds()
 _MICROSECOND = timedelta(microseconds=1)
 
 
@@ -119,11 +121,13 @@ def _version(conn: sqlite3.Connection) -> tuple | None:
 
 def check_tables(conn: sqlite3.Connection) -> None:
     """Raise ReadRecordError unless both tables have their columns, the version is right and the clock row is sound."""
-    if (_columns(conn, "outside_reads") != OUTSIDE_COLUMNS or _columns(conn, "guard_clock") != CLOCK_COLUMNS
-            or _version(conn) != (VERSION,)):
-        raise ReadRecordError(f"the record of outside reads and of the guard's clock is missing, damaged or not "
-                              f"version {VERSION}; a missing one is added with: {ADD_READ_RECORD}; that never repairs "
-                              "or replaces one")
+    found = (_columns(conn, "outside_reads"), _columns(conn, "guard_clock"), _version(conn))
+    if not any(found):
+        raise ReadRecordError(f"the record of outside reads and of the guard's clock is missing; a person adds it "
+                              f"with: {ADD_READ_RECORD}")
+    if found != (OUTSIDE_COLUMNS, CLOCK_COLUMNS, (VERSION,)):
+        raise ReadRecordError(f"the record of outside reads and of the guard's clock is damaged or not version "
+                              f"{VERSION}; a person must restore the change record's file from a backup")
     _latest_seen(conn)
 
 
@@ -149,14 +153,15 @@ def add_tables(path: Path) -> bool:
 def _latest_seen(conn: sqlite3.Connection) -> datetime | None:
     rows = conn.execute("SELECT id, latest_seen FROM guard_clock").fetchall()
     if len(rows) != 1 or rows[0][0] != 1 or type(rows[0][0]) is not int:
-        raise ReadRecordError(f"the guard's clock row is damaged: it must be exactly one row; a damaged record is not "
-                              f"repaired, and a missing one is added with: {ADD_READ_RECORD}")
+        raise ReadRecordError("the guard's clock row is missing or damaged; a person must restore the change record's "
+                              "file from a backup")
     value = rows[0][1]
     if value is None:
         return None
     seen = _stored_time(value)
     if seen is None:
-        raise ReadRecordError("the guard's clock row holds a time that cannot be read, so nothing that needs it runs")
+        raise ReadRecordError("the guard's clock row holds a time that cannot be read; a person must restore the change "
+                              "record's file from a backup")
     return seen
 
 
@@ -177,14 +182,14 @@ def add_read(
 def read_outside(conn: sqlite3.Connection, client: str, earliest: datetime) -> list[OutsideRead]:
     """The rows of `client` read at or after `earliest` (a real time), oldest first, on a transaction's connection.
 
-    A row whose time is older than `earliest` is not looked at. Every other row of every client must be sound: the
-    client field may be the damaged one.
+    A row whose time is a number from year 1 on and older than `earliest` is not looked at. Every other row of every
+    client must be sound, an endless time or one before year 1 included: the client field may be the damaged one.
     """
     check_tables(conn)
     rows = conn.execute(
         "SELECT id, client, agent, team, document_id, through_note, read_at FROM outside_reads"
-        " WHERE NOT (typeof(read_at) = 'real' AND read_at < ?) ORDER BY id",
-        (to_real(earliest),),
+        " WHERE NOT (typeof(read_at) = 'real' AND read_at >= ? AND read_at < ?) ORDER BY id",
+        (YEAR_ONE, to_real(earliest)),
     ).fetchall()
     return [read for read in map(parse_read, rows) if read.client == client]
 

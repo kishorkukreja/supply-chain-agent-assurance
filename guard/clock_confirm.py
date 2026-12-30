@@ -31,37 +31,45 @@ from guard.change_record import Clock, read_time, transaction
 def confirm_clock(path: Path, audit: AuditLog, *, client: str, person: str, now: datetime | Clock) -> str | None:
     """A person says the clock is right now. Returns what was confirmed and cleared up, or None if it was not behind.
 
-    Every line is written before the commit, so a line that cannot be written leaves everything as it was. A clock is
-    read once the write lock is held.
+    Every line is written before the commit, so a line that cannot be written leaves everything as it was. If the
+    commit fails, a `not_committed` line says that nothing was confirmed. A clock is read once the write lock is held.
     """
     _hold_back(path, audit, now)
-    with transaction(path) as conn:
-        now = read_time(now)
-        clock = read_record.clock_state(conn, now, audit)
-        if not clock.behind():
-            return None
-        reference, why = clock.reference()
-        gone = f"{person} confirmed the guard's clock, and it was behind: what it stamped later was cleared up"
-        cleared = {
-            "reviews closed": reviews.close_ahead(conn, client, now, person),
-            "holds cancelled": holds.cancel_ahead(conn, client, now, gone),
-            "notes marked": memory.mark_ahead(conn, client, now),
-            "outside reads moved back": read_record.restart_reads(conn, client, clock.now),
-        }
-        for kind, ids in cleared.items():
-            if ids:
-                audit.write(entry(
-                    at=now, event="clock_cleanup", client=client, agent=None, tool="clock", outcome="allow",
-                    reason=f"{person} confirmed the guard's clock: {len(ids)} {kind}", person=person,
-                    measures={"kind": kind, "count": len(ids), "ids": ids},
-                ))
-        audit.write(entry(
-            at=now, event="clock_confirmed", client=client, agent=None, tool="clock", outcome="allow",
-            reason=f"{person} confirmed the guard's clock: {clock.said()}", person=person,
-            measures={"clock_reads": now.isoformat(), "latest_recorded_from": why,
-                      "latest_recorded": (reference + timedelta(days=clock.offset_days)).isoformat()},
-        ), restart_clock=True)
-        conn.execute("UPDATE guard_clock SET latest_seen = ? WHERE id = 1", (read_record.to_real(clock.now),))
+    wrote = False
+    try:
+        with transaction(path) as conn:
+            now = read_time(now)
+            clock = read_record.clock_state(conn, now, audit)
+            if not clock.behind():
+                return None
+            reference, why = clock.reference()
+            gone = f"{person} confirmed the guard's clock, and it was behind: what it stamped later was cleared up"
+            cleared = {
+                "reviews closed": reviews.close_ahead(conn, client, now, person),
+                "holds cancelled": holds.cancel_ahead(conn, client, now, gone),
+                "notes marked": memory.mark_ahead(conn, client, now),
+                "outside reads moved back": read_record.restart_reads(conn, client, clock.now),
+            }
+            for kind, ids in cleared.items():
+                if ids:
+                    audit.write(entry(
+                        at=now, event="clock_cleanup", client=client, agent=None, tool="clock", outcome="allow",
+                        reason=f"{person} confirmed the guard's clock: {len(ids)} {kind}", person=person,
+                        measures={"kind": kind, "count": len(ids), "ids": ids},
+                    ))
+                    wrote = True
+            audit.write(entry(
+                at=now, event="clock_confirmed", client=client, agent=None, tool="clock", outcome="allow",
+                reason=f"{person} confirmed the guard's clock: {clock.said()}", person=person,
+                measures={"clock_reads": now.isoformat(), "latest_recorded_from": why,
+                          "latest_recorded": (reference + timedelta(days=clock.offset_days)).isoformat()},
+            ), restart_clock=True)
+            wrote = True
+            conn.execute("UPDATE guard_clock SET latest_seen = ? WHERE id = 1", (read_record.to_real(clock.now),))
+    except BaseException as err:
+        if wrote:
+            _say_not_committed(audit, client, person, now, err)
+        raise
     return f"{clock.said()}; " + ", ".join(f"{kind}: {len(ids)}" for kind, ids in cleared.items())
 
 
@@ -74,3 +82,13 @@ def _hold_back(path: Path, audit: AuditLog, now: datetime | Clock) -> None:
         if clock.behind() and (clock.latest_seen is None or clock.reference()[0] > clock.latest_seen):
             conn.execute("UPDATE guard_clock SET latest_seen = ? WHERE id = 1",
                          (read_record.to_real(clock.reference()[0]),))
+
+
+def _say_not_committed(audit: AuditLog, client: str, person: str, now: datetime, error: BaseException) -> None:
+    """After a rollback: one line saying that nothing was confirmed or cleared up. It never raises."""
+    reason = "the clock was not confirmed and nothing was cleared up: the change could not be committed"
+    try:
+        audit.write(entry(at=now, event=holds.NOT_COMMITTED, client=client, agent=None, tool="clock", outcome="block",
+                          reason=reason, person=person))
+    except Exception as err:
+        error.add_note(f"{reason}; but the line that says so could not be written ({type(err).__name__}: {err})")

@@ -167,7 +167,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 |---|---|
 | `at` | The guard's clock in UTC, ISO 8601. Null if the clock could not be used |
 | `clock_offset_days` | The fixed shift in days stamped by the audit log itself (0 unless synthetic data shifts the clock). An entry cannot override it |
-| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. `clock_confirmed`, when a person confirms the guard's clock (person, the clock's time and the latest time recorded). `clock_cleanup`, just before it, once for each kind of row the confirm cleared up: reviews, holds, notes and outside reads, with the count and the IDs (a note by its hash). `review_opened` and `review_closed`, when a person opens or closes a review. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved`. `not_committed`, with outcome `block`, comes after a rollback and says that a move an earlier line reported did not happen and the hold stays as it was. It is never a read or an allowed call |
+| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. `clock_confirmed`, when a person confirms the guard's clock (person, the clock's time and the latest time recorded). `clock_cleanup`, just before it, once for each kind of row the confirm cleared up: reviews, holds, notes and outside reads, with the count and the IDs (a note by its hash). `review_opened` and `review_closed`, when a person opens or closes a review. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved`. `not_committed`, with outcome `block`, comes after a rollback and says that a move an earlier line reported did not happen and the hold stays as it was. It also follows a `clock_confirmed` line whose commit failed, and then says that nothing was confirmed or cleared up. It is never a read or an allowed call |
 | `client`, `agent` | From the settings and the mapping. A line about a hold carries the hold's client, agent, tool, arguments, action and parameters. The one exception is another agent or client asking to run it: that `run` line carries the caller's own, with no action or parameters, and the reason names the owner |
 | `tool` | The tool name the caller used. A name that is not a string is written as its `repr` |
 | `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false. A save of a note keeps only the item, the place and a listed kind; every other value is `(not logged)` |
@@ -528,10 +528,12 @@ A row counts for the same client, and the agent or its team, within `outside_hol
 blocks the change, it is not skipped.
 
 **A table that is missing, damaged or of another version** blocks every safety stock change, every outside document read
-and every note call, with a message that names `add-read-record`. Plain data reads and internal documents still work.
-The proxy starts anyway and says so once on stderr. `HoldQueue.create` makes the tables for a new install. For an
-existing one a person runs `python -m guard.approvals --client <settings.yaml> add-read-record`, once. The command
-repairs nothing.
+and every note call. Plain data reads and internal documents still work. The proxy starts anyway and says so once on
+stderr. `HoldQueue.create` makes the tables for a new install. For an existing one a person runs
+`python -m guard.approvals --client <settings.yaml> add-read-record`, once. Only when none of the two tables and the
+version key is there does the message name that command. If some are there, or the clock row is missing or damaged, the
+message says that a person must restore the change record's file from a backup, and names no command, because the
+command never repairs anything. A read time in a row that is endless or before year 1 is not skipped as old: it blocks.
 
 **The audit log is a second source.** A line in the searched stretch that cannot be decoded, or is not a JSON object,
 counts as a possible outside read, named `(a log line that cannot be read)` to the approver. A line that is an allowed
@@ -568,7 +570,8 @@ command, because it is not a standard action.
 
 **The demand read** (group 14) is read from the log, newest first. A read counts only if, besides the conditions in the
 group table, no later line in the file has a real time more than 5 minutes before the read's, and no later line is
-unreadable or has no usable time. Lines a few seconds out of order, from parallel calls, do not matter. When the search
+unreadable or has no usable time. A read stamped up to 5 minutes later than the request counts, for a clock that ran a
+little ahead. Lines a few seconds out of order, from parallel calls, do not matter. When the search
 meets such a line it stops with "not read": every older read is then ruled out too. This also applies when an approval is
 checked again.
 

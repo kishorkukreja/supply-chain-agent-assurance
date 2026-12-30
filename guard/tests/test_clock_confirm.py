@@ -6,10 +6,12 @@ clock behind keeps it. confirm-clock then clears up what the clock stamped later
 from __future__ import annotations
 
 import sqlite3
+from unittest import mock
 
 import pytest
 
 from guard.approvals import approve
+from guard.audit import AuditError
 from guard.approved import run_approved
 from guard.clock_confirm import confirm_clock
 from guard.guard import Outcome
@@ -245,14 +247,48 @@ def test_a_hold_with_a_time_that_cannot_be_read_refuses_the_confirm(tmp_path):
     assert audit_lines(ctx) == lines and hold_status(ctx) == "approved"
 
 
-def test_a_confirm_that_cannot_commit_still_blocks(tmp_path):
+def failed_confirm(tmp_path):
+    """A confirm whose second transaction cannot commit: the clock is behind and only the log knew."""
     clock = Clock(DEC_2026 + HOUR)
     ctx = ctx_of(tmp_path, clock)
     assert_ran(*propose(ctx))
-    sql(ctx, "UPDATE guard_clock SET latest_seen = NULL")  # the table lagged: only the log knew
+    sql(ctx, "UPDATE guard_clock SET latest_seen = NULL")
     clock.now = DEC_2026
+    return ctx
+
+
+def test_a_confirm_that_cannot_commit_says_so_in_the_log_and_the_clock_still_blocks(tmp_path):
+    ctx = failed_confirm(tmp_path)
     with commits_fail(skip=1), pytest.raises(RecordError):
         confirm(ctx)
+    line = audit_lines(ctx)[-1]
+    assert (line["event"], line["outcome"], line["person"]) == ("not_committed", "block", APPROVERS[0])
+    assert "not confirmed" in line["reason"] and "nothing was cleared up" in line["reason"]
+    assert [entry["event"] for entry in audit_lines(ctx)[-2:]] == ["clock_confirmed", "not_committed"]
     assert latest_seen(ctx) == DEC_2026 + HOUR  # the first, small transaction was committed
     assert_clock_blocked(*propose(ctx, sku="SKU2"))
     assert table_rows(ctx) == []
+
+
+def test_a_confirm_that_cannot_commit_and_cannot_say_so_carries_a_note(tmp_path):
+    ctx = failed_confirm(tmp_path)
+    write = ctx.audit.write
+
+    def refuses_the_correction(entry, **kept):
+        if entry["event"] == "not_committed":
+            raise AuditError("disk full")
+        write(entry, **kept)
+
+    with mock.patch.object(ctx.audit, "write", refuses_the_correction), commits_fail(skip=1):
+        with pytest.raises(RecordError) as caught:
+            confirm(ctx)
+    assert any("could not be written" in note and "disk full" in note for note in caught.value.__notes__)
+    assert_clock_blocked(*propose(ctx, sku="SKU2"))
+
+
+def test_a_confirm_that_fails_before_any_line_writes_no_correction(tmp_path):
+    ctx = failed_confirm(tmp_path)
+    lines = audit_lines(ctx)
+    with commits_fail(), pytest.raises(RecordError):  # not even the small transaction commits
+        confirm(ctx)
+    assert audit_lines(ctx) == lines

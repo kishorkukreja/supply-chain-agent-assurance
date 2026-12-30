@@ -237,14 +237,15 @@ def test_one_microsecond_older_than_24_hours_does_not_count(tmp_path):
     assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
 
 
-def test_a_read_after_asking_does_not_count(tmp_path):
+def test_a_read_stamped_a_second_after_asking_counts_for_a_clock_that_drifts(tmp_path):
+    """Up to 5 minutes after the asking clock counts. test_read_record.py asks about the edge."""
     clock = Clock()
     ctx = required(tmp_path, clock=clock)
     clock.now = DEC_2026 + timedelta(seconds=1)
     append_line(ctx, at=clock.now.isoformat())
     clock.now = DEC_2026
     decision, tool = propose(ctx, 101)
-    assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
+    assert decision.allowed and len(tool.calls) == 1, decision.reason
 
 
 def test_an_approved_hold_run_30_hours_later_still_sees_the_read_before_asking(tmp_path):

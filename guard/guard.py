@@ -1747,7 +1747,7 @@ def _is_demand_read(
         return False
     if not _covers(filters.get(setting.days_filter), setting.min_days):
         return False
-    return earliest <= at <= asked_at
+    return earliest <= at <= asked_at + CLOCK_TOLERANCE  # a clock a little ahead of the asking one stamped it
 
 
 def _covers(days: object, min_days: int) -> bool:
