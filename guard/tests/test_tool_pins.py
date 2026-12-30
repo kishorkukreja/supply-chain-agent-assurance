@@ -23,6 +23,7 @@ from guard.proxy import ProxyConfigError, load_agents
 from guard.runner import Runner
 from guard.tests import helpers, proxy_helpers
 from guard.tests.helpers import SITE, SKU
+from guard.tests.message_helpers import Desk
 from guard.tests.quillmere_world import CHANGE_TOOL, REVIEW_MAPPING, change, open_world, tool_server_module
 from guard.tool_pins import CHANGED, NOT_LISTED, TWICE, PinProblem, check_pins, split_tools, tool_pin
 from guard.upstream import Upstream, UpstreamError
@@ -404,6 +405,14 @@ def test_a_problem_the_check_finds_blocks_with_one_line_and_changes_nothing_else
         assert queue.open_holds() == []
     with sqlite3.connect(ctx.record.path) as conn:
         assert conn.execute("SELECT COUNT(*) FROM changes").fetchone()[0] == 0
+
+
+def test_a_problem_the_check_finds_stops_a_supplier_message_before_it_is_queued(tmp_path):
+    """A message always waits for a person, so it reaches the check as held and not as allowed."""
+    desk = Desk(tmp_path)
+    decision = desk.propose(pin_check=lambda: PinProblem("made-up fixed words", "made-up", "email_supplier"))
+    assert (decision.outcome, decision.reason) == (Outcome.BLOCK, "made-up fixed words")
+    assert desk.rows() == [] and desk.tool.calls == []
 
 
 def test_a_call_the_guard_blocks_anyway_keeps_its_own_reason(tmp_path):
