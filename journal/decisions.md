@@ -525,6 +525,17 @@ These are built in the commits that follow this one.
   is, even if a person resolved that hold's change row directly. The hold has to be resolved too. Before, the repeat
   started a new change row and sent the change a second time.
 
+- Each outside read is also a row in the change record, written before its text is returned. The log stays as a second
+  source, and either one is enough to hold a change.
+- A person confirms the guard's clock with a command, by name, after it was found behind. The log keeps the name. An
+  agent's name is refused, and no mapped tool reaches the command.
+- Five minutes is the limit for both clock rules: how far the clock may be behind before calls are blocked, and how much
+  earlier a later log line may be before a demand read stops counting.
+- A log line the guard can't read counts as a possible outside read, so changes wait for a person until it is about a
+  day old. It can also cancel an approval.
+- A clock that runs ahead at the moment a change is asked is not detected, because there is no second source of time.
+  This is a known limit.
+
 **Open**
 
 - Should changes outside the review take only some of the 20 waiting places, for example 5? Today a misled agent can fill

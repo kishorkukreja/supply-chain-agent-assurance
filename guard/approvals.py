@@ -3,6 +3,8 @@
     python -m guard.approvals --client <settings.yaml> <command>
 
     add-queue                                  add the hold queue to an existing change record
+    add-read-record                            add the outside reads and clock tables to an existing change record
+    confirm-clock --as NAME                    say that the guard's clock is right, after a person has checked it
     list                                       the holds that are still open, and changes without a hold
     show ID                                    everything about one hold
     approve ID --as NAME
@@ -11,7 +13,11 @@
     resolve-change ID --as NAME --applied|--not-applied --note TEXT
 
 NAME must be on the `approvers` list in the client's settings, and is never the agent that asked. A name is not a login:
-whoever deploys the guard must keep the agent's account away from this command and from the files it uses.
+whoever deploys the guard must keep the agent's account away from this command and from the files it uses. The proxy
+refuses to start if an agent's name is on that list.
+
+`approve`, `reject` and the two `resolve` commands, like every call the guard judges, need the guard's clock to be at
+most five minutes behind the latest time it has seen (guard/read_record.py). `list` and `show` do not.
 """
 from __future__ import annotations
 
@@ -28,6 +34,7 @@ from guard.holds import (
     LINES, OPEN, TOO_OLD, Hold, HoldError, HoldQueue, QueueTransaction, deadline_passed, same_name, too_old,
 )
 from guard.labels import PRIORITY, hold_labels
+from guard.read_record import add_tables, confirm_clock
 from guard.settings import ClientSettings, client_clock, load_settings
 
 WIDTH = 76  # columns of someone else's text on a line, before the prefix
@@ -371,6 +378,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--client", required=True, help="the client's settings file")
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     commands.add_parser("add-queue", help="add the hold queue to an existing change record")
+    commands.add_parser("add-read-record", help="add the outside reads and clock tables to an existing change record")
+    confirming = commands.add_parser("confirm-clock", help="say that the guard's clock is right, after checking it")
+    confirming.add_argument("--as", dest="person", required=True, help="your name, as on the approvers list")
     commands.add_parser("list", help="the holds that are still open, and changes without a hold")
     sub = {name: commands.add_parser(name) for name in ("show", "approve", "reject", "resolve", "resolve-change")}
     for command in sub.values():
@@ -386,23 +396,41 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _confirm_clock(settings: ClientSettings, audit: AuditLog, person: str, now: datetime | Clock) -> str:
+    """A person who is on the approvers list says that the clock is right. It changes nothing if it is not behind."""
+    if person not in settings.approvers:
+        raise HoldError(f"{person!r} is not on the approvers list in the client's settings")
+    said = confirm_clock(settings.record_path, audit, client=settings.client, person=person, now=now)
+    if said is None:
+        return "the guard's clock is not behind the latest time it has seen; nothing changed"
+    return f"confirmed: {said}; the latest time seen is now the clock's"
+
+
 def _run(options: argparse.Namespace, clock: Clock | None) -> list[str]:
     settings = load_settings(options.client)
     if options.command == "add-queue":
         HoldQueue.create(settings.record_path)
         return [f"added the hold queue to {shown(str(settings.record_path))}"]
+    if options.command == "add-read-record":
+        where = shown(str(settings.record_path))
+        added = add_tables(settings.record_path)
+        if added:
+            return [f"added the outside reads and clock tables to {where}"]
+        return [f"{where} already has them; nothing changed"]
     queue = HoldQueue.open(settings.record_path)
     audit = AuditLog.open(settings.audit_path, clock_offset_days=settings.clock_offset_days)
     clock = client_clock(settings) if clock is None else clock
+    if options.command == "confirm-clock":
+        return [_confirm_clock(settings, audit, options.person, clock)]
     now = clock()  # for what `list` and `show` print; a decision reads the clock again once it has the write lock
     if options.command == "list":
-        with queue.locked(clock, audit) as holds:
+        with queue.locked(clock, audit, check_clock=False) as holds:
             found = sorted(holds.open_holds(), key=list_order)
             unheld = open_changes(holds)
         lines = [summary(hold, now) for hold in found] + [change_summary(row) for row in unheld]
         return lines or ["no open holds"]
     if options.command == "show":
-        with queue.locked(clock, audit) as holds:
+        with queue.locked(clock, audit, check_clock=False) as holds:
             hold = holds.get(options.id)
         if hold is None:
             raise HoldError(f"there is no hold #{options.id}")

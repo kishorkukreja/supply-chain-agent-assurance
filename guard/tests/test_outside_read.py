@@ -239,13 +239,24 @@ def test_a_read_not_recorded_as_exactly_internal_counts(tmp_path, measures):
     assert_held(*propose(ctx))
 
 
-@pytest.mark.parametrize("ahead", [MICRO, HOUR, 40 * DAY])
-def test_a_clock_that_steps_back_cannot_hide_a_read(tmp_path, ahead):
+@pytest.mark.parametrize("ahead", [MICRO, timedelta(minutes=5)])
+def test_a_clock_that_steps_back_a_little_cannot_hide_a_read(tmp_path, ahead):
     clock = Clock(DEC_2026 + ahead)
     ctx = ctx_of(tmp_path, clock=clock)
     read(ctx)
     clock.now = DEC_2026
     assert_held(*propose(ctx))
+
+
+@pytest.mark.parametrize("ahead", [HOUR, 40 * DAY])
+def test_a_clock_that_steps_back_a_long_way_blocks_instead_of_judging(tmp_path, ahead):
+    """Day 9: more than 5 minutes behind the latest time seen, the guard no longer trusts the clock at all."""
+    clock = Clock(DEC_2026 + ahead)
+    ctx = ctx_of(tmp_path, clock=clock)
+    read(ctx)
+    clock.now = DEC_2026
+    decision, tool = propose(ctx)
+    assert decision.outcome is Outcome.BLOCK and "clock" in decision.reason and tool.calls == []
 
 
 @pytest.mark.parametrize("earlier_offset", [-725, -365, -359, 0])

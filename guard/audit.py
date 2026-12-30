@@ -3,6 +3,11 @@
 The log is only ever added to by this code, and a missing log is never replaced with a new one. It is not tamper-proof:
 anyone who can write to the file can edit it, and there is no hash chain. It uses fcntl, so it needs Linux or macOS.
 
+Day 09: the log is no longer the only record of an outside read (guard/read_record.py keeps a row for each), and what
+the guard concludes from a line it cannot read is no longer "nothing". `entries_back_to` skips such a line by default,
+and yields it when asked (`unusable`), so the callers that must not miss a read or a later line can see it.
+`newest_time` gives the time of the newest line, for the clock rule.
+
 Lock order for the whole guard: the change record's database first, then the audit file. The guard writes a change's or
 a hold's line while it holds the database's write lock, so nothing may ask for the database while it holds the file's lock.
 """
@@ -12,7 +17,8 @@ import fcntl
 import json
 import os
 import stat
-from datetime import datetime, timedelta
+from contextlib import closing
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -97,21 +103,38 @@ class AuditLog:
         except OSError as err:
             raise AuditError(f"cannot write audit log {self.path}: {err}") from err
 
-    def entries_back_to(self, until: datetime, real_time: bool = False) -> Iterator[tuple[datetime, dict]]:
+    def entries_back_to(
+        self, until: datetime, real_time: bool = False, unusable: bool = False,
+    ) -> Iterator[tuple[datetime | None, dict | None]]:
         """Yield `(time, entry)` from the newest line back toward `until`.
 
         Reads the file backwards in blocks, so a long log is not loaded whole. Lines may be slightly out of time
         order, so reading stops only at a line more than 1 hour older than `until`. A line that is not valid JSON, or
-        is not an object with a usable time, is skipped and never counts. A missing or unreadable log raises
-        AuditError. A shared lock is held while reading, so the caller must close the iterator, for example with
-        `contextlib.closing`. Lock order stays: the change record's database first, then this file.
+        is not an object with a usable time, is skipped and never counts, unless `unusable` is given. A missing or
+        unreadable log raises AuditError. A shared lock is held while reading, so the caller must close the iterator,
+        for example with `contextlib.closing`. Lock order stays: the change record's database first, then this file.
 
         With `real_time`, `until` and the yielded times are real times: each line's time minus its own clock offset, or
         minus this log's if the line has no usable one. So a changed offset cannot end the reading early.
+
+        With `unusable`, a line with no usable time is yielded too, in its place in the file, as `(None, entry)`, or as
+        `(None, None)` if it is not even a JSON object. Such a line never ends the reading: it has no time to be old.
         """
         if not isinstance(until, datetime) or until.utcoffset() is None:
             raise ValueError("until must be a time zone aware datetime")
-        stop_before = until - timedelta(hours=1)
+        yield from self._walk(until - timedelta(hours=1), real_time, unusable)
+
+    def newest_time(self) -> datetime | None:
+        """The real time of the newest line that has a usable time, or None if the log has none.
+
+        Only the end of the log is read. A missing or unreadable log raises AuditError.
+        """
+        with closing(self._walk(datetime.min.replace(tzinfo=timezone.utc), True, False)) as lines:
+            return next(lines, (None, None))[0]
+
+    def _walk(
+        self, stop_before: datetime, real_time: bool, unusable: bool,
+    ) -> Iterator[tuple[datetime | None, dict | None]]:
         try:
             fd = os.open(self.path, os.O_RDONLY)
             try:
@@ -120,7 +143,7 @@ class AuditLog:
                 if not stat.S_ISREG(info.st_mode):
                     raise AuditError(f"audit log {self.path} is not a regular file")
                 offset = self.clock_offset_days if real_time else None
-                yield from _entries_backwards(fd, info.st_size, stop_before, offset)
+                yield from _entries_backwards(fd, info.st_size, stop_before, offset, unusable)
             finally:
                 os.close(fd)
         except AuditError:
@@ -133,8 +156,8 @@ _READ_BLOCK = 65536
 
 
 def _entries_backwards(
-    fd: int, size: int, stop_before: datetime, log_offset: int | None,
-) -> Iterator[tuple[datetime, dict]]:
+    fd: int, size: int, stop_before: datetime, log_offset: int | None, unusable: bool,
+) -> Iterator[tuple[datetime | None, dict | None]]:
     """Walk complete lines from the end of the file. The caller holds the shared lock.
 
     `log_offset` is None to read the lines' times as written, else the offset of a line that has none.
@@ -158,28 +181,26 @@ def _entries_backwards(
         for raw in reversed(lines):
             if not raw:
                 continue
-            parsed = _parsed_entry(raw)
-            if parsed is None:
+            obj = _decoded(raw)
+            at = None if obj is None else _usable_time(obj.get("at"))
+            if at is None:
+                if unusable:
+                    yield None, obj
                 continue
             if log_offset is not None:
-                parsed = _real_time(parsed[0], parsed[1], log_offset), parsed[1]
-            if parsed[0] < stop_before:
+                at = _real_time(at, obj, log_offset)
+            if at < stop_before:
                 return
-            yield parsed
+            yield at, obj
 
 
-def _parsed_entry(raw: bytes) -> tuple[datetime, dict] | None:
-    """The line's time and object, or None if it cannot count as a log entry."""
+def _decoded(raw: bytes) -> dict | None:
+    """The line's object, or None if it cannot count as a log entry: not JSON, or not an object."""
     try:
         obj = json.loads(raw.decode("ascii"))
     except (UnicodeDecodeError, json.JSONDecodeError, ValueError, RecursionError):
         return None
-    if not isinstance(obj, dict):
-        return None
-    at = _usable_time(obj.get("at"))
-    if at is None:
-        return None
-    return at, obj
+    return obj if isinstance(obj, dict) else None
 
 
 def _real_time(at: datetime, line: dict, log_offset: int) -> datetime:

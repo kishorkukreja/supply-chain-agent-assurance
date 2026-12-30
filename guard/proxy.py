@@ -40,6 +40,7 @@ from guard.guard import (
 from guard.holds import HoldQueue, same_name
 from guard.memory import MemoryRefused, saved_reply
 from guard.planning_data import load_planning_data
+from guard.read_record import check_tables
 from guard.reviews import add_table, read_reviews
 from guard.runner import Runner
 from guard.server_calls import checked_call
@@ -366,7 +367,7 @@ def create_stores(settings: ClientSettings) -> None:
     HoldQueue.create(settings.record_path)
     add_table(settings.record_path)
     AuditLog.create(settings.audit_path, clock_offset_days=settings.clock_offset_days)
-    print(f"created change record, hold queue and reviews table in {settings.record_path}")
+    print(f"created change record, hold queue, outside read record and reviews table in {settings.record_path}")
     print(f"created audit log {settings.audit_path}")
 
 
@@ -388,6 +389,13 @@ def open_context(settings: ClientSettings, data_dir: Path) -> GuardContext:
     except Exception as err:  # reads work without it; a safety stock change is blocked until it is usable
         print(f"guard proxy: the reviews record cannot be used, so every safety stock change will be blocked until it "
               f"is repaired or added: {shown(str(err) or type(err).__name__)}", file=sys.stderr)
+    try:
+        with Connection(settings.record_path) as conn:
+            check_tables(conn)
+    except Exception as err:  # data reads work without it; a change, an outside read and a note are blocked until it is usable
+        print(f"guard proxy: the record of outside reads and of the guard's clock cannot be used, so every safety stock "
+              f"change, outside document read and note call is blocked until it is added; data reads still work: "
+              f"{shown(str(err) or type(err).__name__)}", file=sys.stderr)
     return GuardContext(data, settings, record, client_clock(settings), audit, holds,
                         SupplierList(data_dir / "suppliers.csv"))
 

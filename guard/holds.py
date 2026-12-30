@@ -20,10 +20,12 @@ replaces its deadline with the time the approval runs out. A held safety stock c
 the change record (change_id), and the two are closed together, in one transaction.
 
 The contents of a hold are never changed after it is written; only its state, who decided, its deadline and its change
-row change. Every operation
-is one transaction, and the line for a state change is in the audit log before that transaction commits. If the
-transaction is rolled back, a `not_committed` line then says, for each hold it moved, that the move did not happen. The
-exception is done and raised: they are committed first and the outcome line follows, as for a safety stock change.
+row change. Every operation is one transaction, and the line for a state change is in the audit log before that
+transaction commits. If the transaction is rolled back, a `not_committed` line then says, for each hold it moved, that
+the move did not happen. A transaction that judges, approves or runs first checks the guard's clock
+(guard/read_record.py): a clock more than five minutes behind the latest time the guard has seen blocks it, so a hold is
+never expired, approved or run on a wrong time. The exception to the line first is done and raised: they are committed
+first and the outcome line follows, as for a safety stock change, and a clock that is behind does not stop them.
 The fingerprint finds an identical call. It is not tamper protection: whoever can write to the file can change both.
 Asking again finds the same hold, unless a safety stock change now has a reason for a person that the hold was made
 without: the guard then cancels every such old hold for the call, pending or approved, whatever stock level it was judged
@@ -43,6 +45,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Iterator, Literal
 
+from guard import read_record
 from guard.audit import AuditLog, entry
 from guard.change_record import (
     ChangeRecord, Clock, Connection, RecordError, change_status, close_change, read_time, transaction, utc,
@@ -172,6 +175,7 @@ class HoldQueue:
             for statement in SCHEMA:
                 conn.execute(statement)
             conn.execute("INSERT INTO meta VALUES (?, ?)", (VERSION_KEY, VERSION))
+            read_record.ensure_tables(conn)  # the outside reads and the clock row come with the queue
         return cls.open(path)
 
     @classmethod
@@ -215,13 +219,19 @@ class HoldQueue:
         return [_hold(dict(zip(COLUMNS, row))) for row in rows]
 
     @contextmanager
-    def locked(self, now: datetime | Clock, audit: AuditLog) -> Iterator["QueueTransaction"]:
+    def locked(self, now: datetime | Clock, audit: AuditLog, *, check_clock: bool = True) -> Iterator["QueueTransaction"]:
         """One write transaction on the queue. Approved holds past their deadline are expired first.
 
         `now` is a moment, or the clock to read it from once the write lock is held: a caller that decides by a deadline
-        passes the clock, so the time it waited for the lock counts. `queue.now` is the time that was used. Too-old
-        pending holds stay listed. An exception inside rolls everything back, expiries too. `queue.conn` is the
-        transaction's connection, so a change can be reserved and a hold claimed together.
+        passes the clock, so the time it waited for the lock counts. `queue.now` is the time that was used.
+
+        Before anything is expired or judged, the clock is checked (guard/read_record.py): a clock more than five
+        minutes behind the latest time the guard has seen, or behind the newest line of the audit log, raises
+        ClockError, and so does a missing or damaged read record. Only a view that changes nothing a person decides
+        (`list`, `show`) and the cleanup of a call that never started pass `check_clock=False`.
+
+        Too-old pending holds stay listed. An exception inside rolls everything back, expiries too. `queue.conn` is
+        the transaction's connection, so a change can be reserved and a hold claimed together.
         """
         queue = None
         try:
@@ -230,6 +240,8 @@ class HoldQueue:
                 if not isinstance(at, datetime) or at.utcoffset() is None:
                     raise ValueError("the hold queue needs a time zone aware datetime")
                 _check_version(conn, self.path)
+                if check_clock:
+                    read_record.check_clock(conn, at, audit)
                 queue = QueueTransaction(conn, at.astimezone(timezone.utc), audit)
                 queue.expire()
                 yield queue

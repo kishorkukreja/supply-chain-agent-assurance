@@ -4,8 +4,9 @@ It imports from guard.py and never the other way round. Order:
   0. with a `pin_check`: one transaction that finds the hold and checks it is the caller's and still approved, then
      leaves having written nothing; then the check, outside any transaction; then the clock is read again;
   1. one transaction, whose time is the clock read once its write lock is held, so the time spent waiting for the lock
-     counts against the deadline: expire old approved holds; the hold must be this agent's and approved; the call, the approver
-     and every guard check must still match what was approved; for a safety stock change the limits must still pass, the current
+     counts against the deadline: the clock must not be behind the latest time the guard has seen (guard/read_record.py),
+     or the hold stays approved and nothing runs; expire old approved holds; the hold must be this agent's and approved;
+     the call, the approver and every guard check must still match what was approved; for a safety stock change the limits must still pass, the current
      level must be the one the person saw and no new hold label may have appeared; then reserve the run in the change
      record, mark the hold running and write the run line;
   2. run the tool once, with the arguments stored in the hold;
@@ -371,8 +372,8 @@ def _copy_for_tool(hold: Hold) -> dict[str, Any]:
 
 def _never_started(error: BaseException, hold: Hold, context: GuardContext) -> None:
     """The guard failed before it could call the tool, so the claimed hold is cancelled, not left as running."""
-    try:
-        with context.holds.locked(context.clock, context.audit) as queue:
+    try:  # records what already happened, like finish: a clock that is behind does not stop it
+        with context.holds.locked(context.clock, context.audit, check_clock=False) as queue:
             queue.move(queue.get(hold.id), "cancelled",
                        f"hold #{hold.id} is cancelled: the tool was never started ({type(error).__name__})")
     except Exception as err:

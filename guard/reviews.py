@@ -17,7 +17,8 @@ safety stock change outside the open reviews of the agent's team waits for a per
 
 A review lasts at most MAX_HOURS. Rows are never deleted or changed except to close them, so a past moment can be asked
 about. Every operation is one transaction, and its audit line is written before the commit: if the line cannot be
-written, nothing is committed.
+written, nothing is committed. Opening and closing check the guard's clock first (guard/read_record.py): a clock more
+than five minutes behind the latest time the guard has seen opens and closes nothing until a person confirms it.
 """
 from __future__ import annotations
 
@@ -37,6 +38,7 @@ from guard.approvals import shown
 from guard.audit import AuditLog, entry
 from guard.change_record import ChangeRecord, Clock, Connection, RecordError, read_time, transaction, utc
 from guard.holds import same_name
+from guard.read_record import check_clock
 from guard.review_run import run_in_review
 from guard.settings import REPO_DIR, client_clock, load_settings
 
@@ -195,6 +197,7 @@ def open_review(
     stored = json.dumps([list(pair) for pair in pairs])
     with transaction(path) as conn:
         now = _locked_time(now)
+        check_clock(conn, now, audit)  # a clock that is behind the latest time the guard has seen opens nothing
         read_reviews(conn, client)  # a damaged table is refused before anything is added to it
         opened = conn.execute(
             "INSERT INTO reviews (client, team, pairs, opened_at, expires_at, opened_by) VALUES (?, ?, ?, ?, ?, ?)",
@@ -243,6 +246,7 @@ def close_review(
         raise ReviewError("closing a review needs a person's name")
     with transaction(path) as conn:
         now = _locked_time(now)
+        check_clock(conn, now, audit)
         found = [review for review in read_reviews(conn, client) if type(review_id) is int and review.id == review_id]
         if not found:
             raise ReviewError(f"there is no review #{review_id} for client {client!r}")

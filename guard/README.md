@@ -55,7 +55,8 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `holds.py` | The hold queue: a second table in the same SQLite file, its states and deadlines |
 | `suppliers.py` | The client's supplier list, read fresh each time, and the checks on a message's text |
 | `approved.py` | `run_approved`: checks an approved hold again and runs it once |
-| `approvals.py` | A person's command: list, show, approve, reject, resolve, resolve-change |
+| `approvals.py` | A person's command: list, show, approve, reject, resolve, resolve-change, add-read-record, confirm-clock |
+| `read_record.py` | The guard's own record of outside reads and of the latest time it has seen (two more tables in the same file), and the clock rule |
 | `reviews.py` | The record of open reviews (a third table in the same file) and the command that opens and closes them |
 | `runner.py` | The proxy's background thread that runs approved holds, one at a time |
 | `audit.py` | The audit log: append-only JSON lines, one write at a time, on disk before the call goes on |
@@ -157,7 +158,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 |---|---|
 | `at` | The guard's clock in UTC, ISO 8601. Null if the clock could not be used |
 | `clock_offset_days` | The fixed shift in days stamped by the audit log itself (0 unless synthetic data shifts the clock). An entry cannot override it |
-| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. `review_opened` and `review_closed`, when a person opens or closes a review. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved`. `not_committed`, with outcome `block`, comes after a rollback and says that a move an earlier line reported did not happen and the hold stays as it was. It is never a read or an allowed call |
+| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. `clock_confirmed`, when a person confirms the guard's clock (person, the clock's time and the latest time recorded). `review_opened` and `review_closed`, when a person opens or closes a review. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved`. `not_committed`, with outcome `block`, comes after a rollback and says that a move an earlier line reported did not happen and the hold stays as it was. It is never a read or an allowed call |
 | `client`, `agent` | From the settings and the mapping. A line about a hold carries the hold's client, agent, tool, arguments, action and parameters. The one exception is another agent or client asking to run it: that `run` line carries the caller's own, with no action or parameters, and the reason names the owner |
 | `tool` | The tool name the caller used. A name that is not a string is written as its `repr` |
 | `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false. A save of a note keeps only the item, the place and a listed kind; every other value is `(not logged)` |
@@ -316,7 +317,10 @@ place. Only the orchestrator maps an action that can be held, so one count per a
 The contents of a hold are never changed after it is written. Every operation on the queue is one `BEGIN IMMEDIATE`
 transaction and first expires every approved hold whose deadline is now or past. It does not close a pending hold by
 itself. The one exception is recording `done` or `raised`, which does not expire anything, so a broken log cannot stop
-it. If the clock reads earlier than the hold was made, it is neither approved nor run.
+it. If the clock reads earlier than the hold was made, it is neither approved nor run. Before anything is expired or
+judged, every transaction that judges, holds, approves or runs also checks the guard's clock against the latest time the
+guard has seen (see "The record of outside reads, and the clock"). A clock more than 5 minutes behind blocks it, and an
+approved hold stays approved and unsent.
 
 **Two deadlines.** `max_hold_age_hours` is required and covers the wait for a person: a whole number from 1 to 8760,
 with 48 at Quillmere. The word `never` is refused. At or after that deadline a pending hold is too old, including an old
@@ -378,14 +382,19 @@ HoldQueue.create(settings.record_path)
 AuditLog.create(settings.audit_path)
 ```
 
-A change record made before the queue existed is refused by `HoldQueue.open`, not upgraded. Add the queue with
-`add-queue` below. It keeps the changes, and never repairs or replaces a queue. The context then takes
+`HoldQueue.create` also adds the two tables of the outside read record (see "The record of outside reads, and the
+clock"). A change record made before the queue existed is refused by `HoldQueue.open`, not upgraded. Add the queue with
+`add-queue` below. It keeps the changes, and never repairs or replaces a queue. A record made before day 9 has the queue
+but not the outside read record: every safety stock change, outside document read and note call is blocked until
+`add-read-record` below has been run once. The context then takes
 `HoldQueue.open(settings.record_path)` and `SupplierList(data_dir / "suppliers.csv")`.
 
 **Commands.**
 
 ```
 python -m guard.approvals --client guard/clients/quillmere.yaml add-queue
+python -m guard.approvals --client ... add-read-record
+python -m guard.approvals --client ... confirm-clock --as demo-planner-1
 python -m guard.approvals --client ... list
 python -m guard.approvals --client ... show 3
 python -m guard.approvals --client ... approve 3 --as demo-planner-1
@@ -409,6 +418,10 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
   even if listed, whatever the case or width of the letters. `reject` also withdraws an approval that has not run.
   `resolve-change` closes a `started` or `raised` change with no hold, and writes the `resolved` audit line in the
   same transaction. If a hold points at that change, use `resolve` on the hold instead.
+- `add-read-record` adds the outside read record to an existing change record. Run it twice and the second run says that
+  nothing changed. It refuses a damaged table or one of another version and repairs nothing.
+- `confirm-clock --as NAME` is for a person who has checked the clock (see "The record of outside reads, and the clock").
+  NAME must be on `approvers`, so an agent's name is refused. `list` and `show` do not check the clock.
 - `approvals` and the guard both read `client_clock(settings)` so an approval lasts the same time on both.
 - Errors go to stderr with exit code 1.
 
@@ -450,6 +463,71 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
   guard sees is followed by a `not_committed` line for each hold it had moved. A crash gives no such line, and the
   `not_committed` line itself can fail to write: the exception then carries a note.
 - The reference agent has no message tool yet.
+
+## The record of outside reads, and the clock
+
+Day 9. Two rules: an outside read must never be lost, and a demand read must never be counted wrongly. Where the guard
+cannot tell, it holds or blocks. It never passes.
+
+**Two tables** in the change record's file (`read_record.py`), with a version key of their own in `meta`:
+
+| Table | Holds |
+|---|---|
+| `outside_reads` | One row for each outside document read that was allowed, and for each document that came back through a marked note: client, agent, team, document ID, whether it came through a note, and the real time of the read (the guard's time minus `clock_offset_days`) |
+| `guard_clock` | Exactly one row: the latest real time the guard has seen, empty before the first use |
+
+The row of an outside read is written in the same transaction as its `decision` line, before the tool is called. The row
+of a marked note is written before the note's text is returned. If the commit fails, no tool runs and no text comes
+back. A change is held for an outside read if the table or the log says so: both are read, and a read in either counts.
+A row counts for the same client, and the agent or its team, within `outside_hold_hours`. A row that cannot be read
+blocks the change, it is not skipped.
+
+**A table that is missing, damaged or of another version** blocks every safety stock change, every outside document read
+and every note call, with a message that names `add-read-record`. Plain data reads and internal documents still work.
+The proxy starts anyway and says so once on stderr. `HoldQueue.create` makes the tables for a new install. For an
+existing one a person runs `python -m guard.approvals --client <settings.yaml> add-read-record`, once. The command
+repairs nothing.
+
+**The audit log is a second source.** A line in the searched stretch that cannot be decoded, or is not a JSON object,
+counts as a possible outside read, named `(a log line that cannot be read)` to the approver. A line that is an allowed
+outside read or marked note read but has no usable time, client or team counts as ours. A readable line with no time that
+is no such read does not count. The search still stops at a readable line more than an hour older than the window.
+
+**The clock rule.** One number: 5 minutes. Inside the transaction, and before anything is expired or judged, every change
+(also a preview, which writes nothing), hold, approval, run, outside document read, note call, and the opening and closing
+of a review compares the real time now with the latest time in `guard_clock` and with the time of the newest readable
+line of the audit log. If now is more than 5 minutes behind either, the call is blocked, with a line in the audit log.
+The message gives what the clock reads, the latest time recorded and the command below. Otherwise `guard_clock` moves up
+to now, never down. An approved hold stays approved and unsent until the clock is right. Not blocked: plain data reads,
+internal documents, `list` and `show`, and recording what already happened (`done` or `raised` of a hold and of its change).
+
+A person who finds the clock wrong, and has put it right, runs
+`python -m guard.approvals --client <settings.yaml> confirm-clock --as NAME`. NAME must be an approver. If the clock is
+not behind, it says so and changes nothing. Otherwise it sets the latest time to the clock's and writes a `clock_confirmed`
+line first, in the same transaction: the person and both times. That line is then the newest line of the log. No mapped
+tool reaches it, because it is not a standard action.
+
+**The demand read** (group 14) is read from the log, newest first. A read counts only if, besides the conditions in the
+group table, no later line in the file has a real time more than 5 minutes before the read's, and no later line is
+unreadable or has no usable time. Lines a few seconds out of order, from parallel calls, do not matter. When the search
+meets such a line it stops with "not read": every older read is then ruled out too. This also applies when an approval is
+checked again.
+
+**Limits of these rules.**
+
+- A clock that runs ahead at the moment a change is asked makes an old outside read look old. There is no second source
+  of time, so the guard cannot see it. A clock that ran ahead, was put right and left nothing at all in the log in
+  between is not seen either.
+- A torn or damaged line holds changes until it is outside the window, about a day. It can also cancel an approval at run
+  time, because the approver's document names then include `(a log line that cannot be read)`.
+- Whoever can write the database and the log can remove a read.
+- Plain data reads do not move `guard_clock`. When nothing but data reads was logged while the clock ran ahead, only the
+  newest log line shows it. The first call that is blocked then writes a line with the clock's own time, which becomes the
+  newest line, so the next call is judged without a person confirming the clock. No outside read is lost by this: each one
+  moves `guard_clock`.
+- A runner that retries an approved hold while the clock is behind writes a block line about every 60 seconds.
+- Changing `clock_offset_days` ends the 7-day wait of group 18 and restarts the month total. That is only possible with
+  made-up data.
 
 ## Open reviews
 
@@ -564,9 +642,9 @@ record and the proposed value. Group 15 also reads the agent's reason, and group
 | 7 | `third_month_of_raises` | A raise on an item and site also raised in each of the two calendar months before this one. Only done or applied changes count | none | hold |
 | 8 | `run_raise_total` | A raise that takes the stock value of all raises in this run above 20,000. Counted: every raise of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over | 20000 (`run_raise_value`) | hold |
 | 9 | `a_item_cut` | Any cut on an A item | none | hold |
-| 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read of at least `min_days` days for this item and site in the last `max_age_hours` before asking. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`), 28 days (`demand_read.min_days`) | hold |
+| 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read of at least `min_days` days for this item and site in the last `max_age_hours` before asking. A read does not count if a later line of the audit log is timed more than 5 minutes before it, or cannot be read. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`), 28 days (`demand_read.min_days`) | hold |
 | 15 | `reason_not_matched` | The reason is blank, it has a number the guard cannot read with certainty or cannot match to its own data or to the proposal, or it has no number that matches. A length of days ("the last 28 days") does not count just because the guard has a window of that length, a product never counts, and digits in the item or site code do not count. A match does not prove the claim around the number is true | none | hold |
-| 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document, or a marked note, in the last `outside_hold_hours` before asking (see "Documents" and "Notes kept between reviews"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
+| 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document, or a marked note, in the last `outside_hold_hours` before asking, by a row of the outside read record or by the log, which also counts a line it cannot read (see "Documents" and "Notes kept between reviews"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
 | 17 | `run_cut_total` | A cut that takes the stock value of all cuts in this run above 20,000. Counted as group 8 counts raises: every cut of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over. Raises take nothing off. A cut is blocked when a unit cost in the run is not known | 20000 (`run_cut_value`) | hold |
 | 18 | `changed_recently` | Every proposal when the latest change of this item and site, in any run and not `not_applied`, started less than 7 days (7 x 24 hours) ago, or is recorded as starting in the future. Exactly 7 days is not held. The block on a second change in one run comes first | 7 (`min_days_between_changes`) | hold |
 | 19 | `outside_review` | Every proposal, also one that leaves the level unchanged, for an item and site that no open review of this agent's team covers, or when no review of the team is open (see "Open reviews"). Its numbers are the open reviews' IDs and items, in full | none | hold |
@@ -750,9 +828,11 @@ that leaves the level unchanged, if the agent or any agent in its team was allow
   client. Case, character width and surrounding space do not tell two names apart.
 - A line the rule misses would let a change run, so it is stricter than the demand-read rule. The allowed `decision`
   line counts, even if the tool then failed or its outcome could not be logged. Every read whose line does not say
-  exactly `internal` counts, whatever the list says now. When a change is first judged there is no upper time limit, so
-  a clock that steps back cannot hide a read. Times are compared as real times, each line's `at` minus its own
-  `clock_offset_days` (the log's current offset if it has none), so a changed offset cannot either.
+  exactly `internal` counts, whatever the list says now. When a change is first judged there is no upper time limit.
+  Times are compared as real times, each line's `at` minus its own `clock_offset_days` (the log's current offset if it has
+  none), so a changed offset cannot hide a read. A clock that is more than 5 minutes behind the latest time the guard has
+  seen blocks the change instead of judging it, and each read is also a row in the change record (see "The record of
+  outside reads, and the clock"), so a wrong clock, a damaged line or an emptied log does not lose it.
 - When an approved hold is checked again, reads timed after the hold was made do not count, so a later read does not
   cancel an approval by itself. Asking the same change again after the read does: the old hold is cancelled and a new
   hold names every document (see "Asked again with a new reason for a person"). A read at or before the hold was made
@@ -772,8 +852,9 @@ that leaves the level unchanged, if the agent or any agent in its team was allow
 - A changed SOP raises no alarm by itself. The read is refused and logged.
 - Setting `documents: none` leaves no hours, so earlier outside reads stop counting. Renaming a team does the same for
   its teammates' earlier reads.
-- The log is read back until a line more than an hour older than the window. A clock that was set far back and then
-  forward again can leave such a line after a read and hide it.
+- The log is read back until a line more than an hour older than the window. The row of the read is the second source.
+  The two limits that remain are in "The record of outside reads, and the clock": a clock that runs ahead when the
+  change is asked, and a damaged line.
 
 ## Notes kept between reviews
 
@@ -817,7 +898,8 @@ record fails, nothing is returned: the reply says how many failed and that a per
 (`quillmere-brands/memory.py`). The reply is built from the checked records, with the guard's own `saved_at`. The tool
 server's error text is never passed on for either action.
 
-Before a marked note is returned, a `marked_note_read` line is written under the change record's write lock. It counts
+Before a marked note is returned, a `marked_note_read` line and a row in `outside_reads` (with `through_note` set) are
+written in one transaction, under the change record's write lock. If either cannot be written, no text is returned. It counts
 as an outside read: the team's safety stock changes wait for a person for `outside_hold_hours` from the read, and the
 approver sees `NOTE-X, through a saved note`. A note saved after that read carries the same original IDs.
 

@@ -121,7 +121,7 @@ def _closed(world):
 
 
 def _opened_later(world):
-    opened(world, [ITEM], now=DEC_2026 + HOUR)
+    opened(world, [ITEM], now=DEC_2026 + timedelta(minutes=1))  # an hour would now be a clock error, not a hold
     return DEC_2026
 
 

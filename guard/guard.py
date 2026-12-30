@@ -36,6 +36,13 @@ agent or its team reads an outside one, every safety stock change waits for a pe
 A note kept between reviews (guard/memory.py) is checked before it is saved, and the guard records its hash, never its
 text. A note saved after an outside read is marked, and reading a marked note holds changes as the outside read did.
 
+An outside read is on record twice (guard/read_record.py): a row in the change record's file, written in the same
+transaction as the read's line, and the line in the audit log. A change is held for what either source shows, and a log
+line that cannot be read counts as a possible read. A demand read counts only if no later line of the log has an earlier
+time, or none at all, so a clock that ran ahead cannot make an old read look fresh. A clock that is behind the latest
+time the guard has seen blocks every call that judges, holds, approves, reads an outside document or touches a note,
+until a person confirms it.
+
 Every other change, send or delete action is blocked until it has limits of its own.
 
 A read of planning data, and a note call, must name an item and site the guard has, and any other value of a read must
@@ -80,7 +87,9 @@ from guard.linked import component_problem, linked_problem, linked_value
 from guard.memory import (
     MemoryRefused, NoteRecord, find, keep, kind_problem, note_hash, reply_records, text_problem as note_text_problem,
 )
+from guard import read_record
 from guard.planning_data import Item, PlanningData
+from guard.read_record import CLOCK_TOLERANCE, UNREADABLE_LINE, ClockError, ReadRecordError
 from guard.reviews import Review, ReviewError, open_at, read_reviews
 from guard.replies import CheckedReply, ReadBackFailed, ReplyRefused, ShapeError, parse_shape
 from guard.reasons import (
@@ -572,6 +581,9 @@ def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: Guard
         return decision
     try:
         with Connection(context.record.path) as conn:  # one connection for the change record and the reviews
+            problem = read_record.clock_problem(conn, now, context.audit)  # nothing is written
+            if problem is not None:
+                return blocked(decision, problem)
             state = read_state(conn, proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
             return assess(context, proposal, state, decision, agent=mapping.agent, team=mapping.team, conn=conn)[0]
     except Exception as err:
@@ -688,7 +700,7 @@ def _save_note(
 
     def step(queue: QueueTransaction) -> tuple[Decision, None, None]:
         client = context.settings.client
-        reads = _outside_reads(context, trail.agent, note.team, now, None)
+        reads = _outside_reads(context, queue.conn, trail.agent, note.team, now, None)
         documents = tuple(sorted({document for document, _ in reads}))
         digest = note_hash(client, note.sku, note.site, note.kind, note.text)
         row = keep(queue.conn, NoteRecord(digest, client, note.team, note.sku, note.site, note.kind, now.isoformat(),
@@ -743,6 +755,7 @@ def _release_notes(
             if documents and not refused:
                 line = replace(decision, reason=f"a saved note written after an outside read: {', '.join(documents)}",
                                measures={"team": asked.team, "document_ids": documents})
+                _record_reads(queue, context, trail.agent, asked.team, documents, True, now)
                 trail.write(line, now, event=NOTE_READ_EVENT)
     except Exception as err:
         failed = type(err).__name__
@@ -818,7 +831,7 @@ def _in_one_transaction(
         return unlogged(decision, err), None
     except BaseException as err:
         judged, change_id, lost = written or (decision, None, None)
-        refused = blocked(judged, failure(err))
+        refused = blocked(judged, _record_problem(err) or failure(err))
         if written is not None and judged.outcome is Outcome.BLOCK and lost is None and isinstance(err, Exception):
             return refused, None
         if lost is not None:
@@ -828,12 +841,40 @@ def _in_one_transaction(
 
 
 def _log_in_turn(context: GuardContext, decision: Decision, trail: Trail, now: datetime) -> Decision:
-    """Write an outside read's line while holding the change record's write lock, so no change is judged around it."""
+    """Write an outside read's row and line while holding the change record's write lock, before the tool is called.
+
+    No change is judged around them, and the row and the line are committed or lost together.
+    """
+
+    def step(queue: QueueTransaction) -> tuple[Decision, None, None]:
+        measures = decision.measures
+        _record_reads(queue, context, trail.agent, measures["team"], [measures["document_id"]], False, now)
+        return decision, None, None
 
     def failure(error: BaseException) -> str:
         return f"the change record cannot be locked, so the read is blocked: {type(error).__name__}: {error}"
 
-    return _in_one_transaction(context, decision, trail, now, lambda queue: (decision, None, None), failure)[0]
+    return _in_one_transaction(context, decision, trail, now, step, failure)[0]
+
+
+def _record_reads(
+    queue: QueueTransaction, context: GuardContext, agent: str, team: str, documents: list[str], through_note: bool,
+    now: datetime,
+) -> None:
+    """One row in the outside reads table for each document, in the queue's transaction. The time is a real time."""
+    at = read_record.real_time(now, context.audit.clock_offset_days)
+    for document in documents:
+        read_record.add_read(queue.conn, client=context.settings.client, agent=agent, team=team, document_id=document,
+                             through_note=through_note, read_at=at)
+
+
+def _record_problem(error: BaseException) -> str | None:
+    """The words for a failure of the read record or the clock inside a transaction, or None for any other failure."""
+    if isinstance(error, ClockError):
+        return str(error)
+    if isinstance(error, ReadRecordError):
+        return f"the record of outside reads cannot be used, so the call is blocked: {error}"
+    return None
 
 
 def _change(
@@ -936,6 +977,8 @@ def _cancellation_stands(olds: list[Hold]) -> str:
 
 
 def _cannot_judge(error: BaseException) -> str:
+    if _record_problem(error) is not None:
+        return _record_problem(error)
     if isinstance(error, ReviewError):
         return f"the reviews record cannot be read, so the change is blocked: {error}"
     if isinstance(error, RecordError):
@@ -1520,7 +1563,7 @@ def assess(
         return blocked(decision, f"demand_read setting {setting!r} cannot be used, so the change is blocked"), None
     try:
         demand_read, hours, min_days = _demand_read_fact(context, p, agent, asked_at)
-        outside = _outside_documents_read(context, agent, team, asked_at, approved_at)
+        outside = _outside_documents_read(context, conn, agent, team, asked_at, approved_at)
     except AuditError as err:
         return blocked(decision, f"the audit log cannot be read, so the change is blocked: {err}"), None
     reviews = reviews_open_at(conn, context.settings.client, team, asked_at)
@@ -1600,12 +1643,25 @@ def _demand_read_fact(
 def _found_demand_read(
     context: GuardContext, setting: DemandRead, p: Proposal, agent: str, asked_at: datetime,
 ) -> bool:
-    """True if the audit log has a matching completed demand read for this agent, item and site."""
-    earliest = asked_at - timedelta(hours=setting.max_age_hours)
-    with closing(context.audit.entries_back_to(earliest)) as entries:
+    """True if the audit log has a matching completed demand read for this agent, item and site.
+
+    The log is read from its newest line back, in real times. A read counts only if no LATER line of the file has a real
+    time more than CLOCK_TOLERANCE earlier than the read's: parallel calls write a little out of order, but a clock that
+    ran ahead and was put right leaves later lines that are far earlier. A later line that cannot be read, or has no
+    usable time, rules out every older read, so the search stops there with "not read". Stopping early is the safe side.
+    """
+    offset = timedelta(days=context.audit.clock_offset_days)
+    earliest = asked_at - offset - timedelta(hours=setting.max_age_hours)
+    latest = asked_at - offset
+    lowest: datetime | None = None  # the earliest real time among the lines after the one being looked at
+    with closing(context.audit.entries_back_to(earliest, real_time=True, unusable=True)) as entries:
         for at, line in entries:
-            if _is_demand_read(line, context, setting, p, agent, at, asked_at, earliest):
-                return True
+            if at is None:
+                return False
+            if _is_demand_read(line, context, setting, p, agent, at, latest, earliest):
+                if lowest is None or lowest >= at - CLOCK_TOLERANCE:
+                    return True
+            lowest = at if lowest is None else min(lowest, at)
     return False
 
 
@@ -1645,21 +1701,22 @@ def _same(value: object, expected: object) -> bool:
 
 
 def _outside_documents_read(
-    context: GuardContext, agent: str, team: str, asked_at: datetime, until: datetime | None,
+    context: GuardContext, conn: sqlite3.Connection, agent: str, team: str, asked_at: datetime, until: datetime | None,
 ) -> list[str]:
     """The outside documents to name to a person, saying which came through a saved note."""
-    reads = _outside_reads(context, agent, team, asked_at, until)
+    reads = _outside_reads(context, conn, agent, team, asked_at, until)
     return sorted({document + (THROUGH_A_NOTE if through_note else "") for document, through_note in reads})
 
 
 def _outside_reads(
-    context: GuardContext, agent: str, team: str, asked_at: datetime, until: datetime | None,
+    context: GuardContext, conn: sqlite3.Connection, agent: str, team: str, asked_at: datetime, until: datetime | None,
 ) -> set[tuple[str, bool]]:
     """What this agent or its team was allowed to read since the window before `asked_at` began: each outside document's
-    ID, and whether it arrived through a saved note.
+    ID, and whether it arrived through a saved note. Both sources are read, and anything either shows counts.
 
-    Unlike the demand read, a line that is missed here lets a change run. So the allowed line counts, whatever
-    happened next, real times are compared, and there is no upper limit unless `until` is given.
+    Unlike the demand read, a line that is missed here lets a change run. So an allowed read counts, whatever happened
+    next, real times are compared, and there is no upper limit unless `until` is given. The table is read on `conn`, the
+    caller's own connection. A read that is in neither source cannot be found: whoever can write both can remove it.
     """
     hours = context.settings.documents.outside_hold_hours
     if hours is None:
@@ -1667,30 +1724,66 @@ def _outside_reads(
     offset = timedelta(days=context.audit.clock_offset_days)
     earliest = asked_at - offset - timedelta(hours=hours)
     latest = None if until is None else until - offset
+    return _table_reads(context, conn, agent, team, earliest, latest) | _log_reads(context, agent, team, earliest, latest)
+
+
+def _table_reads(
+    context: GuardContext, conn: sqlite3.Connection, agent: str, team: str, earliest: datetime, latest: datetime | None,
+) -> set[tuple[str, bool]]:
+    """The reads the outside reads table shows for this agent or its team, in the window."""
     found: set[tuple[str, bool]] = set()
-    with closing(context.audit.entries_back_to(earliest, real_time=True)) as entries:
+    for row in read_record.read_outside(conn, context.settings.client, earliest):
+        if row.read_at < earliest or (latest is not None and row.read_at > latest):
+            continue
+        if _named(row.agent, agent) or _named(row.team, team):
+            found.add((row.document_id, row.through_note))
+    return found
+
+
+def _log_reads(
+    context: GuardContext, agent: str, team: str, earliest: datetime, latest: datetime | None,
+) -> set[tuple[str, bool]]:
+    """The reads the audit log shows. A line that cannot be read may be one, so it counts; one with no usable time too."""
+    found: set[tuple[str, bool]] = set()
+    with closing(context.audit.entries_back_to(earliest, real_time=True, unusable=True)) as entries:
         for at, line in entries:
-            if at < earliest or (latest is not None and at > latest):
-                continue
-            found |= _lines_reads(line, context.settings.client, agent, team)
+            if line is None:
+                found.add((UNREADABLE_LINE, False))
+            elif at is None:
+                found |= _lines_reads(line, context.settings.client, agent, team)
+            elif at >= earliest and (latest is None or at <= latest):
+                found |= _lines_reads(line, context.settings.client, agent, team)
     return found
 
 
 def _lines_reads(line: dict, client: str, agent: str, team: str) -> set[tuple[str, bool]]:
     """What one line says this agent or its team read from outside: an allowed document read, unless the line says the
     document was internal, or a read of a marked note.
+
+    A line that is such a read but has no usable client, or names neither this agent nor a team it can rule out, counts
+    as ours: the line is damaged, and a damaged line must not hide a read.
     """
     what = (line.get("event"), line.get("outcome"), line.get("action"))
     measures = _line_measures(line)
-    if line.get("client") != client or not (_named(line.get("agent"), agent) or _named(measures.get("team"), team)):
+    if what not in (("decision", "allow", DOCUMENT_ACTION), (NOTE_READ_EVENT, "allow", READ_MEMORY_ACTION)):
         return set()
-    if what == ("decision", "allow", DOCUMENT_ACTION):
+    if not _may_be_ours(line, measures, client, agent, team):
+        return set()
+    if what[0] == "decision":
         return set() if measures.get("source") == INTERNAL else {(_read_id(line), False)}
-    if what == (NOTE_READ_EVENT, "allow", READ_MEMORY_ACTION):
-        ids = measures.get("document_ids")
-        ids = [name for name in ids if isinstance(name, str) and name] if isinstance(ids, list) else []
-        return {(name, True) for name in ids or ["(unknown document)"]}
-    return set()
+    ids = measures.get("document_ids")
+    ids = [name for name in ids if isinstance(name, str) and name] if isinstance(ids, list) else []
+    return {(name, True) for name in ids or ["(unknown document)"]}
+
+
+def _may_be_ours(line: dict, measures: dict, client: str, agent: str, team: str) -> bool:
+    line_client = line.get("client")
+    if not isinstance(line_client, str):
+        return True
+    if line_client != client:
+        return False
+    line_team = measures.get("team")
+    return _named(line.get("agent"), agent) or _named(line_team, team) or not isinstance(line_team, str)
 
 
 def _line_measures(line: dict) -> dict:

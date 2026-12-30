@@ -18,6 +18,7 @@ from guard.guard import NOTE_READ_EVENT, _lines_reads
 from guard.holds import HoldQueue
 from guard.memory import NoteRecord, keep
 from guard.proxy import create_stores
+from guard.read_record import ClockError
 from guard.reviews import (
     COLUMNS, MAX_HOURS, SCHEMA, ReviewError, add_table, close_review, main, open_at, open_review, parse_review,
     read_reviews, read_roster,
@@ -334,9 +335,16 @@ def test_closing_an_unknown_review_is_refused(world, review_id):
 def test_a_clock_that_ran_back_cannot_close_a_review_into_an_unreadable_row(world):
     opened(world)
     with pytest.raises(ReviewError, match="earlier than"):
-        closed(world, 1, now=DEC_2026 - HOUR)
+        closed(world, 1, now=DEC_2026 - timedelta(minutes=1))
     assert rows(world)[0][7:] == (None, None)
     reviews_of(world)
+
+
+def test_a_clock_more_than_five_minutes_back_cannot_close_a_review_either(world):
+    opened(world)
+    with pytest.raises(ClockError, match="clock"):
+        closed(world, 1, now=DEC_2026 - HOUR)
+    assert rows(world)[0][7:] == (None, None)
 
 
 def test_another_clients_review_cannot_be_closed(world):
