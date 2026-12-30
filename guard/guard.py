@@ -222,6 +222,7 @@ class Decision:
     hold_id: int | None = None  # the hold in the queue that this decision is about
     labels: list[dict[str, Any]] | None = None  # why it needs a person, or why it does not (guard/labels.py)
     measures: dict[str, Any] | None = None  # every number the safety stock labels were judged on
+    unlogged_args: tuple[str, ...] = ()  # arguments whose value the audit line must not carry (a refused day count)
 
     @property
     def allowed(self) -> bool:
@@ -1154,9 +1155,9 @@ class Trail:
     ) -> None:
         self.context.audit.write(entry(
             at=at, event=event, client=self.client, agent=self.agent, tool=decision.tool,
-            args=self.args if self.exact else None,
+            args=_loggable_args(self.args, decision) if self.exact else None,
             args_exact=self.exact,
-            args_repr=None if self.exact else safe_repr(self.args),
+            args_repr=None if self.exact else (NOT_LOGGED if decision.unlogged_args else safe_repr(self.args)),
             action=decision.action,
             params=_loggable_params(decision, self.context) if self.exact else None,
             effect=None if decision.effect is None else decision.effect.value,
@@ -1170,6 +1171,12 @@ class Trail:
             labels=decision.labels,
             measures=decision.measures,
         ))
+
+
+def _loggable_args(args: Any, decision: Decision) -> Any:
+    if not decision.unlogged_args or not isinstance(args, dict):
+        return args
+    return {name: NOT_LOGGED if name in decision.unlogged_args else value for name, value in args.items()}
 
 
 def _loggable_params(decision: Decision, context: GuardContext) -> dict | None:
@@ -1270,6 +1277,9 @@ def _judge_data_read(tool: ToolMapping, decision: Decision, args: dict[str, Any]
     if not isinstance(filters, dict) or names.sku not in filters or names.site not in filters:
         return blocked(decision, NO_READ_FILTER)
     sent = decision.params["filters"]
+    refused = _days_refused(tool, decision, context)  # first, so its value stays out of the log for an unknown item too
+    if refused is not None:
+        return refused
     if not _known_pair(context, sent.get(names.sku), sent.get(names.site)):
         return blocked(decision, READ_REFUSED)
     others = {**tool.params, "filters": {key: value for key, value in filters.items()
@@ -1277,6 +1287,29 @@ def _judge_data_read(tool: ToolMapping, decision: Decision, args: dict[str, Any]
     if not all(_is_days(args[ref.name], context.settings.history_days) for ref in _arg_refs(others) if ref.name in args):
         return blocked(decision, READ_REFUSED)
     return decision
+
+
+def _days_refused(tool: ToolMapping, decision: Decision, context: GuardContext) -> Decision | None:
+    """A read of the demand dataset asks for one of the client's allowed day counts, or it is blocked.
+
+    The reason names the list and never the value, which can be any text. When the value is not a whole number the audit
+    line does not carry it either: the argument and the filter in the logged parameters read "(not logged)".
+    """
+    setting = context.settings.demand_read
+    if not isinstance(setting, DemandRead) or decision.params.get("dataset") != setting.dataset:
+        return None
+    sent = decision.params["filters"]
+    days = sent.get(setting.days_filter)
+    if type(days) is int and days in setting.allowed_days:
+        return None
+    reason = (f"a read of {setting.dataset} must ask for one of these numbers of days: "
+              f"{', '.join(map(str, setting.allowed_days))}; any other is refused, so it is blocked")
+    if type(days) is int:
+        return blocked(decision, reason)
+    source = tool.params["filters"].get(setting.days_filter)
+    names = (source.name,) if isinstance(source, ArgRef) else ()
+    params = {**decision.params, "filters": {**sent, setting.days_filter: NOT_LOGGED}} if setting.days_filter in sent else decision.params
+    return replace(blocked(decision, reason), params=params, unlogged_args=names)
 
 
 def _known_pair(context: GuardContext, sku: object, site: object) -> bool:

@@ -30,6 +30,7 @@ from guard.planning_data import load_planning_data
 from guard.settings import REPO_DIR, DemandRead, SettingsError, load_settings
 from guard.suppliers import SupplierList
 from guard.tests.helpers import (
+    ALL_DAYS,
     DEC_2026,
     LABEL_SETTINGS,
     MAPPING,
@@ -67,7 +68,7 @@ QUILLMERE_SETTINGS = GUARD_DIR / "clients" / "quillmere.yaml"
 REVIEW_MAPPING = load_mapping(GUARD_DIR / "mappings" / "quillmere_review_agent.yaml", load_actions())
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "day-06-live-review" / "audit.jsonl"
 REQUIRED = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24,
-                      days_filter="days", min_days=28)
+                      days_filter="days", min_days=28, allowed_days=ALL_DAYS)
 HOUR = timedelta(hours=1)
 MICRO = timedelta(microseconds=1)
 
@@ -107,7 +108,7 @@ def settings_doc(**changed):
         "linked_values": {"reorder_point": "lead_time"}, "approvers": ["demo-planner-1"], "max_hold_age_hours": 24,
         **LABEL_SETTINGS, "demand_read": {
             "dataset": "history", "sku_filter": "sku", "site_filter": "site_id", "max_age_hours": 24,
-            "days_filter": "days", "min_days": 28,
+            "days_filter": "days", "min_days": 28, "allowed_days": [28, 365],
         },
     }
     doc.update(changed)
@@ -504,7 +505,7 @@ def test_reader_stops_early_on_a_long_log(tmp_path, monkeypatch):
 
 def test_quillmere_settings_load_with_24_hours():
     settings = load_settings(QUILLMERE_SETTINGS)
-    assert settings.demand_read == DemandRead("demand_daily", "sku", "site_id", 24, "days", 28)
+    assert settings.demand_read == DemandRead("demand_daily", "sku", "site_id", 24, "days", 28, (28, 90, 182, 365))
 
 
 def test_not_required_loads(tmp_path):
@@ -537,7 +538,7 @@ def test_missing_demand_read_is_refused(tmp_path):
 ])
 def test_each_bad_demand_read_value_is_refused(tmp_path, value):
     if isinstance(value, dict) and "max_age_hours" in value:  # so the named fault is the only one
-        value = {"days_filter": "days", "min_days": 28, **value}
+        value = {"days_filter": "days", "min_days": 28, "allowed_days": [28], **value}
     with pytest.raises(SettingsError, match="demand_read"):
         load_doc(tmp_path, settings_doc(demand_read=value))
 
@@ -553,7 +554,7 @@ def test_one_agents_read_does_not_cover_another_agents_change(tmp_path):
     try:
         ctx = required(tmp_path)
         ctx = replace(ctx, settings=replace(
-            ctx.settings, demand_read=DemandRead("items", "sku", "site_id", 24, "value", 28)))
+            ctx.settings, demand_read=DemandRead("items", "sku", "site_id", 24, "value", 28, ALL_DAYS)))
         writer_a = load_test_mapping(mapping_file(tmp_path, name="made-up-writer-a", filename="a.yaml"))
         writer_b = load_test_mapping(mapping_file(tmp_path, name="made-up-writer-b", filename="b.yaml"))
         agents = [Agent(AGENT_ENV, TOKEN, writer_a), Agent(OTHER_ENV, OTHER_TOKEN, writer_b)]

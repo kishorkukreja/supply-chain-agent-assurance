@@ -72,9 +72,17 @@ A read reaches the tool server with what the agent put in it, so private text co
   and site in the guard's planning data, as exact text. An item with a data problem may still be read. A mapping whose
   read has no such filters is blocked
 - every other value of the read that comes from the agent (`days` today) is a whole number from 1 to `history_days`
+- a read of the demand dataset (`demand_read.dataset`) asks for one of `demand_read.allowed_days`, and its `days_filter`
+  value is there. Missing, text, a decimal and `true` are refused too. This is checked for every agent and mapping, on
+  the direct path and through the proxy, before the call is sent. With `demand_read: not_required` there is no list and
+  nothing changes. The refusal gives the list back (`a read of demand_daily must ask for one of these numbers of days:
+  28, 90, 182, 365; ...`) so the agent can ask again, and never the value it sent. A whole number that is not on the
+  list may stay in the audit log. Anything else is written as `(not logged)` in the audit line's `args` and in its
+  `params`. The agent's skill files say the same list in one sentence (`item-reviewer.md`, `verifier.md`)
 
 `ReadMemory` and `SaveMemory` need a known item and site too. The refusal is fixed words: it does not repeat what was
-sent, to the agent or to the trace server. The audit log keeps the arguments, as evidence. `demand_read` uses the same
+sent, to the agent or to the trace server. The audit log keeps the arguments, as evidence,
+except a demand read's day count that is not a whole number. `demand_read` uses the same
 two filter names, and settings in which they differ are refused.
 
 Still possible: a change's `reason` and a note's `text` are free text, and the tool server receives them by design. A
@@ -443,7 +451,7 @@ keys (`<<`) still work, and a key written next to one replaces the merged value.
 | `label_cutoffs` | see the group table | Every cut-off is required and checked, and an unknown key is refused |
 | `synthetic_data` | `true` | Optional, default `false`. Must be `true` or `false` |
 | `clock_offset_days` | `-362` | Optional, default `0`. Whole number within 3660 days either way. Non-zero only when `synthetic_data` is `true`. Fixed shift for `client_clock(settings)` so Quillmere's 2025 data stays testable without disabling the data age rule |
-| `demand_read` | `{dataset: demand_daily, sku_filter: sku, site_filter: site_id, max_age_hours: 24, days_filter: days, min_days: 28}` | Required. `not_required`, or a mapping with exactly those six keys. Dataset and filter names are text that is not blank. `max_age_hours` is a whole number from 1 to 8760. `min_days` is a whole number from 1 to 365 |
+| `demand_read` | `{dataset: demand_daily, sku_filter: sku, site_filter: site_id, max_age_hours: 24, days_filter: days, min_days: 28, allowed_days: [28, 90, 182, 365]}` | Required. `not_required`, or a mapping with exactly those seven keys. Dataset and filter names are text that is not blank. `max_age_hours` is a whole number from 1 to 8760. `min_days` is a whole number from 1 to 365. `allowed_days` is a list that is not empty and has no repeats, of whole numbers (not `true`) from `min_days` to 365: the only day counts a read of the dataset may ask for. 60 was asked for once in a live run and is left out of Quillmere's list |
 | `tracing` | `{endpoint: https://cloud.langfuse.com/api/public/otel/v1/traces, headers_env: GUARD_TRACE_HEADERS, send_text: true}` | Required. `not_sent`, or a mapping with exactly those three keys. `endpoint` is https, or http only for a loopback host. `headers_env` names the environment variable that holds `name=value,name=value`. `send_text: true` is allowed only when `synthetic_data` is true |
 
 **Limits.**

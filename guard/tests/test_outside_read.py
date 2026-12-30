@@ -20,7 +20,7 @@ from guard.proxy import ProxyConfigError, load_agents
 from guard.settings import DemandRead
 from guard.tests import proxy_helpers
 from guard.tests.helpers import (
-    APPROVERS, DEC_2026, MAPPING, SITE, Clock, FakeTool, args, audit_lines, context, held_for, item, spawn,
+    ALL_DAYS, APPROVERS, DEC_2026, MAPPING, SITE, Clock, FakeTool, args, audit_lines, context, held_for, item, spawn,
 )
 from guard.tests.test_documents import TEXT, FailingAudit, sha
 from guard.tests.review_scope import everything_in_review
@@ -164,7 +164,7 @@ def test_a_blocked_read_does_not_count(tmp_path):
 def test_a_teammates_demand_read_does_not_count_as_the_agents_own(tmp_path):
     ctx = ctx_of(tmp_path)
     rule = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24,
-                      days_filter="days", min_days=28)
+                      days_filter="days", min_days=28, allowed_days=ALL_DAYS)
     ctx = replace(ctx, settings=replace(ctx.settings, demand_read=rule))
     guarded_call(agent("reader", "team-a"), "get_demand_history", {"sku": "SKU1", "site": SITE, "days": 28}, FakeTool(),
                  ctx)
@@ -327,7 +327,7 @@ def test_a_later_read_does_not_cancel_the_approval_of_a_change_held_for_somethin
     clock = Clock()
     ctx = ctx_of(tmp_path, clock=clock)
     rule = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24,
-                      days_filter="days", min_days=28)
+                      days_filter="days", min_days=28, allowed_days=ALL_DAYS)
     ctx = replace(ctx, settings=replace(ctx.settings, demand_read=rule))
     held, _ = propose(ctx)
 
@@ -341,7 +341,7 @@ def test_a_later_read_does_not_cancel_the_approval_of_a_change_held_for_somethin
 def test_a_read_timed_before_the_hold_cancels_an_approval_that_did_not_cover_it(tmp_path):
     ctx = ctx_of(tmp_path)
     rule = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24,
-                      days_filter="days", min_days=28)
+                      days_filter="days", min_days=28, allowed_days=ALL_DAYS)
     ctx = replace(ctx, settings=replace(ctx.settings, demand_read=rule))
     held, _ = propose(ctx, mapping=agent("writer", "team-a"))
     read_line(ctx, agent="reader", measures={"document_id": "NOTE", "source": "outside", "team": "team-a"})

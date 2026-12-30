@@ -25,7 +25,7 @@ KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
 NOT_REQUIRED = "not_required"
-DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours", "days_filter", "min_days"}
+DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours", "days_filter", "min_days", "allowed_days"}
 NO_DOCUMENTS = "none"
 NO_MEMORY = "none"
 MEMORY_KEYS = {"kinds", "max_text_length"}
@@ -62,6 +62,7 @@ class DemandRead:
     max_age_hours: int
     days_filter: str
     min_days: int
+    allowed_days: tuple[int, ...]  # the only day counts a read of the dataset may ask for
 
 
 @dataclass(frozen=True)
@@ -248,7 +249,21 @@ def _demand_read(path: Path, value: object) -> str | DemandRead:
         max_age_hours=hours,
         days_filter=_nonempty_text(path, "demand_read.days_filter", value["days_filter"]),
         min_days=days,
+        allowed_days=_allowed_days(path, value["allowed_days"], days),
     )
+
+
+def _allowed_days(path: Path, value: object, min_days: int) -> tuple[int, ...]:
+    """A list that is not empty and has no repeats, of whole numbers from min_days to MAX_DEMAND_READ_DAYS."""
+    problem = f"demand_read.allowed_days must be a list of whole numbers from {min_days} to {MAX_DEMAND_READ_DAYS}, with no repeats"
+    if not isinstance(value, list) or not value:
+        raise SettingsError(f"{path}: {problem}; got {value!r}")
+    for days in value:
+        if isinstance(days, bool) or not isinstance(days, int) or not min_days <= days <= MAX_DEMAND_READ_DAYS:
+            raise SettingsError(f"{path}: {problem}; got {days!r}")
+    if len(set(value)) != len(value):
+        raise SettingsError(f"{path}: {problem}; got {value!r}")
+    return tuple(value)
 
 
 def _read_filters(path: Path, value: object, demand_read: str | DemandRead) -> ReadFilters:

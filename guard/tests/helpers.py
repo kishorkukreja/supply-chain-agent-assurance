@@ -87,6 +87,10 @@ def planning(*items: Item, history_end: date = DATA_END, level_as_of: date | Non
     return PlanningData(history_end, level_as_of or history_end, {(i.sku, i.site): i for i in items}, costs)
 
 
+# Every day count the guard's history can have. For a rule built in code by a test that is not about the day counts.
+ALL_DAYS = tuple(range(1, 366))
+
+
 class Clock:
     def __init__(self, now: datetime = DEC_2026):
         self.now = now

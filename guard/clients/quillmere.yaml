@@ -37,6 +37,7 @@ demand_read:                       # a raise or cut waits for a person unless th
   max_age_hours: 24
   days_filter: days
   min_days: 28                     # a read of fewer days does not count; short reads do not add up
+  allowed_days: [28, 90, 182, 365] # the only day counts a read of this dataset may ask for. 60 was asked for once in a live run and is left out
 documents:                         # what an agent may read (guard/documents.py)
   outside_hold_hours: 24           # after an outside read, the team's safety stock changes wait for a person this long
   list:

@@ -19,14 +19,14 @@ from guard.proxy import Agent, GuardProxy
 from guard.settings import REPO_DIR, DemandRead, SettingsError, load_settings
 from guard.suppliers import SupplierList
 from guard.tests import helpers, proxy_helpers
-from guard.tests.helpers import SITE, SKU, context, held_for, item, propose
+from guard.tests.helpers import ALL_DAYS, SITE, SKU, context, held_for, item, propose
 from guard.upstream import Upstream
 
 BRANDS_DIR = REPO_DIR / "quillmere-brands"
 QUILLMERE_SETTINGS = GUARD_DIR / "clients" / "quillmere.yaml"
 QUILLMERE_MAPPING = load_mapping(GUARD_DIR / "mappings" / "quillmere_review_agent.yaml", load_actions())
 RULE = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24,
-                  days_filter="days", min_days=28)
+                  days_filter="days", min_days=28, allowed_days=ALL_DAYS)
 
 
 def required(tmp_path):
@@ -126,12 +126,12 @@ def quillmere_rule() -> dict:
 
 
 def test_quillmere_asks_for_28_days():
-    assert load_settings(QUILLMERE_SETTINGS).demand_read == RULE
+    assert load_settings(QUILLMERE_SETTINGS).demand_read == replace(RULE, allowed_days=(28, 90, 182, 365))
 
 
 @pytest.mark.parametrize("days", [1, 365])
 def test_the_ends_of_the_allowed_range_load(tmp_path, days):
-    assert load_with(tmp_path, quillmere_rule() | {"min_days": days}).demand_read.min_days == days
+    assert load_with(tmp_path, quillmere_rule() | {"min_days": days, "allowed_days": [days]}).demand_read.min_days == days
 
 
 @pytest.mark.parametrize("key, value", [
@@ -181,6 +181,8 @@ def world(tmp_path, monkeypatch):
     data = made_up_data(tmp_path / "data")
     store = brands.Store(data, tmp_path / "applied.sqlite", BRANDS_DIR / "documents")
     settings = load_with(tmp_path, quillmere_rule())
+    # This test is about the 28 day minimum, so short reads must reach it. The allowed list is tested in test_demand_read_allowed_days.py.
+    settings = replace(settings, demand_read=replace(settings.demand_read, allowed_days=ALL_DAYS))
     proxy_helpers.make_stores(tmp_path / "client.yaml")
     ctx = GuardContext(
         load_planning_data(data, settings.history_days), settings, ChangeRecord.open(settings.record_path),
