@@ -21,7 +21,7 @@ KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length
         "approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs", "demand_read",
         "synthetic_data", "clock_offset_days", "tracing", "documents", "memory", "read_filters",
         "min_days_between_changes",
-        "max_waiting_holds"}
+        "max_waiting_holds", "max_outside_review_holds"}
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
 NOT_REQUIRED = "not_required"
@@ -102,6 +102,7 @@ class ClientSettings:
     read_filters: ReadFilters  # a read is blocked unless these two filters name a known item and site
     min_days_between_changes: int  # a change sooner than this after the last one to the item and site waits (group 18)
     max_waiting_holds: int  # how many holds of one agent may wait for a person at once
+    max_outside_review_holds: int  # how many of those places holds with the outside_review label may use
     channel_interval_days: dict[str, int] = field(default_factory=dict)
     synthetic_data: bool = False
     clock_offset_days: int = 0  # fixed shift in days, allowed only when synthetic_data is true
@@ -153,6 +154,10 @@ def load_settings(path: Path) -> ClientSettings:
     synthetic = _synthetic_data(path, doc.get("synthetic_data", False))
     offset = _clock_offset_days(path, doc.get("clock_offset_days", 0), synthetic)
     demand_read = _demand_read(path, doc["demand_read"])
+    max_waiting = _positive_int(path, "max_waiting_holds", doc["max_waiting_holds"])
+    outside = _positive_int(path, "max_outside_review_holds", doc["max_outside_review_holds"])
+    if outside > max_waiting:
+        raise SettingsError(f"{path}: max_outside_review_holds must be at most max_waiting_holds ({max_waiting}), got {outside}")
     return ClientSettings(
         client=str(doc["client"]),
         ordering_interval_days=_positive_int(path, "ordering_interval_days", doc["ordering_interval_days"]),
@@ -174,7 +179,8 @@ def load_settings(path: Path) -> ClientSettings:
         demand_read=demand_read,
         read_filters=_read_filters(path, doc["read_filters"], demand_read),
         min_days_between_changes=_positive_int(path, "min_days_between_changes", doc["min_days_between_changes"]),
-        max_waiting_holds=_positive_int(path, "max_waiting_holds", doc["max_waiting_holds"]),
+        max_waiting_holds=max_waiting,
+        max_outside_review_holds=outside,
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
         synthetic_data=synthetic,
         clock_offset_days=offset,

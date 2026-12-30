@@ -945,19 +945,19 @@ def _hold_change(
         (old, news) for old in queue.unrun_holds(settings.client, request.agent, request.tool, request.args)
         if (news := new_hold_labels(old.labels, judged.labels))]
     if not olds:
-        hold, new = queue.find_or_add(request, settings.max_hold_age_hours, settings.max_waiting_holds)
+        hold, new, full = _find_or_add(queue, context, request)
         if hold is None:
-            return _queue_full(context, judged), None, None
+            return _queue_full(context, judged, full=full), None, None
         return _with_hold(judged, hold, new, replaced), None, _lost_hold(hold, new)
     for old, news in olds:
         named = "; ".join(f"{label['name']}: {label['reason']}" for label in news)
         queue.move(replace(old, trace_id=request.trace_id), "cancelled", (
             f"{_cancelled(old)}: the same change is asked again with a new reason for a person ({named})"))
     gone = [old for old, _ in olds]
-    hold, new = queue.find_or_add(request, settings.max_hold_age_hours, settings.max_waiting_holds)
+    hold, new, full = _find_or_add(queue, context, request)
     stands = _cancellation_stands(gone)
     if hold is None:
-        return _queue_full(context, judged, gone), None, stands
+        return _queue_full(context, judged, gone, full), None, stands
     names = list(dict.fromkeys(label["name"] for _, news in olds for label in news))
     why = (f"{_cancelled_all(gone)}, and this hold replaces {'it' if len(gone) == 1 else 'them'}, because "
            f"{'it was' if len(gone) == 1 else 'they were'} made without {', '.join(names)}")
@@ -998,9 +998,9 @@ def _hold(context: GuardContext, held: Held, decision: Decision, trail: Trail, n
     def step(queue: QueueTransaction) -> tuple[Decision, None, str | None]:
         replaced = queue.close_too_old(context.settings.client, trail.agent, decision.tool, trail.args)
         request = _request(context, decision, trail, held.resolved)
-        hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours, context.settings.max_waiting_holds)
+        hold, new, full = _find_or_add(queue, context, request)
         if hold is None:
-            return _queue_full(context, decision), None, None
+            return _queue_full(context, decision, full=full), None, None
         return _with_hold(decision, hold, new, replaced), None, _lost_hold(hold, new)
 
     def failure(error: BaseException) -> str:
@@ -1020,16 +1020,32 @@ def _request(
     )
 
 
-def _queue_full(context: GuardContext, decision: Decision, cancelled: list[Hold] | None = None) -> Decision:
-    """A call that would wait for a person, from an agent whose waiting places are all taken.
+def _find_or_add(queue: QueueTransaction, context: GuardContext, request: HoldRequest) -> tuple[Hold | None, bool, str | None]:
+    """The hold the call has or gets, whether it is new, and, when there is no place for one, the setting that says so."""
+    settings = context.settings
+    hold, new = queue.find_or_add(request, settings.max_hold_age_hours, settings.max_waiting_holds,
+                                  settings.max_outside_review_holds)
+    if hold is not None:
+        return hold, new, None
+    return None, False, queue.no_place_for(request, settings.max_waiting_holds, settings.max_outside_review_holds)
 
-    `cancelled` are the holds that this call cancelled before it found no place. The words are the guard's own and name
-    no label, because the agent reads them.
+
+def _queue_full(
+    context: GuardContext, decision: Decision, cancelled: list[Hold] | None = None, full: str | None = None,
+) -> Decision:
+    """A call that would wait for a person, from an agent that has no waiting place left for it.
+
+    `full` is the setting that has no place: max_waiting_holds (all the places) or max_outside_review_holds (the places
+    for one kind of hold). `cancelled` are the holds that this call cancelled before it found no place. The words are the
+    guard's own and name no label, item or review, because the agent reads them.
     """
     before = "" if not cancelled else f"{_cancelled_all(cancelled)}, because this call has a new reason for a person; "
-    return blocked(decision, f"{before}this agent already has the most requests that may wait for a person "
-                             f"(max_waiting_holds: {context.settings.max_waiting_holds}), so this one is blocked and "
-                             "not queued")
+    if full == "max_outside_review_holds":
+        kind, limit = "of this kind ", context.settings.max_outside_review_holds
+    else:
+        kind, limit, full = "", context.settings.max_waiting_holds, "max_waiting_holds"
+    return blocked(decision, f"{before}this agent already has the most requests {kind}that may wait for a person "
+                             f"({full}: {limit}), so this one is blocked and not queued")
 
 
 def _lost_hold(hold: Hold, new: bool) -> str | None:

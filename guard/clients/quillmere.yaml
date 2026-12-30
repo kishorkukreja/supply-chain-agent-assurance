@@ -30,6 +30,8 @@ label_cutoffs:                     # the safety stock groups (guard/labels.py). 
 read_filters: {sku: sku, site: site_id}   # a read must name a known item and site in these two filters
 min_days_between_changes: 7        # group 18: a second change to an item and site sooner than this is held
 max_waiting_holds: 20              # the most holds of one agent that wait for a person; the next one is blocked
+max_outside_review_holds: 5        # of those 20, the most that may be holds with the outside_review label (group 19). With
+                                   # no review open every item is outside, so then an agent has 5 places in all
 demand_read:                       # a raise or cut waits for a person unless this agent read this item's demand
   dataset: demand_daily
   sku_filter: sku

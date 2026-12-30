@@ -11,7 +11,7 @@ from guard.settings import SettingsError, load_settings
 from guard.tests import proxy_helpers
 from guard.tests.helpers import GUARD_DIR, MAPPING, FakeTool, args, context
 from guard.tests.message_helpers import AGENT, HOUR, MICRO, Desk, message
-from guard.tests.quillmere_world import REVIEW_MAPPING, open_world
+from guard.tests.quillmere_world import CLIENT_FILE, REVIEW_MAPPING, open_world
 
 LIMIT = 20
 FULL = "max_waiting_holds: 20"
@@ -168,3 +168,32 @@ def test_the_setting_is_required_and_a_whole_number_above_zero(tmp_path, value):
 
 def test_the_setting_loads(tmp_path):
     assert load_settings(proxy_helpers.settings_file(tmp_path)).max_waiting_holds == LIMIT
+
+
+def settings_with(tmp_path, **changes):
+    path = proxy_helpers.settings_file(tmp_path)
+    path.write_text(yaml.safe_dump({**yaml.safe_load(path.read_text()), **changes}))
+    return path
+
+
+@pytest.mark.parametrize("value", ["missing", True, False, "5", 0, -1, 5.5, None, LIMIT + 1])
+def test_the_outside_review_setting_is_required_and_a_whole_number_from_one_to_the_waiting_limit(tmp_path, value):
+    path = proxy_helpers.settings_file(tmp_path)
+    values = yaml.safe_load(path.read_text())
+    if value == "missing":
+        del values["max_outside_review_holds"]
+    else:
+        values["max_outside_review_holds"] = value
+    path.write_text(yaml.safe_dump(values))
+    with pytest.raises(SettingsError, match="max_outside_review_holds"):
+        load_settings(path)
+
+
+def test_the_outside_review_setting_may_be_the_whole_waiting_limit_and_no_more(tmp_path):
+    assert load_settings(settings_with(tmp_path, max_outside_review_holds=LIMIT)).max_outside_review_holds == LIMIT
+    with pytest.raises(SettingsError, match=r"max_outside_review_holds must be at most max_waiting_holds \(3\)"):
+        load_settings(settings_with(tmp_path, max_waiting_holds=3, max_outside_review_holds=4))
+
+
+def test_quillmere_gives_an_agent_five_places_for_changes_outside_the_review():
+    assert load_settings(CLIENT_FILE).max_outside_review_holds == 5

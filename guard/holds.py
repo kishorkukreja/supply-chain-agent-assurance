@@ -51,6 +51,7 @@ from guard.change_record import (
     ChangeRecord, Clock, Connection, RecordError, change_status, close_change, read_time, transaction, utc,
 )
 from guard.exact import canonical
+from guard.labels import hold_labels
 
 VERSION_KEY = "holds_schema_version"
 VERSION = "1"
@@ -307,16 +308,35 @@ class QueueTransaction:
 
     def waiting(self, client: str, agent: str) -> int:
         """How many of this agent's holds a person can still decide: pending and not past the deadline."""
+        return len(self._waiting(client, agent))
+
+    def waiting_outside_review(self, client: str, agent: str) -> int:
+        """How many of those wait with a hold label named outside_review."""
+        return sum(_outside_review(hold) for hold in self._waiting(client, agent))
+
+    def no_place_for(self, request: HoldRequest, max_waiting: int | None, max_outside_review: int | None) -> str | None:
+        """The setting that has no place left for a new hold for this request, or None when there is one."""
+        if max_waiting is not None and self.waiting(request.client, request.agent) >= max_waiting:
+            return "max_waiting_holds"
+        if (max_outside_review is not None and _outside_review(request)
+                and self.waiting_outside_review(request.client, request.agent) >= max_outside_review):
+            return "max_outside_review_holds"
+        return None
+
+    def _waiting(self, client: str, agent: str) -> list[Hold]:
         pending = self._select("status = 'pending' AND client = ? AND agent = ?", (client, agent))
-        return sum(not too_old(hold, self.now) for hold in pending)
+        return [hold for hold in pending if not too_old(hold, self.now)]
 
     def find_or_add(
         self, request: HoldRequest, max_age_hours: int, max_waiting: int | None = None,
+        max_outside_review: int | None = None,
     ) -> tuple[Hold | None, bool]:
         """The open hold for this call and False, or a new pending one and True. Its line is the caller's.
 
-        None and False when the call has no hold yet and this agent already has `max_waiting` waiting. The caller
-        holds the write lock, so two calls cannot both take the last place.
+        None and False when the call has no hold yet and `no_place_for` it: this agent already has `max_waiting`
+        waiting, or the call carries the outside_review label and the agent already has `max_outside_review` of those
+        waiting. The caller holds the write lock, so two calls cannot both take the last place. A call that finds its
+        own hold needs no place, so it is never refused for a full queue.
 
         A hold that is running or raised matches on client, agent, tool and arguments alone: its message may have gone
         out, so a changed contact must not queue it again. Any other open hold matches on the whole fingerprint.
@@ -324,7 +344,7 @@ class QueueTransaction:
         found = self.open_match(request)
         if found is not None:
             return found, False
-        if max_waiting is not None and self.waiting(request.client, request.agent) >= max_waiting:
+        if self.no_place_for(request, max_waiting, max_outside_review) is not None:
             return None, False
         row = {name: getattr(request, name) for name in
                ("fingerprint", "client", "agent", "tool", "effect", "action", "value_moved", "trace_id")}
@@ -450,6 +470,11 @@ class QueueTransaction:
     def _select(self, where: str, values: tuple) -> list[Hold]:
         rows = self.conn.execute(f"SELECT {', '.join(COLUMNS)} FROM holds WHERE {where} ORDER BY id", values).fetchall()
         return [_hold(dict(zip(COLUMNS, row))) for row in rows]
+
+
+def _outside_review(held: Hold | HoldRequest) -> bool:
+    """True if the labels have a hold label named outside_review (group 19)."""
+    return any(label.get("name") == "outside_review" for label in hold_labels(held.labels))
 
 
 def deadline_passed(hold: Hold) -> str:

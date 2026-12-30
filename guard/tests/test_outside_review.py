@@ -22,13 +22,14 @@ import guard.reviews
 from guard.approvals import approve, details
 from guard.approved import run_approved
 from guard.guard import Outcome, assess, check, guarded_call
+from guard.holds import HoldRequest
 from guard.labels import measure
 from guard.proxy import create_stores, open_context
 from guard.reviews import add_table, close_review, open_review
 from guard.settings import load_settings
 from guard.tests import proxy_helpers
 from guard.tests.helpers import (
-    APPROVERS, DEC_2026, MAPPING, SITE, SKU, Clock, FakeTool, args, context, held_for, item, planning, propose,
+    APPROVERS, DEC_2026, MAPPING, SITE, SKU, Clock, FakeTool, args, audit_lines, context, held_for, item, planning, propose,
 )
 from guard.tests.quillmere_world import REVIEW_MAPPING, open_world
 from guard.tests.test_documents import TEXT as OUTSIDE_TEXT
@@ -333,6 +334,122 @@ def test_outside_holds_count_towards_the_most_that_may_wait(tmp_path):
     again, tool = propose(ctx, 101, "INB")  # inside, and needs nobody
     assert again.allowed and len(tool.calls) == 1, again.reason
     assert count(world, "holds") == 20
+
+
+def with_places(world, outside=5, **settings):
+    """The same world with `outside` places for outside_review holds, and Quillmere's 20 in all unless told otherwise."""
+    ctx = replace(world.ctx, settings=replace(world.ctx.settings, max_outside_review_holds=outside, **settings))
+    return SimpleNamespace(ctx=ctx, path=world.path)
+
+
+def outside_world(tmp_path, outside_items=7, inside_items=0):
+    """Items OUT0... and INA0... (A items). No review is open until a test opens one, so OUT is outside by default."""
+    ctx = context(tmp_path, *(item(sku=f"OUT{number}") for number in range(outside_items)),
+                  *(an_a_item(sku=f"INA{number}") for number in range(inside_items)))
+    add_table(ctx.record.path)
+    return with_places(SimpleNamespace(ctx=ctx, path=ctx.record.path))
+
+
+def fill_outside(world, count=5):
+    for number in range(count):
+        decision, tool = propose(world.ctx, 101, f"OUT{number}")
+        assert held_for(decision) == ["outside_review"] and tool.calls == [], decision.reason
+
+
+def test_the_sixth_outside_hold_is_blocked_and_not_queued(tmp_path):
+    world = outside_world(tmp_path)
+    fill_outside(world)
+    decision, tool = propose(world.ctx, 101, "OUT5")
+    assert decision.outcome is Outcome.BLOCK and decision.hold_id is None and tool.calls == []
+    assert "max_outside_review_holds: 5" in decision.reason and "not queued" in decision.reason
+    said = decision.reason.replace("max_outside_review_holds", "")  # the agent is told the setting, and nothing of a review
+    assert "OUT" not in said and "review" not in said and "outside" not in said
+    assert count(world, "holds") == 5 and count(world, "changes") == 0
+    assert hold_of(world.ctx, 5).status == "pending"
+    assert audit_lines(world.ctx)[-1]["outcome"] == "block" and "max_outside_review_holds: 5" in audit_lines(world.ctx)[-1]["reason"]
+
+
+def test_a_review_that_covers_nothing_leaves_five_places_too(tmp_path):
+    world = outside_world(tmp_path, inside_items=1)
+    opened(world, [("INA0", SITE)])
+    fill_outside(world)
+    assert propose(world.ctx, 101, "OUT5")[0].outcome is Outcome.BLOCK
+
+
+def test_an_identical_repeat_finds_its_own_hold_when_all_five_places_are_taken(tmp_path):
+    world = outside_world(tmp_path)
+    fill_outside(world)
+    for number in (0, 4):
+        decision, tool = propose(world.ctx, 101, f"OUT{number}")
+        assert decision.outcome is Outcome.HOLD and decision.hold_id == number + 1 and tool.calls == []
+    assert count(world, "holds") == 5
+
+
+def test_a_change_inside_the_review_has_the_other_places_and_all_twenty_still_stop_it(tmp_path):
+    world = outside_world(tmp_path, outside_items=6, inside_items=16)
+    opened(world, [(f"INA{number}", SITE) for number in range(16)])
+    fill_outside(world)
+    for number in range(15):  # 20 in all
+        decision, _ = propose(world.ctx, 21, f"INA{number}")
+        assert decision.outcome is Outcome.HOLD and held_for(decision) == ["a_item_raise"], decision.reason
+    assert count(world, "holds") == 20
+    full, tool = propose(world.ctx, 21, "INA15")
+    assert full.outcome is Outcome.BLOCK and "max_waiting_holds: 20" in full.reason and tool.calls == []
+    assert "max_outside_review_holds" not in full.reason and count(world, "holds") == 20
+    sixth, _ = propose(world.ctx, 101, "OUT5")  # and an outside one is blocked for whichever limit is reached
+    assert sixth.outcome is Outcome.BLOCK and count(world, "holds") == 20
+
+
+def test_an_outside_hold_that_was_answered_or_is_too_old_frees_its_place(tmp_path):
+    world = outside_world(tmp_path, outside_items=8)
+    fill_outside(world)
+    assert approve(world.ctx.settings, world.ctx.holds, world.ctx.audit, 1, PLANNER, world.ctx.clock()).status == "approved"
+    assert propose(world.ctx, 101, "OUT5")[0].outcome is Outcome.HOLD  # the approved one is not waiting for a person
+    assert propose(world.ctx, 101, "OUT6")[0].outcome is Outcome.BLOCK
+    world.ctx.clock.now += timedelta(hours=24)  # every pending hold is now too old to decide
+    assert propose(world.ctx, 101, "OUT6")[0].outcome is Outcome.HOLD
+    assert propose(world.ctx, 101, "OUT7")[0].outcome is Outcome.HOLD
+
+
+def test_asking_again_with_a_new_reason_cancels_its_old_hold_and_is_not_blocked_by_its_place(tmp_path):
+    world = outside_world(tmp_path)
+    fill_outside(world)
+    assert propose(world.ctx, 101, "OUT5")[0].outcome is Outcome.BLOCK
+    falling = replace(world.ctx, data=planning(*(item(sku=f"OUT{number}", older=FLAT[-182:] * 2) for number in range(7))))
+    again, tool = propose(falling, 101, "OUT0")  # the same call, now with demand_falling too
+    assert again.outcome is Outcome.HOLD and again.hold_id == 6 and tool.calls == [], again.reason
+    assert "outside_review" in held_for(again) and "demand_falling" in held_for(again)
+    assert "hold #1 is cancelled" in again.reason and "replaces it" in again.reason
+    assert [hold_of(world.ctx, number).status for number in range(1, 7)] == ["cancelled"] + ["pending"] * 5
+    assert propose(falling, 101, "OUT5")[0].outcome is Outcome.BLOCK  # still five
+
+
+def test_a_hold_made_inside_a_review_loses_its_place_when_asked_again_outside_with_all_five_taken(tmp_path):
+    world = outside_world(tmp_path, inside_items=1)
+    review = opened(world, [("INA0", SITE)])
+    assert held_for(propose(world.ctx, 21, "INA0")[0]) == ["a_item_raise"]
+    fill_outside(world)
+    closed(world, review.id, DEC_2026)
+    again, tool = propose(world.ctx, 21, "INA0")
+    assert again.outcome is Outcome.BLOCK and tool.calls == [] and "max_outside_review_holds: 5" in again.reason
+    assert "hold #1 is cancelled" in again.reason and hold_of(world.ctx, 1).status == "cancelled"
+    assert count(world, "holds") == 6 and count(world, "changes") == 0
+
+
+def test_holds_for_another_agent_and_labels_that_are_not_outside_review_do_not_count(tmp_path):
+    world = outside_world(tmp_path)
+    fill_outside(world)
+    label = {"name": "outside_review", "group": 19, "outcome": "hold", "reason": "r", "numbers": {}}
+    request = HoldRequest(client="test-client", agent="another-agent", tool="t", args={"n": 0}, effect="change",
+                          action="ChangeSafetyStock", params={}, resolved={}, labels=[label])
+    with world.ctx.holds.locked(world.ctx.clock(), world.ctx.audit) as queue:
+        assert queue.waiting_outside_review("test-client", "another-agent") == 0
+        assert queue.find_or_add(request, 24, 20, 5)[1] is True
+        assert queue.waiting_outside_review("test-client", MAPPING.agent) == 5
+        other = replace(request, args={"n": 1}, labels=[{**label, "name": "a_item_raise"}])
+        assert queue.find_or_add(other, 24, 20, 1)[1] is True  # not an outside_review hold, so the one place is not its
+        auto = replace(request, args={"n": 2}, labels=[{**label, "outcome": "auto"}])
+        assert queue.find_or_add(auto, 24, 20, 1)[1] is True
 
 
 # --- Closing at the same moment -------------------------------------------------------------------------------------

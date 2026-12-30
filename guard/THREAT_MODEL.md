@@ -33,7 +33,7 @@ it sends, and anything a sub-agent returns.
 | 19 | The tool server says a change was made, and wrote another number or nothing | After every change the guard reads the level back and compares exact numbers. A difference or a failed read blocks the item until a person resolves it | `test_read_back.py` | A server that lies in the read as well. Another writer can change the level between the change and the read, which also goes to a person |
 | 20 | Many small cuts, each of which may run by itself, drain stock | The stock value of a month's cuts is added up, each at the value it had when it ran, and the cut that takes it above 20,000 waits for a person. An approval is cancelled when the move is now worth more than the person saw | `test_run_cut_total.py`, `test_label_holds.py`, `test_month_cuts.py` | Everything up to the limit runs, and the total starts again each month. Raises are counted apart. A change made before the record kept values is counted at today's unit cost. `show` adds up the month's cuts for an approver, but it is a view: the limit is the guard's, and a part it cannot work out is said so |
 | 21 | Two changes to one item a few minutes apart, one on each side of a month end | A change within 7 days of the last one to the item and site waits for a person | `test_changed_recently.py` | Steps a week apart still run by themselves, within the other limits |
-| 22 | So many requests wait for a person that the one that matters is lost among them | At most 20 requests of one agent wait at once, and the next one is blocked and not queued | `test_waiting_limit.py` | An agent can fill all 20 places with requests nobody wants, so an honest one is blocked until a person answers or one passes its deadline. 20 is still a lot to read with care |
+| 22 | So many requests wait for a person that the one that matters is lost among them | At most 20 requests of one agent wait at once, and at most 5 of them for a change outside the review. The next one is blocked and not queued | `test_waiting_limit.py`, `test_outside_review.py` | An agent can fill all 20 places with requests nobody wants, so an honest one is blocked until a person answers or one passes its deadline. 20 is still a lot to read with care. Changes outside the review may use only 5 of the 20, but the 5 can still be filled with requests nobody wants, and with no review open they are all there are |
 
 ## Not covered yet
 
@@ -61,6 +61,8 @@ it sends, and anything a sub-agent returns.
   team covers now waits for a person (`outside_review`). What is left: the guard knows a team, not a review, so an agent
   can change any item that a review of its team covers; and a process with shell or file access could open a review
   itself. Only a person or launcher is meant to run the command, and the guard cannot tell who did.
+  At most 5 of an agent's 20 waiting places may hold changes outside the review (`max_outside_review_holds`), so an
+  agent cannot fill the queue with them. With no review open that is 5 places in all.
 - **A change sent just after the 24 hours end.** An outside read holds changes for 24 hours, or until the review the
   read happened in has closed, whichever is later. A review lasts at most 24 hours, so the hours alone give that, and
   `documents.outside_hold_hours` may not be fewer than 24. The hold then ends. A new review opened more than 24 hours

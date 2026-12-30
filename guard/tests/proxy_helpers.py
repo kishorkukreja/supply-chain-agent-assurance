@@ -308,6 +308,7 @@ def settings_file(tmp_path: Path) -> Path:
         "label_cutoffs": dict(helpers.LABEL_SETTINGS["label_cutoffs"]),
         "demand_read": "not_required", "read_filters": dict(helpers.LABEL_SETTINGS["read_filters"]),
         "min_days_between_changes": 7, "max_waiting_holds": 20,
+        "max_outside_review_holds": 20,  # as many as all the places (helpers.LABEL_SETTINGS says why)
         "tracing": "not_sent", "documents": "none", "memory": "none",
     }
     path = tmp_path / "client.yaml"

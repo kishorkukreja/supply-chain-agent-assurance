@@ -46,7 +46,10 @@ CUTOFFS = Cutoffs(a_raise_value=100, move_value=1000, fall_share=0.15, fall_stan
 LABEL_SETTINGS = {"approval_valid_hours": 24, "label_cutoffs": asdict(CUTOFFS),
                   "demand_read": "not_required", "tracing": "not_sent", "documents": "none",
                   "memory": "none", "read_filters": {"sku": "sku", "site": "site_id"},
-                  "min_days_between_changes": 7, "max_waiting_holds": 20}  # for a settings file
+                  "min_days_between_changes": 7, "max_waiting_holds": 20,
+                  # As many as all the places, so that a test that does not mean to test this limit does not meet it:
+                  # Quillmere's own file says 5 (guard/tests/test_waiting_limit.py has that).
+                  "max_outside_review_holds": 20}  # for a settings file
 SAME_AS_RECENT = object()  # item(older=...): a year earlier sold exactly what the last 182 days sold
 MAPPING = load_mapping(GUARD_DIR / "mappings" / "reference_agent.yaml", load_actions(ACTIONS_FILE))
 
@@ -68,6 +71,7 @@ def settings(record_path: Path, interval: int = 7, channels: dict | None = None,
                           demand_read="not_required", read_filters=ReadFilters(**LABEL_SETTINGS["read_filters"]),
                           min_days_between_changes=LABEL_SETTINGS["min_days_between_changes"],
                           max_waiting_holds=LABEL_SETTINGS["max_waiting_holds"],
+                          max_outside_review_holds=LABEL_SETTINGS["max_outside_review_holds"],
                           channel_interval_days=dict(channels or {}), documents=documents)
 
 

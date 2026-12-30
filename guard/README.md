@@ -313,6 +313,19 @@ by itself. A pending hold past its deadline cannot be approved, so it does not c
 approved, running or raised one. The count and the new hold are one transaction, so two calls cannot both take the last
 place. Only the orchestrator maps an action that can be held, so one count per agent is one count for the review team.
 
+**At most 5 of those 20 for changes outside the review.** `max_outside_review_holds` is required: a whole number from 1
+to `max_waiting_holds`, and 5 for Quillmere. It limits the pending holds, per client and agent, that a person can still
+decide (inside their deadline, as above) and whose labels have a hold label named `outside_review` (group 19). A new
+outside hold that would be the sixth is blocked and logged, and not queued, with the guard's own words: they name
+`max_outside_review_holds` and its number and say nothing of an item or a review, because the agent reads them. A change
+inside a review still has the other places, up to `max_waiting_holds` in all. An identical call still finds its own hold
+when all five are taken, and a call that cancels its own old hold because it was asked again with a new reason for a
+person gives that hold's place back first, in the same transaction. If the call carries `outside_review` only now and
+all five are taken, its old hold is cancelled and the call is blocked, and the refusal says both. A hold
+past its deadline, or approved, frees its place.
+**With no review open every item is outside, so then an agent has 5 places in all.** A person who wants more changes to
+wait should open a review (`python -m guard.reviews`), or raise the setting.
+
 **States.**
 
 | State | Meaning | Can become |
@@ -463,6 +476,7 @@ keys (`<<`) still work, and a key written next to one replaces the merged value.
 | `approvers` | `demo-planner-1`, `demo-planner-2` (made up) | Who may decide. Not empty, printable, no outer spaces, unique ignoring case |
 | `max_hold_age_hours` | 48 | How long a pending hold can wait before it is too old to approve. Required whole number from 1 to 8760; `never` is refused |
 | `max_waiting_holds` | 20 | The most holds of one agent that wait for a person. Required whole number above 0 |
+| `max_outside_review_holds` | 5 | Of those, the most that carry the `outside_review` label. Required whole number from 1 to `max_waiting_holds`. With no review open every change is outside, so an agent then has this many places in all |
 | `approval_valid_hours` | 24 | How long an approval lasts. Whole number from 1 to 8760; `never` is refused |
 | `label_cutoffs` | see the group table | Every cut-off is required and checked, and an unknown key is refused |
 | `synthetic_data` | `true` | Optional, default `false`. Must be `true` or `false` |
@@ -636,7 +650,7 @@ opened at or before the moment judged, has not run out and was not closed at or 
   record and `add-table` when that is the cause. When an approved hold is checked again, nothing runs and the hold stays
   approved.
 - The label applies to every change, also one that leaves the level unchanged. These holds count towards
-  `max_waiting_holds`, with no limit of their own.
+  `max_waiting_holds`, and no more than `max_outside_review_holds` of them (5 for Quillmere) may wait at once.
 - The agent's reply says nothing of which items a review covers.
 - Not limited to the review: a supplier's message, a read and a note.
 
