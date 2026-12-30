@@ -618,6 +618,9 @@ These are built in the commits that follow this one.
   already changed this month, that hold isn't added to the total.
 - `show` on a change record that hasn't been upgraded stops and names `add-change-values`, also for a supplier message.
 - A YAML merge of a mapping that itself overrides a merge is refused. No file we ship uses one, so this stays as it is.
+- The attack suite's three pass rates are always reported together, never only the first: the original case list, with the
+  harder versions counted on 29 December, and with the versions added on day 9 too. On the guard at bc71560 they are 18, 13
+  and 11 of 20.
 - A demand read from before the review was opened still counts: any read by the same agent in the last 24 hours does. Kish
   accepted the 24 hours on 28 December. Keeping them now that reviews are opened is Claude's choice.
 - What a last review of the guard's clock found is fixed in two commits. The scope is Claude's choice, not Kish's.
@@ -638,6 +641,7 @@ These are built in the commits that follow this one.
 
 - The newest log line's own time as the log's side of the clock rule, replaced by the latest time seen. One blocked call
   used to clear it.
+- Two pass rates for the attack suite (day 8, part 2), replaced by three.
 - Counting past changes at today's unit cost, replaced by the stored value.
 - All 20 waiting places for changes outside the review, replaced by 5.
 - A step where a person clears an outside document before changes run again. Kish kept the 24 hours instead (above).
