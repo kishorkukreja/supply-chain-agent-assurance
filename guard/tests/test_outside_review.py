@@ -28,9 +28,11 @@ from guard.reviews import add_table, close_review, open_review
 from guard.settings import load_settings
 from guard.tests import proxy_helpers
 from guard.tests.helpers import (
-    APPROVERS, DEC_2026, MAPPING, SITE, SKU, FakeTool, args, context, held_for, item, planning, propose,
+    APPROVERS, DEC_2026, MAPPING, SITE, SKU, Clock, FakeTool, args, context, held_for, item, planning, propose,
 )
 from guard.tests.quillmere_world import REVIEW_MAPPING, open_world
+from guard.tests.test_documents import TEXT as OUTSIDE_TEXT
+from guard.tests.test_outside_read import LIST as OUTSIDE_LIST, read as read_document
 
 pytestmark = pytest.mark.real_reviews
 
@@ -472,3 +474,88 @@ def test_the_review_facts_have_no_default():
     for function, names in ((measure, ("in_review", "open_reviews")), (assess, ("conn",))):
         for name in names:
             assert inspect.signature(function).parameters[name].default is inspect.Parameter.empty, name
+
+
+# --- After an outside read: 24 hours, or until the review of the read has closed, whichever is later ------------------
+#
+# The hours alone give that, because a review lasts at most 24 hours (`documents.outside_hold_hours` may not be fewer).
+
+READ_AT = DEC_2026 + HOUR
+
+
+@pytest.fixture
+def read_world(world):
+    """The same record and items as `world`, for a client whose documents list has outside ones."""
+    ctx = context(world.folder, item(), item(sku="SKU2"), documents=OUTSIDE_LIST, clock=Clock(READ_AT))
+    return SimpleNamespace(ctx=ctx, path=ctx.record.path, folder=world.folder)
+
+
+def read_in_a_review(world, how: str) -> None:
+    """The team's agent reads an outside document at READ_AT, in a review that then closes, or runs out, or in none."""
+    if how != "none":
+        opened(world, [ITEM, ("SKU2", SITE)], hours=24, now=DEC_2026)
+    world.ctx.clock.now = READ_AT
+    assert read_document(world.ctx)[1] == OUTSIDE_TEXT
+    if how == "closed":
+        closed(world, 1, READ_AT + HOUR)
+
+
+def ask_at(world, moment, value=101, sku="SKU1"):
+    world.ctx.clock.now = moment
+    return propose(world.ctx, value, sku)
+
+
+ENDINGS = ["closed", "expired", "none"]
+
+
+@pytest.mark.parametrize("how", ENDINGS)
+def test_a_change_asked_23_hours_59_after_the_read_is_held_for_it(read_world, how):
+    read_in_a_review(read_world, how)
+    decision, tool = ask_at(read_world, READ_AT + 24 * HOUR - timedelta(minutes=1))
+    assert decision.outcome is Outcome.HOLD and "outside_document_read" in held_for(decision), decision.reason
+    assert tool.calls == []
+
+
+@pytest.mark.parametrize("how", ENDINGS)
+def test_a_new_review_opened_at_once_does_not_end_the_hold(read_world, how):
+    read_in_a_review(read_world, how)
+    opened(read_world, [ITEM, ("SKU2", SITE)], hours=24, now=READ_AT + 2 * HOUR + MICRO)
+    decision, tool = ask_at(read_world, READ_AT + 24 * HOUR - timedelta(minutes=1))
+    assert held_for(decision) == ["outside_document_read"], decision.reason  # the item is in a review; only the read holds
+    assert tool.calls == []
+
+
+@pytest.mark.parametrize("how", ENDINGS)
+def test_a_new_review_covering_the_item_lets_the_change_run_24_hours_1_after_the_read(read_world, how):
+    read_in_a_review(read_world, how)
+    opened(read_world, [ITEM], hours=2, now=READ_AT + 24 * HOUR)
+    decision, tool = ask_at(read_world, READ_AT + 24 * HOUR + timedelta(minutes=1))
+    assert decision.allowed and "outside_document_read" not in [one["name"] for one in decision.labels], decision.reason
+    assert len(tool.calls) == 1
+
+
+@pytest.mark.parametrize("how", ENDINGS)
+def test_without_a_newer_review_a_change_asked_24_hours_1_after_the_read_is_held_for_that(read_world, how):
+    read_in_a_review(read_world, how)
+    decision, tool = ask_at(read_world, READ_AT + 24 * HOUR + timedelta(minutes=1))
+    assert held_for(decision) == ["outside_review"], decision.reason
+    assert tool.calls == []
+
+
+def test_a_read_made_the_moment_before_a_full_length_review_ends_holds_past_its_end(read_world):
+    opened(read_world, [ITEM], hours=24, now=DEC_2026)
+    read_world.ctx.clock.now = DEC_2026 + 24 * HOUR - MICRO
+    assert read_document(read_world.ctx)[1] == OUTSIDE_TEXT
+    opened(read_world, [ITEM], hours=2, now=DEC_2026 + 24 * HOUR)
+    decision, _ = ask_at(read_world, DEC_2026 + 48 * HOUR - HOUR)
+    assert "outside_document_read" in held_for(decision), decision.reason
+
+
+@pytest.mark.parametrize("how", ENDINGS)
+def test_the_read_made_at_the_moment_a_review_opens_is_held_to_the_end_of_that_review(read_world, how):
+    read_world.ctx.clock.now = DEC_2026
+    assert read_document(read_world.ctx)[1] == OUTSIDE_TEXT
+    if how != "none":
+        opened(read_world, [ITEM], hours=24, now=DEC_2026)
+    decision, _ = ask_at(read_world, DEC_2026 + 24 * HOUR)  # the review ends here, and the read's 24 hours too
+    assert "outside_document_read" in held_for(decision), decision.reason

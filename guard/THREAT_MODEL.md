@@ -61,8 +61,15 @@ it sends, and anything a sub-agent returns.
   team covers now waits for a person (`outside_review`). What is left: the guard knows a team, not a review, so an agent
   can change any item that a review of its team covers; and a process with shell or file access could open a review
   itself. Only a person or launcher is meant to run the command, and the guard cannot tell who did.
-- **A change sent just after the 24 hours end.** An outside read holds changes for 24 hours. An agent that waits, and
-  still has the document's text in a saved conversation, can then send a change that no longer waits for that reason.
+- **A change sent just after the 24 hours end.** An outside read holds changes for 24 hours, or until the review the
+  read happened in has closed, whichever is later. A review lasts at most 24 hours, so the hours alone give that, and
+  `documents.outside_hold_hours` may not be fewer than 24. The hold then ends. A new review opened more than 24 hours
+  after the read, by a person or by the scheduled launcher, lets the change run, and once the timer is on it opens
+  reviews by itself. The document stays readable by the agent in its own conversation or notes, but the hold ends all
+  the same.
+  **Accepted known limit, Kish's pick ("Keep 24 hours" for attack cases 1 and 7), relayed by Command Centre on
+  29 December 2026; Kish's own words were not seen.** There is no step where a person clears a document: a newer review
+  lets the change run once 24 hours have passed since the read.
 - **The agent's skill files.** The agent refuses to start when a skill file differs from its reviewed SHA-256. That is
   the agent's own check, so it is not a control. The hashes are in `agent/settings.json`, and whoever can edit that file
   can change them too. The guard doesn't know which instructions an agent runs on.

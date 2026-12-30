@@ -41,11 +41,11 @@ from guard.change_record import ChangeRecord, Clock, Connection, RecordError, re
 from guard.holds import same_name
 from guard.read_record import check_clock
 from guard.review_run import run_in_review
-from guard.settings import REPO_DIR, client_clock, load_settings
+from guard.settings import MAX_REVIEW_HOURS, REPO_DIR, client_clock, load_settings
 
 VERSION_KEY = "reviews_schema_version"
 VERSION = "1"
-MAX_HOURS = 24
+MAX_HOURS = MAX_REVIEW_HOURS
 SCHEMA = """CREATE TABLE reviews(
   id INTEGER PRIMARY KEY,
   client TEXT NOT NULL, team TEXT NOT NULL, pairs TEXT NOT NULL,

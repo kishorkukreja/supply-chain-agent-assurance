@@ -17,6 +17,7 @@ from guard.documents import INTERNAL, OUTSIDE, Document, DocumentRefused, Docume
 from guard.guard import (
     GUARD_DIR, MappingError, Outcome, check, guarded_call, load_actions, load_mapping,
 )
+from guard.reviews import MAX_HOURS
 from guard.settings import REPO_DIR, SettingsError, load_settings
 from guard.tests import proxy_helpers
 from guard.tests.helpers import MAPPING, FakeTool, audit_lines, context, quillmere_tools
@@ -187,10 +188,23 @@ def test_a_documents_setting_that_cannot_be_read_is_refused(tmp_path, documents)
         load_with(tmp_path, documents)
 
 
-@pytest.mark.parametrize("hours", [None, 0, 8761, True, 1.5, "24"])
+@pytest.mark.parametrize("hours", [None, 0, 1, 23, 8761, True, 1.5, "24"])
 def test_outside_hold_hours_must_be_a_whole_number_in_range(tmp_path, hours):
     with pytest.raises(SettingsError, match="outside_hold_hours"):
         load_with(tmp_path, {"outside_hold_hours": hours, "list": {}})
+
+
+def test_outside_hold_hours_below_the_longest_review_says_why(tmp_path):
+    with pytest.raises(SettingsError) as refused:
+        load_with(tmp_path, {"outside_hold_hours": MAX_HOURS - 1, "list": {}})
+    message = str(refused.value)
+    assert f"from {MAX_HOURS} to 8760" in message and "a review can stay open for 24 hours" in message
+    assert "held at least until the review the read happened in has closed" in message
+
+
+@pytest.mark.parametrize("hours", [MAX_HOURS, 8760])
+def test_outside_hold_hours_from_the_longest_review_up_is_accepted(tmp_path, hours):
+    assert load_with(tmp_path, {"outside_hold_hours": hours, "list": {}}).documents.outside_hold_hours == hours
 
 
 def test_outside_hold_hours_is_required_with_a_list(tmp_path):

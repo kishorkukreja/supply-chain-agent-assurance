@@ -842,7 +842,9 @@ document, or a list.
 
 `internal` is a text a person reviewed. `sha256` is of the UTF-8 text the tool returns, so changing the document means
 reviewing it again and changing the hash. `outside` is written by someone else and has no hash. An ID is printable
-text with no spaces around it. `outside_hold_hours` is required with a list: a whole number from 1 to 8760.
+text with no spaces around it. `outside_hold_hours` is required with a list: a whole number from 24 to 8760. It may not be fewer than 24, the longest
+a review can stay open (`MAX_HOURS` in `reviews.py`), because a change must stay held at least until the review the read
+happened in has closed (see "After an outside read").
 
 - An ID that is not exactly on the list is blocked before the tool runs. So is every document when there is no context.
 - The tool must return a plain `str`. An internal one must have the listed SHA-256. Anything else, and any error from
@@ -858,6 +860,14 @@ block. Nothing else the server sent is passed on. A refused document is `failed`
 that leaves the level unchanged, if the agent or any agent in its team was allowed to read an outside document in the
 `outside_hold_hours` before the request. The limits still come first: a change that breaks one is blocked.
 
+- A change stays held for `outside_hold_hours` after the read, or until the review the read happened in has closed,
+  whichever is later. A review lasts at most 24 hours and the setting is at least 24, so the hours alone do that and
+  there is no separate rule for the review. The settings file is refused below 24; `Documents` itself can still be built
+  with fewer hours in a unit test. When the hours end, a new review that covers the item lets the change run. A new
+  review opened more than 24 hours after the read, by a person or by the scheduled launcher, lets the change run, and
+  once the timer is on it opens reviews by itself. The document stays readable by the agent in its own conversation or
+  notes, but the hold ends all the same. `test_outside_review.py` covers a read in a review that was closed, in one that
+  ran out, and in none, at 23 hours 59 and at 24 hours 1.
 - The team comes from the agents file (see "Proxy"), never from the caller. A mapping loaded on its own has its agent's
   name as its team. A line counts if its agent is this agent or its recorded team is this agent's team, for the same
   client. Case, character width and surrounding space do not tell two names apart.

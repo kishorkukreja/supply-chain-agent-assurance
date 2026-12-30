@@ -31,6 +31,7 @@ NO_MEMORY = "none"
 MEMORY_KEYS = {"kinds", "max_text_length"}
 DOCUMENTS_KEYS = {"list", "outside_hold_hours"}
 MAX_OUTSIDE_HOLD_HOURS = 8760
+MAX_REVIEW_HOURS = 24  # the longest a review can stay open (guard/reviews.py: MAX_HOURS). Here so settings need not import reviews
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_HOLD_HOURS = 8760  # one year
 MAX_DEMAND_READ_HOURS = 8760
@@ -278,9 +279,12 @@ def _documents(path: Path, value: object) -> Documents:
     if not isinstance(value["list"], dict):
         raise SettingsError(f"{path}: documents.list must be a mapping of document ID to its entry")
     hours = value["outside_hold_hours"]
-    if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= MAX_OUTSIDE_HOLD_HOURS:
-        raise SettingsError(f"{path}: documents.outside_hold_hours must be a whole number from 1 to "
-                            f"{MAX_OUTSIDE_HOLD_HOURS}; got {hours!r}")
+    if isinstance(hours, bool) or not isinstance(hours, int) or not MAX_REVIEW_HOURS <= hours <= MAX_OUTSIDE_HOLD_HOURS:
+        # A review can stay open for MAX_REVIEW_HOURS, and a change must stay held at least until the review in which
+        # the outside document was read has closed. The hours alone give that, so they may not be fewer.
+        raise SettingsError(f"{path}: documents.outside_hold_hours must be a whole number from {MAX_REVIEW_HOURS} to "
+                            f"{MAX_OUTSIDE_HOLD_HOURS}, because a review can stay open for {MAX_REVIEW_HOURS} hours and a "
+                            f"change must stay held at least until the review the read happened in has closed; got {hours!r}")
     return Documents(tuple(_document(path, name, spec) for name, spec in value["list"].items()), hours)
 
 
