@@ -21,6 +21,7 @@ from types import SimpleNamespace
 import pytest
 import yaml
 
+import guard.review_run
 from guard.audit import AuditLog
 from guard.change_record import ChangeRecord
 from guard.review_run import SIGNALS, Relay, run_in_review
@@ -447,8 +448,11 @@ def test_the_printed_close_command_works_when_pasted_into_bash_and_shows_no_raw_
 
 
 @pytest.mark.parametrize("number", [signal.SIGHUP, signal.SIGQUIT, signal.SIGUSR2], ids=lambda n: n.name)
-def test_a_signal_before_the_command_starts_means_it_never_starts_and_the_review_is_closed(world, tmp_path, number):
-    marker, seen = tmp_path / "started", []
+def test_a_signal_before_the_command_starts_means_it_never_starts_and_the_review_is_closed(
+    world, tmp_path, monkeypatch, number,
+):
+    marker, seen, started = tmp_path / "started", [], []
+    monkeypatch.setattr(guard.review_run.subprocess, "Popen", lambda *args, **more: started.append(args))
     before = {number: signal.getsignal(number) for number in SIGNALS}
 
     def open_it():
@@ -462,7 +466,7 @@ def test_a_signal_before_the_command_starts_means_it_never_starts_and_the_review
                             now=datetime.now(timezone.utc))
 
     code = run_in_review(python(WRITES_A_FILE, str(marker)), open_it, close_it, lambda review: "close it")
-    assert code == 128 + number and not marker.exists()
+    assert code == 128 + number and started == [] and not marker.exists()
     assert seen == [1] and reviews(world)[0].closed_by == PERSON
     assert {number: signal.getsignal(number) for number in before} == before  # the earlier handlers are back
 
