@@ -325,10 +325,22 @@ class QueueTransaction:
 
     def open_match(self, request: HoldRequest) -> Hold | None:
         """The open hold that this call would find, or None. A running or raised one comes first."""
+        found = self.unfinished(request.client, request.agent, request.tool, request.args)
+        if found is not None:
+            return found
+        found = self._select(f"fingerprint = ? AND status IN ({_quoted(OPEN)})", (request.fingerprint,))
+        return found[0] if found else None
+
+    def unfinished(self, client: str, agent: str, tool: str, args: dict[str, Any]) -> Hold | None:
+        """The running or raised hold for this call, matching only client, agent, tool and arguments, or None.
+
+        Its message or change may already have gone out, so the same call must not be sent again until a person has
+        checked it.
+        """
         found = self._select(
             "status IN ('running', 'raised') AND client = ? AND agent = ? AND tool = ? AND args = ?",
-            (request.client, request.agent, request.tool, canonical(request.args)),
-        ) or self._select(f"fingerprint = ? AND status IN ({_quoted(OPEN)})", (request.fingerprint,))
+            (client, agent, tool, canonical(args)),
+        )
         return found[0] if found else None
 
     def change_status(self, change_id: int) -> str:

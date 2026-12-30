@@ -279,6 +279,10 @@ change it can no longer run.
   change #N. For an approved hold it also says the approval is gone. The decision line names the closed holds.
 - Holds of another agent, client or tool, and holds with any other argument (another reason text, another item), stay
   as they are. A hold that is running or raised is not touched.
+- A hold that is running or raised, for the same client, agent, tool and arguments, stops the change before its row is
+  reserved: the call is blocked with "a person must check hold #N", the same as when it is held. This holds even when a
+  person resolved the hold's change row directly. The hold itself has to be resolved (`resolve`), and a change that is
+  asked again after a verdict of not applied runs.
 - A pending hold's place of the 20 is free again. An approved hold took no place.
 - Within the same run `one_change_per_run` would already stop an approved hold at run time, so for that case this is
   housekeeping with a clearer reason, and the runner no longer finds it. In a later run, if the data still shows the

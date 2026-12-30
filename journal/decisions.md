@@ -521,6 +521,9 @@ These are built in the commits that follow this one.
   has its own wording in the claim, so it gets no such line. If the correcting line cannot be written, the error that
   caused the rollback goes on unchanged, with a note. The sentences about a cancellation that was not committed stay in
   the block reasons.
+- A change that could run by itself is blocked while a running or raised hold exists for the same call, as a held change
+  is, even if a person resolved that hold's change row directly. The hold has to be resolved too. Before, the repeat
+  started a new change row and sent the change a second time.
 
 **Open**
 

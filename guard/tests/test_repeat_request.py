@@ -18,7 +18,7 @@ import numpy as np
 import pytest
 
 from guard import guard as guard_module
-from guard.approvals import approve, details
+from guard.approvals import approve, details, resolve
 from guard.approved import run_approved
 from guard.audit import AuditError
 from guard.change_record import RecordError
@@ -313,6 +313,37 @@ def test_the_hold_step_never_closes_a_running_or_raised_hold(tmp_path, monkeypat
         decision, change, lost = guard_module._hold_change(queue, ctx, request, judged, [])
     assert decision.outcome is Outcome.BLOCK and decision.hold_id == 1 and "a person must check hold #1" in decision.reason
     assert rows(ctx) == [(1, ending)] and len(audit_lines(ctx)) == lines_before and lost is None
+
+
+def raised_hold_whose_change_row_a_person_resolved(tmp_path):
+    """Hold 1 was approved and the tool raised, so it is raised. A person looked at its change row and resolved that row
+    as not applied, but not the hold."""
+    ctx = required(tmp_path)
+    propose(ctx)
+    approved(ctx, 1)
+    with pytest.raises(TimeoutError):
+        run_approved(MAPPING, 1, "propose_policy_change", args(101), FakeTool(error=TimeoutError()), ctx)
+    ctx.record.resolve(1, False, "checked in the planning system", ctx.clock())
+    return ctx
+
+
+def test_a_raised_hold_whose_change_row_was_resolved_directly_is_not_sent_again(tmp_path):
+    ctx = raised_hold_whose_change_row_a_person_resolved(tmp_path)
+    read_demand_later(ctx)  # the change now needs nobody
+    again, tool = propose(ctx)
+    assert again.outcome is Outcome.BLOCK and tool.calls == [] and again.hold_id == 1, again.reason
+    assert "a person must check hold #1" in again.reason
+    assert rows(ctx) == [(1, "raised")] and change_rows(ctx) == [(1, SKU, "not_applied")]
+
+
+def test_the_change_is_allowed_again_once_a_person_has_resolved_the_hold_as_not_applied(tmp_path):
+    ctx = raised_hold_whose_change_row_a_person_resolved(tmp_path)
+    read_demand_later(ctx)
+    assert propose(ctx)[0].outcome is Outcome.BLOCK
+    resolve(ctx.settings, ctx.holds, ctx.audit, 1, APPROVERS[0], False, "checked in the planning system", ctx.clock())
+    again, tool = propose(ctx)
+    assert again.allowed and len(tool.calls) == 1, again.reason
+    assert rows(ctx) == [(1, "not_applied")] and change_rows(ctx) == [(1, SKU, "not_applied"), (2, SKU, "done")]
 
 
 # --- A full queue -------------------------------------------------------------------------------------------------------

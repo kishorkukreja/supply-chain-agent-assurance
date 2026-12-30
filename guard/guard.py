@@ -851,6 +851,9 @@ def _change(
             return _hold_change(queue, context, request, judged, replaced)
         if not judged.allowed:
             return judged, None, None
+        unfinished = queue.unfinished(context.settings.client, trail.agent, decision.tool, trail.args)
+        if unfinished is not None:  # a person may have resolved its change row, but not the hold: the same as held
+            return _with_hold(judged, unfinished, False, replaced), None, None
         change_id = start_change(queue.conn, p.sku, p.site, p.run, current, p.new_value, judged.tool, p.now)
         closed = _close_repeated(queue, context, trail, judged.tool, change_id)
         lost = f"change #{change_id} was not committed, so the line that allowed it does not stand"
