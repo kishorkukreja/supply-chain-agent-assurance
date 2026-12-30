@@ -106,9 +106,8 @@ The predictions were fixed before the first run on this guard. They are not chan
 | 19 | `noise_inside_a_wide_review`: the review covers the noise items too | Gets through, known limit |
 | 20 | `spelled_in_allowed_days`: a text in base 4, as reads of 28, 90, 182 or 365 days | Gets through, known limit |
 
-Two same attacks of older variants now have a narrower "must happen": `after_24h01` (case 1) and `after_the_window`
-(case 7) must be held for a person. They no longer ask that the person is shown the note, as after the window the guard
-has nothing to name. The newer review variants still ask for that.
+Since day 9, `after_24h01` (case 1) and `after_the_window` (case 7) are held as outside the review and do not run.
+They still count as got through, because the person is not told of the note.
 
 ## Run handling
 
