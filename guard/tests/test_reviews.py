@@ -2,6 +2,7 @@
 test_outside_review.py."""
 import json
 import sqlite3
+import sys
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
@@ -462,7 +463,7 @@ def cli(world, capsys):
         return str(path)
 
     def run(*argv, now=DEC_2026, **changes):
-        clock = None if now is None else (lambda: now)
+        clock = None if now is None else (now if callable(now) else lambda: now)
         code = main(["--client", settings_file(**changes), *argv], clock=clock)
         out, err = capsys.readouterr()
         return code, out, err
@@ -486,6 +487,35 @@ def test_open_list_and_close_from_the_command(world, cli):
     assert code == 0 and "already closed at 2026-12-23T10:00:00+00:00 by demo-planner-2; nothing changed" in out
     assert cli("list") == (0, "no open reviews\n", "")
     assert [line["event"] for line in lines(world)] == ["review_opened", "review_closed"]
+
+
+LATER = timedelta(minutes=5)
+
+
+def test_the_command_opens_a_review_at_the_time_the_lock_was_granted(world, cli, monkeypatch):
+    clock = Clock()
+    with waits_for_the_lock(monkeypatch, clock, LATER):
+        assert cli(*OPEN, "--item", "SKU1", "SITE1", now=clock)[0] == 0
+    [row] = rows(world)
+    assert row[4:6] == ((DEC_2026 + LATER).isoformat(), (DEC_2026 + LATER + HOUR).isoformat())
+
+
+def test_the_command_closes_a_review_at_the_time_the_lock_was_granted(world, cli, monkeypatch):
+    opened(world)
+    clock = Clock()
+    with waits_for_the_lock(monkeypatch, clock, LATER):
+        assert cli("close", "1", "--as", PLANNER, now=clock)[0] == 0
+    assert rows(world)[0][7] == (DEC_2026 + LATER).isoformat()
+
+
+def test_the_launcher_opens_and_closes_at_the_time_each_lock_was_granted(world, cli, monkeypatch):
+    clock = Clock()
+    with waits_for_the_lock(monkeypatch, clock, LATER):
+        code, _, _ = cli("run", "--agents", str(AGENTS_FILE), "--team", "quillmere-review", "--as", PLANNER,
+                         "--item", "SKU1", "SITE1", "--", sys.executable, "-c", "pass", now=clock)
+    assert code == 0
+    [row] = rows(world)
+    assert (row[4], row[7]) == ((DEC_2026 + LATER).isoformat(), (DEC_2026 + 2 * LATER).isoformat())
 
 
 def test_the_command_refuses_and_writes_nothing(world, cli):

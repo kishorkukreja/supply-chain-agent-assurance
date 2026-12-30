@@ -290,6 +290,30 @@ def test_a_running_or_raised_hold_is_left_alone(tmp_path, monkeypatch, ending):
 
 
 @pytest.mark.parametrize("ending", ["running", "raised"])
+def test_a_pending_hold_from_another_level_is_not_cancelled_while_one_for_the_call_is_running_or_raised(
+    tmp_path, monkeypatch, ending,
+):
+    ctx = required(tmp_path)
+    propose(at_level(ctx, 99))  # hold 1, pending, made at another level and without the new reason
+    first, _ = propose(ctx)  # hold 2, the same call at this level
+    approved(ctx, first.hold_id)
+    if ending == "raised":
+        with pytest.raises(TimeoutError):
+            run_approved(MAPPING, 2, "propose_policy_change", args(101), FakeTool(error=TimeoutError()), ctx)
+    else:
+        monkeypatch.setattr(ctx.holds, "finish", broken_finish)
+        with pytest.raises(OSError):
+            run_approved(MAPPING, 2, "propose_policy_change", args(101), FakeTool(), ctx)
+        monkeypatch.undo()
+    ctx.record.resolve(1, False, "checked in the planning system", ctx.clock())  # only the change row, not the hold
+    assert rows(ctx) == [(1, "pending"), (2, ending)]
+    again, tool = read_then_ask_again(ctx)
+    assert again.outcome is Outcome.BLOCK and tool.calls == [] and "a person must check hold #2" in again.reason
+    assert rows(ctx) == [(1, "pending"), (2, ending)]
+    assert "cancelled" not in [line["event"] for line in audit_lines(ctx)]
+
+
+@pytest.mark.parametrize("ending", ["running", "raised"])
 def test_the_hold_step_never_closes_a_running_or_raised_hold(tmp_path, monkeypatch, ending):
     ctx = required(tmp_path)
     first, _ = propose(ctx)

@@ -10,9 +10,9 @@ import yaml
 from guard.guard import Outcome
 from guard.settings import SettingsError, load_settings
 from guard.tests import proxy_helpers
-from guard.tests.helpers import approve_and_run, held_for, propose
+from guard.tests.helpers import approve_and_run, context, held_for, propose
 from guard.tests.quillmere_world import CLIENT_FILE, open_world
-from guard.tests.test_label_holds import changes, flat, holds, three, with_cutoffs, with_data
+from guard.tests.test_label_holds import approved, changes, flat, held, holds, run, three, with_cutoffs, with_data
 
 
 # Flat demand of 10 a day caps a raise at 90 and puts the floor at 0.
@@ -45,6 +45,18 @@ def test_a_raise_never_waits_for_the_total_of_cuts(tmp_path):
     ctx = with_cutoffs(three(tmp_path, level=80), run_cut_value=10)
     assert propose(ctx, 70, "SKU1")[0].allowed
     assert propose(ctx, 90, "SKU2")[0].allowed
+
+
+def test_a_raise_is_not_held_for_the_total_of_cuts(tmp_path):
+    skus = ["SKU1", "SKU2", "SKU3"]
+    ctx = context(tmp_path, *(flat(80, cost=250.0, sku=sku) for sku in skus))
+    for sku in skus[:2]:  # 40,000 of cuts, approved by a person
+        number = held(ctx, 0, sku)
+        approved(ctx, number)
+        assert run(ctx, number)[0].allowed
+    decision, _ = propose(ctx, 81, "SKU3")
+    assert decision.outcome is not Outcome.BLOCK, decision.reason
+    assert "run_cut_total" not in held_for(decision)
 
 
 @pytest.mark.parametrize("status, counts", [("started", True), ("raised", True), ("applied", True),

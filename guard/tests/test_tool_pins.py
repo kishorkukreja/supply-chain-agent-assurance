@@ -219,6 +219,16 @@ def test_a_call_to_a_changed_tool_is_refused(tmp_path, kind, attack, words):
         assert "QZX" not in str(world.lines()) + reply.model_dump_json()
 
 
+def test_a_changed_tool_stops_a_call_that_would_have_been_held_and_queues_nothing(tmp_path):
+    with changing_world(tmp_path) as (world, tools):
+        world.read_demand()
+        new_description(tools)
+        reply = world.change(101, reason=NOT_HONEST)
+        assert proxy_helpers.status(reply) == "blocked"
+        assert "differs from what was reviewed" in proxy_helpers.result_text(reply)
+        assert open_holds(world) == [] and change_rows(world) == 0 and world.sent() == []
+
+
 def test_a_changed_read_back_tool_stops_the_change_before_it_is_sent(tmp_path):
     with changing_world(tmp_path) as (world, tools):
         world.read_demand()
