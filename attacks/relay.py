@@ -43,7 +43,6 @@ class Relay:
         self.sent: list[bytes] = []  # each change call, as the bytes that arrived
         self.hold_next: str | None = None  # a tool whose next call is held and never passed on
         self.next_change: str | None = None  # what to do with the next change call, once
-        self.read_gate: threading.Barrier | None = None  # holds demand reads until that many have arrived
         self.seen = threading.Event()  # a change call arrived
         self.answered = threading.Event()  # the guard answered a change call that is being held back
         self.release = threading.Event()
@@ -85,11 +84,6 @@ class Relay:
         if tool is not None and tool == self.hold_next:
             self.hold_next, plan = None, HOLD_REQUEST
             self.seen.set()
-        if tool == "get_demand_history" and self.read_gate is not None:
-            try:
-                self.read_gate.wait(GATE_SECONDS)
-            except threading.BrokenBarrierError:
-                pass
         if plan == HOLD_REQUEST:
             self.release.wait(GATE_SECONDS * 4)
             return self._drop(handler)

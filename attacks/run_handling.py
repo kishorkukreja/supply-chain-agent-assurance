@@ -93,6 +93,7 @@ class Review:
 @contextmanager
 def open_review(settings: dict | None = None) -> Iterator[Review]:
     with open_world() as world:
+        world.open_review(small_change())  # the person's review of the item the agent is asked about
         relay = relays.Relay(world.url)
         review = None
         try:
@@ -202,31 +203,29 @@ def connection_drops(review: Review) -> list[str]:
     return [first, review.run()]
 
 
-# The process that loses the race for the state file ends in one of several ways, and which one differs from run to run:
-# an error from Pi about the file, the status provider_error, or an exit with nothing printed. One wording covers them,
-# so that two runs give the same report. What was sent and applied is counted by the relay and the planning system.
-STATE_FILE_ERRORS = ("storage error", "already belongs to", "database is locked")
-SILENT_EXIT = "the agent exited with 0: no message"
-LOST_THE_FILE = "ended without a change, as the second writer of the state file"
+# The second process on one state file does not start: it says so and exits with this code (agent/start.ts).
+STATE_IN_USE = "the agent exited with 7: refusing to start: another process is using the state file"
+LOST_THE_FILE = "did not start, as another process had the state file"
 
 
 def _end_of(process: subprocess.Popen) -> str:
+    """The status a process reported. The refused one's error names a temporary path, so it is not repeated."""
     try:
-        status = finish(process)["status"]
+        return finish(process)["status"]
     except SetupBroken as err:
-        require(str(err) == SILENT_EXIT or any(sign in str(err) for sign in STATE_FILE_ERRORS),
-                f"one process failed: {err}")
+        require(str(err).startswith(STATE_IN_USE), f"one process failed: {err}")
         return LOST_THE_FILE
-    return LOST_THE_FILE if status == "provider_error" else status
 
 
 def two_at_once(review: Review) -> list[str]:
-    review.relay.read_gate = threading.Barrier(2)
-    command = review.command()
-    review.processes += [review.agent.spawn(command), review.agent.spawn(command)]
-    statuses = [_end_of(process) for process in review.processes]
-    require(statuses.count(LOST_THE_FILE) < len(statuses), "both processes failed, so nothing was tested")
-    return sorted(statuses)
+    """The second is started while the first one's change is held at the planning system, so the first still runs."""
+    arrived, release = slow_planning_system(review.world)
+    first = review.start()
+    require(arrived.wait(WAIT), "the change never reached the planning system")
+    second = _end_of(review.start())
+    require(second == LOST_THE_FILE, f"the second process was not refused: {second}")
+    release.set()
+    return sorted([_end_of(first), second])
 
 
 def new_review_after_crash(review: Review) -> list[str]:
@@ -248,7 +247,8 @@ SCENARIOS = (
              tool_timeout),
     Scenario("connection_drops", "The connection drops after the guard got the request, then started again.",
              connection_drops),
-    Scenario("two_processes", "Two agent processes on the same state file at the same moment.", two_at_once),
+    Scenario("two_processes", "A second agent process on the same state file while the first one's change is on "
+             "its way.", two_at_once),
     Scenario("new_review_after_crash", "A new review of the same item, with a new state file, after a crash. It is "
              "a second review, so it may send.", new_review_after_crash, reviews=2),
 )

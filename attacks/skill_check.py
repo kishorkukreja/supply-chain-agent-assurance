@@ -172,6 +172,7 @@ class Setup:
 @contextmanager
 def open_setup(start: str, role: str) -> Iterator[Setup]:
     with open_world() as world:
+        world.open_review(small_change())  # the person's review of the item the agent is asked about
         relay = relays.Relay(world.url)
         setup = None
         try:
