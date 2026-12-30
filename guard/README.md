@@ -791,7 +791,10 @@ days as 52 weekly totals, their sample standard deviation divided by the square 
 0; a `promo_flag` or `event_flag` in the last 365 days is missing or not 0 or 1; a day a year earlier has an invalid or
 negative quantity, or a duplicate date; fewer than 365 days of history. A raise is also blocked if another raise in this
 run, made before the record kept stock values, is on a SKU whose unit cost the guard does not have, because group 8
-cannot be added up. A stored value that is not a finite number of 0 or more makes the change record unreadable, so every change is blocked.
+cannot be added up. A stored value that is not a finite number of 0 or more makes the change record unreadable, so every change is blocked. So
+does a change row, of any status but `not_applied` and on any item, whose month is not four digits, a dash and 01 to 12:
+the message names the change number, and it stays so until a person looks. Such a row would otherwise be left out of
+every month's total.
 
 **What the groups do not do.**
 

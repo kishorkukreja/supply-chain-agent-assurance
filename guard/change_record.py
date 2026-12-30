@@ -29,7 +29,7 @@ from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import Callable, Iterator, Literal
 
-from guard.limits import previous_run
+from guard.limits import is_run_id, previous_run
 
 SCHEMA_VERSION = "2"
 SCHEMA = """
@@ -272,6 +272,7 @@ def _read_state(conn: sqlite3.Connection, sku: str, site: str, run: str, level_a
         raise RecordError(f"change record holds an invalid level {recorded!r} for {sku} at {site}")
     month_before = previous_run(run)
     raised_before = tuple(_raised(conn, sku, site, month) for month in (month_before, previous_run(month_before)))
+    _check_runs(conn)
     moves = _run_moves(conn, run)
     return RecordState(recorded, unresolved[0] if unresolved else None, used[0] if used else None, raised_before,
                        run_raises=tuple(move for move in moves if move[2] > move[1]),
@@ -296,6 +297,13 @@ def _raised(conn: sqlite3.Connection, sku: str, site: str, run: str) -> bool:
         if not (_is_level(old) and _is_level(new)):
             raise RecordError(f"change record holds an invalid level for {sku} at {site} in run {run}")
     return any(new > old for old, new in rows)
+
+
+def _check_runs(conn: sqlite3.Connection) -> None:
+    """Every row that counts, on any item, must name a month. A damaged one would be left out of every month's total."""
+    for change_id, run in conn.execute("SELECT id, run_id FROM changes WHERE status != 'not_applied' ORDER BY id"):
+        if not is_run_id(run):
+            raise RecordError(f"change record holds change #{change_id} with a month that cannot be read: {run!r:.40}")
 
 
 def _run_moves(conn: sqlite3.Connection, run: str) -> list[Move]:

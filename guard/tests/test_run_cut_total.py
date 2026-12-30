@@ -76,6 +76,29 @@ def test_a_stored_value_that_cannot_be_used_blocks_every_change(tmp_path, stored
     assert len(changes(ctx)) == 1 and holds(ctx) == []
 
 
+@pytest.mark.parametrize("damaged", ["2026-1", "", "????-??", "2026-13", "2026-00", "2026-12 ", "\u0662\u0660\u0662\u0666-12"],
+                         ids=["short", "empty", "marks", "month 13", "month 0", "space", "other digits"])
+@pytest.mark.parametrize("status", ["started", "done", "raised", "applied"])
+def test_a_change_with_a_damaged_month_blocks_every_change(tmp_path, damaged, status):
+    ctx = three(tmp_path, level=80, cost=240.0)
+    cut_to_zero_after_approval(ctx, "SKU1")  # 19,200
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute("UPDATE changes SET run_id = ?, status = ?", (damaged, status))
+    for new, sku in ((76, "SKU2"), (90, "SKU3")):  # a cut and a raise, on other items
+        decision, tool = propose(ctx, new, sku)
+        assert decision.outcome is Outcome.BLOCK and "cannot be trusted" in decision.reason, decision.reason
+        assert "change #1" in decision.reason and tool.calls == []
+    assert len(changes(ctx)) == 1
+
+
+def test_a_change_a_person_found_did_not_reach_the_planning_system_is_not_read_for_its_month(tmp_path):
+    ctx = three(tmp_path, level=80)
+    assert propose(ctx, 20, "SKU1")[0].allowed
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute("UPDATE changes SET run_id = '????-??', status = 'not_applied'")
+    assert propose(ctx, 20, "SKU2")[0].allowed
+
+
 def test_raises_neither_count_nor_reduce_the_total(tmp_path):
     ctx = with_cutoffs(three(tmp_path, level=80), run_cut_value=100)
     assert propose(ctx, 10, "SKU1")[0].allowed  # a cut of 70
