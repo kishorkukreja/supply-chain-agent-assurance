@@ -146,6 +146,31 @@ def test_a_review_closed_while_the_clock_ran_ahead_ends_at_the_confirmed_time(tm
     assert query(ctx, "SELECT closed_at, closed_by FROM reviews") == [(DEC_2026.isoformat(), APPROVERS[0])]
 
 
+@pytest.mark.real_reviews
+def test_the_confirm_closes_the_clients_reviews_and_leaves_another_clients_reviews_as_they_were(tmp_path):
+    clock = Clock(DEC_2026 - HOUR)
+    ctx = context(tmp_path, item(), clock=clock)
+    add_table(ctx.record.path)
+    columns = "client, team, pairs, opened_at, expires_at, opened_by, closed_at, closed_by"
+    pairs = f'[["{SKU}", "{SITE}"]]'
+    sql(ctx, f"INSERT INTO reviews ({columns}) VALUES "  # one opened later than the confirmed time, one only closed later
+             f"('test-client', '{MAPPING.team}', '{pairs}', '{(DEC_2026 + HOUR).isoformat()}', "
+             f"'{(DEC_2026 + 3 * HOUR).isoformat()}', 'a', NULL, NULL), "
+             f"('test-client', '{MAPPING.team}', '{pairs}', '{(DEC_2026 - HOUR).isoformat()}', "
+             f"'{(DEC_2026 + HOUR).isoformat()}', 'a', '{(DEC_2026 + 2 * HOUR).isoformat()}', 'a')")
+    sql(ctx, f"INSERT INTO reviews ({columns}) SELECT 'other-client', {columns.removeprefix('client, ')} FROM reviews")
+    sql(ctx, f"UPDATE guard_clock SET latest_seen = {to_real(DEC_2026 + 2 * HOUR)!r}")
+    theirs = query(ctx, "SELECT * FROM reviews WHERE client = 'other-client' ORDER BY id")
+    assert len(theirs) == 2
+    clock.now = DEC_2026
+    assert confirm(ctx)
+    assert query(ctx, "SELECT * FROM reviews WHERE client = 'other-client' ORDER BY id") == theirs
+    assert query(ctx, "SELECT id, closed_at, closed_by FROM reviews WHERE client = 'test-client' ORDER BY id") == [
+        (1, (DEC_2026 + HOUR).isoformat(), APPROVERS[0]), (2, DEC_2026.isoformat(), APPROVERS[0])]
+    [line] = cleanup_lines(ctx)
+    assert line["measures"] == {"kind": "reviews closed", "count": 2, "ids": [1, 2]}
+
+
 def test_an_approval_given_while_the_clock_ran_ahead_is_cancelled_by_the_confirm(tmp_path):
     clock = Clock()
     ctx = ctx_of(tmp_path, clock)

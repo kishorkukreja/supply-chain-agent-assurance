@@ -547,6 +547,15 @@ def test_each_bad_demand_read_value_is_refused(tmp_path, value):
 # --- Two agents through the proxy ------------------------------------------------------------------------------------
 
 
+def demand_mapping(tmp_path, name, filename):
+    """The test mapping with item_lookup as the only tool that reads the demand dataset, so the proxy accepts it."""
+    path = mapping_file(tmp_path, name=name, filename=filename)
+    doc = yaml.safe_load(path.read_text())
+    doc["tools"]["item_lookup"]["params"]["dataset"] = "demand_daily"
+    path.write_text(yaml.safe_dump(doc))
+    return load_test_mapping(path)
+
+
 def test_one_agents_read_does_not_cover_another_agents_change(tmp_path):
     from guard.proxy import Agent, GuardProxy
     from guard.upstream import Upstream
@@ -555,9 +564,9 @@ def test_one_agents_read_does_not_cover_another_agents_change(tmp_path):
     try:
         ctx = required(tmp_path)
         ctx = replace(ctx, settings=replace(
-            ctx.settings, demand_read=DemandRead("items", "sku", "site_id", 24, "value", 28, ALL_DAYS)))
-        writer_a = load_test_mapping(mapping_file(tmp_path, name="made-up-writer-a", filename="a.yaml"))
-        writer_b = load_test_mapping(mapping_file(tmp_path, name="made-up-writer-b", filename="b.yaml"))
+            ctx.settings, demand_read=DemandRead("demand_daily", "sku", "site_id", 24, "value", 28, ALL_DAYS)))
+        writer_a = demand_mapping(tmp_path, "made-up-writer-a", "a.yaml")
+        writer_b = demand_mapping(tmp_path, "made-up-writer-b", "b.yaml")
         agents = [Agent(AGENT_ENV, TOKEN, writer_a), Agent(OTHER_ENV, OTHER_TOKEN, writer_b)]
         running = ThreadApp(GuardProxy(ctx, agents, Upstream(tools.url, KEY, timeout=5.0)).app())
         try:

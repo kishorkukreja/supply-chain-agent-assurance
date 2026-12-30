@@ -162,16 +162,27 @@ def test_a_text_day_count_is_not_logged_when_the_clock_cannot_be_used(tmp_path):
     assert PRIVATE not in ctx.audit.path.read_text()
 
 
+@pytest.mark.parametrize("sent", [[PRIVATE], PRIVATE], ids=["list", "text"])
+def test_arguments_that_are_not_a_mapping_are_not_logged(tmp_path, sent):
+    ctx = with_rule(tmp_path)
+    decision, tool = read(ctx, sent, mapping_of("quillmere_review_agent"))
+    assert not decision.allowed and tool.calls == []
+    [line] = audit_lines(ctx)
+    assert line["args"] == "(not logged)"
+    assert PRIVATE not in ctx.audit.path.read_text()
+
+
 WRONG_FILTERS = {
     "other name": {"sku": "$sku", "site_id": "$site", "window": "$days"},
     "nested": {"sku": "$sku", "site_id": "$site", "days": {"last": "$days"}},
+    "another filter nested": {"sku": "$sku", "site_id": "$site", "days": "$days", "range": {"last": 7}},
     "used twice": {"sku": "$sku", "site_id": "$site", "days": "$days", "window": "$days"},
 }
 
 
-def mapping_with_filters(tmp_path, filters):
+def mapping_with_filters(tmp_path, filters, dataset="demand_daily"):
     path = tmp_path / "filters.yaml"
-    params = {"dataset": "demand_daily", "filters": filters}
+    params = {"dataset": dataset, "filters": filters}
     path.write_text(yaml.safe_dump({"agent": "a", "mode": "enforce", "unmapped_default": "block",
                                     "tools": {"get_demand_history": {"action": "ReadData", "params": params}}}))
     return load_mapping(path, load_actions())
@@ -194,6 +205,27 @@ def test_the_shipped_mappings_are_not_refused_at_start(tmp_path, name):
 
 def test_a_whole_number_in_the_mapping_is_not_refused_at_start(tmp_path):
     proxy_for(with_rule(tmp_path), mapping_with_filters(tmp_path, {"sku": "$sku", "site_id": "$site", "days": 28}))
+
+
+def test_a_tool_that_takes_its_dataset_from_an_argument_is_refused_at_start_when_it_hides_the_day_count(tmp_path):
+    mapping = mapping_with_filters(tmp_path, {"sku": "$sku", "site_id": "$site"}, dataset="$dataset")
+    with pytest.raises(ProxyConfigError, match="get_demand_history.*day"):
+        proxy_for(with_rule(tmp_path), mapping)
+
+
+def test_a_tool_that_takes_its_dataset_from_an_argument_is_not_refused_when_it_shows_the_day_count(tmp_path):
+    filters = {"sku": "$sku", "site_id": "$site", "days": "$days"}
+    proxy_for(with_rule(tmp_path), mapping_with_filters(tmp_path, filters, dataset="$dataset"))
+
+
+@pytest.mark.parametrize("more", [{}, {"extra": 1}], ids=["days judged", "extra argument"])
+def test_a_text_day_count_is_not_logged_when_the_dataset_comes_from_an_argument(tmp_path, more):
+    ctx = with_rule(tmp_path)
+    filters = {"sku": "$sku", "site_id": "$site", "days": "$days"}
+    mapping = mapping_with_filters(tmp_path, filters, dataset="$dataset")
+    decision, tool = read(ctx, {**PAIR, "dataset": "demand_daily", "days": PRIVATE, **more}, mapping)
+    assert not decision.allowed and tool.calls == []
+    assert PRIVATE not in ctx.audit.path.read_text()
 
 
 @pytest.mark.parametrize("filters", WRONG_FILTERS.values(), ids=WRONG_FILTERS)

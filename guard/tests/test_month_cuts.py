@@ -234,6 +234,18 @@ def test_a_cut_that_ran_does_not_count_again_through_its_waiting_twin(tmp_path, 
     assert lines["total with this hold"] == "38400.0"
 
 
+def test_a_change_that_was_not_applied_does_not_make_its_item_and_site_changed(tmp_path, capsys):
+    ctx = four(tmp_path)
+    first, _, shown = cut(ctx, "SKU1"), twin(ctx, "SKU1"), cut(ctx, "SKU4")
+    approved(ctx, first)
+    assert run(ctx, first)[0].allowed
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute("UPDATE changes SET status = 'not_applied' WHERE id = 1")
+    lines = month_lines(show(ctx, tmp_path, capsys, shown))
+    assert (lines["already made"], lines["other cuts waiting"]) == ("0.0", "19200.0")
+    assert "other cuts left out" not in lines and lines["total with this hold"] == "38400.0"
+
+
 def test_the_twin_of_the_hold_shown_is_not_added_to_it(tmp_path, capsys):
     ctx = four(tmp_path)
     cut(ctx, "SKU1")
