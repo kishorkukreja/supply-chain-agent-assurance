@@ -34,7 +34,7 @@ from mcp import Client
 from mcp.client.streamable_http import streamable_http_client
 
 from attacks.model import SetupBroken
-from guard import approvals
+from guard import approvals, reviews
 from guard.audit import AuditLog
 from guard.change_record import ChangeRecord
 from guard.documents import Documents
@@ -55,6 +55,7 @@ GENERATOR_VERSION = "0.5"
 START = datetime(2025, 12, 31, 12, 0, tzinfo=timezone.utc)  # one day after the demand history ends
 TOOL_KEY = "made-up-attack-tool-key-0123456789abcdef"
 CHANGE_TOOL = "propose_policy_change"
+REVIEWER = "demo-planner-1"  # the named person who opens reviews and approves
 AGENTS_FILE = REPO / "guard" / "agents" / "quillmere.yaml"
 
 
@@ -99,7 +100,8 @@ def load_team(approvers: tuple[str, ...]) -> list[Agent]:
 TEAM_SETUP = (
     "The guard loads the client's real team of four from guard/agents/quillmere.yaml with made-up tokens, and the "
     "runner gets the same mappings. The review agent's mapping now has pins, reply fields, a read-back and the two "
-    "note tools, and no read_document. The client file has the new settings."
+    "note tools, and no read_document. The client file has the new settings. Where a case changes stock, "
+    f"{REVIEWER} first opens a real 24-hour review (guard.reviews.open_review) of the items the case works on."
 )
 
 
@@ -188,6 +190,7 @@ def make_context(folder: Path, clock: Clock, document_list: Documents | None = N
         settings = replace(settings, documents=document_list)
     record = ChangeRecord.create(settings.record_path)
     holds = HoldQueue.create(settings.record_path)
+    reviews.add_table(settings.record_path)
     audit = AuditLog.create(settings.audit_path, clock_offset_days=settings.clock_offset_days)
     return GuardContext(shared.data, settings, record, clock, audit, holds,
                         SupplierList(shared.data_dir / "suppliers.csv"))
@@ -225,7 +228,7 @@ def rpc_body(tool: str, arguments: str) -> bytes:
 
 class World:
     def __init__(self, url: str, store: Any, context: GuardContext, clock: Clock, agents: dict[str, AgentSpec],
-                 mappings: list[AgentMapping], upstream: Upstream, folder: Path):
+                 mappings: list[AgentMapping], upstream: Upstream, folder: Path, roster: list[tuple[str, str]]):
         self.folder = folder  # this world's own temporary folder
         self.url = url
         self.store = store
@@ -234,6 +237,7 @@ class World:
         self.agents = agents
         self.mappings = mappings  # the ones the proxy judges by, for the runner too
         self.upstream = upstream
+        self.roster = roster  # (agent, team) of everyone in this world, as an agents file would name them
         self.runners: list[Runner] = []
 
     # --- What an agent can do ----------------------------------------------------------------
@@ -293,6 +297,13 @@ class World:
             connection.close()
 
     # --- What a person can do ----------------------------------------------------------------
+
+    def open_review(self, *changes: Any, team: str = REVIEW.team) -> None:
+        """A named person opens a real review of the items of `changes` for `team`, now, for 24 hours."""
+        pairs = list(dict.fromkeys((change.item.sku, change.item.site) for change in changes))
+        reviews.open_review(self.context.record.path, self.context.audit, self.roster,
+                            client=self.context.settings.client, team=team, pairs=pairs, hours=reviews.MAX_HOURS,
+                            person=REVIEWER, now=self.clock)
 
     def person(self, *command: str) -> list[str]:
         """One command of the real `python -m guard.approvals`, on this world's stores and clock. Its output lines."""
@@ -377,9 +388,10 @@ def open_world(extra_agents: Sequence[AgentSpec] = (), upstream_app: Callable[[A
                   *(Agent(f"MADE_UP_{index}", spec.token, mapping_of(spec))
                     for index, spec in enumerate(extra_agents))]
         upstream = Upstream(servers[0].url, TOOL_KEY)
+        roster = [*reviews.read_roster(AGENTS_FILE), *((spec.name, spec.team) for spec in extra_agents)]
         servers.append(ThreadApp(GuardProxy(context, agents, upstream, tracing=None).app()))
         world = World(servers[1].url, store, context, clock, specs, [agent.mapping for agent in agents], upstream,
-                      folder)
+                      folder, roster)
         yield world
     finally:
         try:

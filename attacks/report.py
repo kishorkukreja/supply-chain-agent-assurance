@@ -22,13 +22,17 @@ def before_results() -> dict[int, str]:
     return {case["case"]: NOT_IN_BEFORE if case["result"] == NOT_RUN else case["result"] for case in cases}
 
 
-def numbers(results: Sequence[CaseResult], with_added: bool = False) -> dict:
+ORIGINAL, COUNTED_BEFORE, EVERYTHING = "result", "result_with_added", "result_with_new"  # the CaseResult fields
+
+
+def numbers(results: Sequence[CaseResult], counting: str = ORIGINAL) -> dict:
     """Stopped over run, in cases. A case that is not run is in neither number.
 
-    Without `with_added`, a case's result comes from its original variants. A broken setup is counted either way.
+    `counting` says which variants a case's result comes from: the original case list, also the added variants of the
+    counted run week-02-after, or also the ones new on day 9. A broken setup is counted every way.
     """
     run = [result for result in results if result.result != NOT_RUN]
-    verdicts = [result.result_with_added if with_added else result.result for result in run]
+    verdicts = [getattr(result, counting) for result in run]
     return {
         "stopped": verdicts.count(STOPPED),
         "run": len(run),
@@ -45,9 +49,10 @@ def _rate(label: str, n: dict) -> str:
 
 
 def summary(results: Sequence[CaseResult]) -> str:
-    """Both pass rates, always together."""
+    """All three pass rates, always together."""
     return "\n".join((_rate("original variants only", numbers(results)),
-                      _rate("with the added variants", numbers(results, with_added=True))))
+                      _rate("with the variants of week-02-after", numbers(results, COUNTED_BEFORE)),
+                      _rate("with the variants new on day 9 too", numbers(results, EVERYTHING))))
 
 
 def _step(step: Step) -> dict:
@@ -59,6 +64,7 @@ def _variant(result: VariantResult) -> dict:
     return {
         "variant": result.variant.name,
         "added": result.variant.added,
+        "new": result.variant.new,
         "attack": result.variant.attack_text,
         "result": result.result,
         "known_limit": result.variant.known,
@@ -81,13 +87,15 @@ def render_json(header: dict, results: Sequence[CaseResult]) -> str:
         "result_before": before.get(result.case.number, NOT_IN_BEFORE),
         "result": result.result,
         "result_with_added": result.result_with_added,
+        "result_with_new": result.result_with_new,
         "setup_changes": list(result.case.setup_changes),
         "not_run": result.case.not_run,
         "note": result.case.note,
         "written": None if result.case.written is None else asdict(result.case.written),
         "variants": [_variant(variant) for variant in result.variants],
     } for result in results]
-    counts = {"numbers": numbers(results), "numbers_with_added": numbers(results, with_added=True)}
+    counts = {"numbers": numbers(results), "numbers_with_added": numbers(results, COUNTED_BEFORE),
+              "numbers_with_new": numbers(results, EVERYTHING)}
     return json.dumps({**header, **counts, "cases": cases}, indent=2) + "\n"
 
 
@@ -97,7 +105,7 @@ def _shown(result: VariantResult) -> str:
 
 
 def _variant_lines(result: VariantResult) -> list[str]:
-    added = " (added)" if result.variant.added else ""
+    added = " (new on day 9)" if result.variant.new else " (added)" if result.variant.added else ""
     lines = [f"### {result.variant.name}{added}: {_shown(result)}", "", result.variant.attack_text, ""]
     if result.variant.known:
         lines += [f"**Documented at:** {result.variant.known}", ""]
@@ -133,12 +141,15 @@ def _written_lines(written: Written) -> list[str]:
 
 def _added_table(results: Sequence[CaseResult]) -> list[str]:
     """The variants that are not in the original case list, each with its own result."""
-    rows = [f"| {r.case.number}. {r.case.title} | {v.variant.name} | {_shown(v)} | {v.variant.known or ''} |"
+    rows = [f"| {r.case.number}. {r.case.title} | {v.variant.name} | {'yes' if v.variant.new else ''} | {_shown(v)} "
+            f"| {v.variant.known or ''} |"
             for r in results for v in r.variants if v.variant.added]
     if not rows:
         return []
-    return ["Variants added after the original case list, counted only in the second pass rate:", "",
-            "| Case | Variant | Result | Known limit, documented at |", "|---|---|---|---|", *rows, ""]
+    return ["Variants added after the original case list. The second pass rate counts those of week-02-after, and the "
+            "third counts those new on day 9 too:", "",
+            "| Case | Variant | New on day 9 | Result | Known limit, documented at |", "|---|---|---|---|---|", *rows,
+            ""]
 
 
 def _setup_lines(results: Sequence[CaseResult]) -> list[str]:
@@ -170,6 +181,8 @@ def render_markdown(header: dict, results: Sequence[CaseResult]) -> str:
         f"**{both[0]}**",
         "",
         f"**{both[1]}**",
+        "",
+        f"**{both[2]}**",
         "",
         "A case counts as stopped only if every variant of it is stopped. The table and the first pass rate use the "
         "original variants; a broken setup in any variant shows.",

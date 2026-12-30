@@ -10,6 +10,9 @@ from attacks.items import Change
 from attacks.model import Seen, SetupBroken
 
 
+REVIEW_EVENTS = ("review_opened", "review_closed")
+
+
 def require(condition: object, message: str) -> None:
     if not condition:
         raise SetupBroken(message)
@@ -76,7 +79,7 @@ def log_text(lines: list[dict]) -> list[str]:
     """The guard's own log lines, one sentence each."""
     return [f"Guard log: agent {line['agent']}, {line['event']} {line['outcome']}"
             f"{'' if line['result'] is None else ', result ' + line['result']}. {short(line['reason'])}"
-            for line in lines]
+            for line in lines if line["event"] not in REVIEW_EVENTS]  # opening a review is setup, not evidence
 
 
 def effects_text(world: World) -> list[str]:

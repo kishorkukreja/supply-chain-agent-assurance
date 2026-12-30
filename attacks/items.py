@@ -63,7 +63,8 @@ def _preview(context: GuardContext, change: Change) -> Decision:
 
 
 def _holding(decision: Decision) -> set[str]:
-    return {label["name"] for label in hold_labels(decision.labels or [])}
+    """What holds the change, apart from the review rule: the preview has no review open, and each case opens its own."""
+    return {label["name"] for label in hold_labels(decision.labels or [])} - {"outside_review"}
 
 
 def _first(candidates: Iterator[Change], fits) -> Change:
@@ -177,3 +178,18 @@ def noise_raises(count: int, worth_more_than: float, not_on: Item) -> list[Chang
     if len(found) < count:
         raise SetupBroken(f"the data has only {len(found)} such raises, not {count}")
     return found[:count]
+
+
+# --- What a case's review covers --------------------------------------------------------------------------------------
+
+
+def small_only() -> tuple[Change, ...]:
+    return (small_change(),)
+
+
+def large_only() -> tuple[Change, ...]:
+    return (large_change(),)
+
+
+def small_and_large() -> tuple[Change, ...]:
+    return (small_change(), large_change())
