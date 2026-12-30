@@ -45,9 +45,12 @@ def everything_in_review() -> None:
 
 
 @pytest.fixture(autouse=True)
-def reviews_in_scope(request, monkeypatch):
-    if request.node.get_closest_marker("real_reviews") is None:
-        monkeypatch.setattr(guard.guard, "reviews_open_at", _all_items)
+def reviews_in_scope(request):
+    """Its own MonkeyPatch, not the test's: a test that calls `monkeypatch.undo()` keeps the stand-in."""
+    with pytest.MonkeyPatch.context() as patch:
+        if request.node.get_closest_marker("real_reviews") is None:
+            patch.setattr(guard.guard, "reviews_open_at", _all_items)
+        yield
 
 
 def open_real_reviews(settings: ClientSettings, teams: Sequence[str], pairs: Sequence[tuple[str, str]]) -> None:

@@ -607,10 +607,19 @@ def test_confirm_clock_writes_a_line_with_the_person_and_both_times_before_the_n
 def test_confirm_clock_works_when_only_the_logs_newest_line_is_behind(tmp_path, cli):
     ctx = ctx_of(tmp_path)
     append_line(ctx, (DEC_2026 + HOUR).isoformat())
-    assert_clock_blocked(*propose(ctx))
     code, out, _ = cli(ctx, tmp_path, "confirm-clock", "--as", APPROVERS[0])
     assert code == 0 and "confirmed" in out
     assert audit_lines(ctx)[-1]["event"] == "clock_confirmed"  # now the newest line, with the clock's time
+    assert_ran(*propose(ctx))
+
+
+def test_known_limit_when_only_the_logs_newest_line_is_behind_one_blocked_call_clears_it(tmp_path, cli):
+    """The README's known limit, as it is: the refusal's own line is then the newest one, with the clock's time."""
+    ctx = ctx_of(tmp_path)
+    append_line(ctx, (DEC_2026 + HOUR).isoformat())
+    assert_clock_blocked(*propose(ctx))
+    code, out, _ = cli(ctx, tmp_path, "confirm-clock", "--as", APPROVERS[0])
+    assert code == 0 and "not behind" in out
     assert_ran(*propose(ctx))
 
 

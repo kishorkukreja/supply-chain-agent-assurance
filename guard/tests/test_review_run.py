@@ -24,6 +24,7 @@ import yaml
 import guard.review_run
 from guard.audit import AuditLog
 from guard.change_record import ChangeRecord
+from guard.read_record import add_tables
 from guard.review_run import SIGNALS, Relay, run_in_review
 from guard.reviews import add_table, close_review, main, open_at, open_review, read_reviews, read_roster
 from guard.settings import REPO_DIR
@@ -70,6 +71,7 @@ def world(tmp_path):
     ChangeRecord.create(record)
     AuditLog.create(audit)
     add_table(record)
+    add_tables(record)
     doc = {
         "client": CLIENT, "ordering_interval_days": 7, "run_length": "calendar_month", "timezone": "UTC",
         "history_days": 365, "record_path": str(record), "audit_path": str(audit), "shelf_life_divisor": 3,
