@@ -139,6 +139,8 @@ The attack tests stay out of a plain `pytest`. Run `pytest attacks/tests` before
 
 **Next.** Kish confirms the 20 cases, or changes them. Everything that still gets through, case 6 and case 17 included, is documented as a known limit, to be decided with Kish on 30 Dec.
 
+*Replaced on 29 Dec:* Kish picked "Fix four, accept the rest", relayed by Command Centre. What was fixed and what was accepted is under Day 9 below.
+
 ## Day 9, 29 and 30 Dec: changes outside the review, and what the reviewers broke
 
 The work is on the branch `day-09-review-scope`. The risk card for the day is a draft that Kish has not confirmed.

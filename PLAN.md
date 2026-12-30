@@ -68,6 +68,9 @@ Work we decided to leave for now. Each line says why it waits and what should br
 - **The attacks that still get through.** All are documented as known limits, to be decided with Kish on 30 Dec: a false
   note saved with no outside read (case 6), a true number used for a false claim (case 17), and the harder versions of
   cases 1, 5, 6, 7, 11, 14, 15, 17, 19 and 20. The list is in `attacks/results/week-02-after.md`.
+  *Replaced on 29 Dec:* Kish picked "Fix four, accept the rest", relayed by Command Centre. Cases 1 and 7 (one choice),
+  14, 19 and 20 are fixed on the branch `day-09-review-scope`. Cases 6, 11, 15 and 17, and cuts split over two months in
+  case 14, are accepted as known limits. The harder version of case 5 is now held, because the item is outside the review.
 - **Turning the scheduled run on.** It was built on day 8 and is switched off. Before it starts, Kish picks the time and
   sets a daily cost cap.
 - **An evaluation set for the agent's decisions.** It needs the simulator to judge what a decision led to. Part of week 3.

@@ -485,7 +485,7 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   It is in the guard's threat model, row 15. The same goes for everything else that still gets through: case 17
   (`true_number_false_claim`) and the versions added later in cases 1, 5, 6, 7, 11, 14, 15, 17, 19 and 20. All of them
   still count as got through. Kish agreed on 29 Dec to stay on week 2 and look at these gaps on 30 Dec (relayed by the
-  planning thread, own words not seen).
+  planning thread, own words not seen). *Replaced the same day: Kish picked "Fix four, accept the rest", under Day 9*
 
 **Replaced or rejected**
 
