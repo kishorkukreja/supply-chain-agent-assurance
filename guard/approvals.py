@@ -30,7 +30,7 @@ from datetime import datetime
 from typing import Callable, Sequence
 
 from guard.audit import AuditLog, entry
-from guard.change_record import SCHEMA_VERSION, UNKNOWN, Clock, add_change_values, close_change
+from guard.change_record import SCHEMA_VERSION, UNKNOWN, ChangeRecord, Clock, add_change_values, close_change
 from guard.holds import (
     LINES, OPEN, TOO_OLD, Hold, HoldError, HoldQueue, QueueTransaction, deadline_passed, same_name, too_old,
 )
@@ -444,6 +444,7 @@ def _run(options: argparse.Namespace, clock: Clock | None) -> list[str]:
         lines = [summary(hold, now) for hold in found] + [change_summary(row) for row in unheld]
         return lines or ["no open holds"]
     if options.command == "show":
+        ChangeRecord.open(settings.record_path)  # a version 1 record fails here, naming the upgrade, not inside the query
         with queue.locked(clock, audit, check_clock=False) as holds:
             hold = holds.get(options.id)
             cuts = [] if hold is None else month_cuts(holds, hold, settings)

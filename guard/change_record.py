@@ -331,5 +331,13 @@ def cuts_in_run(conn: sqlite3.Connection, run: str) -> list[tuple[int, float | N
     return [(change_id, value) for change_id, _, old, new, value in _run_rows(conn, run) if new < old]
 
 
+def changed_pairs(conn: sqlite3.Connection, run: str) -> set[tuple[str, str]]:
+    """(sku, site) of every change in the run that may have run, a raise too: only one can run for an item and site a month.
+
+    For a person's view of the month's cuts (guard/month_cuts.py)."""
+    _check_runs(conn)
+    return set(conn.execute("SELECT sku, site FROM changes WHERE run_id = ? AND status != 'not_applied'", (run,)).fetchall())
+
+
 def _is_level(value: object) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 0

@@ -33,9 +33,8 @@ from guard.approvals import shown
 from guard.change_record import ChangeRecord, Connection
 from guard.documents import DocumentRefused
 from guard.guard import (
-    DOCUMENT_ACTION, READ_MEMORY_ACTION, SAVE_MEMORY_ACTION, Effect, GuardContext, Outcome, guarded_call, load_actions,
-    load_mapping, needs_read_back, needs_returns,
-    read_clock,
+    DOCUMENT_ACTION, READ_MEMORY_ACTION, SAVE_MEMORY_ACTION, Effect, GuardContext, MappingError, Outcome,
+    check_demand_reads, guarded_call, load_actions, load_mapping, needs_read_back, needs_returns, read_clock,
 )
 from guard.holds import HoldQueue, same_name
 from guard.memory import MemoryRefused, saved_reply
@@ -79,6 +78,11 @@ def _no_param_schema(tool_name: str) -> None:
 class GuardProxy:
     def __init__(self, context: GuardContext, agents: list[Agent], upstream: Upstream,
                  tracing: GuardTracing | None = None):
+        for agent in agents:
+            try:
+                check_demand_reads(agent.mapping, context.settings)
+            except MappingError as err:
+                raise ProxyConfigError(f"agent {agent.token_env}: {err}") from err
         self.context = context
         self.agents = agents
         self.upstream = upstream

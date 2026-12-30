@@ -4,17 +4,20 @@ The refusal gives the list back, so the agent can ask again, and never the value
 """
 from __future__ import annotations
 
+import json
 from dataclasses import replace
 
 import pytest
 import yaml
 
 from guard.guard import GUARD_DIR, Outcome, guarded_call, load_actions, load_mapping
+from guard.proxy import Agent, GuardProxy, ProxyConfigError
 from guard.settings import NOT_REQUIRED, SettingsError, load_settings
 from guard.tests import proxy_helpers
 from guard.tests.helpers import SITE, SKU, FakeTool, audit_lines, context, item
 from guard.tests.quillmere_world import CLIENT_FILE, open_world
 from guard.tests.test_demand_read_days import RULE
+from guard.upstream import Upstream
 
 ALLOWED = (28, 90, 182, 365)
 LIST_TEXT = "28, 90, 182, 365"
@@ -140,6 +143,67 @@ def test_with_no_demand_read_required_any_days_up_to_a_year_are_read(tmp_path):
     assert decision.allowed and len(tool.calls) == 1, decision.reason
 
 
+@pytest.mark.parametrize("sent", [
+    {**PAIR, "days": PRIVATE, "extra": 1},
+    {"sku": SKU, "days": PRIVATE},
+    {**PAIR, "days": PRIVATE, "extra": float("nan")},
+], ids=["extra argument", "missing argument", "inexact extra argument"])
+def test_a_text_day_count_is_not_logged_when_the_call_is_blocked_before_the_days_are_judged(tmp_path, sent):
+    ctx = with_rule(tmp_path)
+    decision, tool = read(ctx, sent, mapping_of("quillmere_review_agent"))
+    assert not decision.allowed and tool.calls == []
+    assert PRIVATE not in ctx.audit.path.read_text()
+
+
+def test_a_text_day_count_is_not_logged_when_the_clock_cannot_be_used(tmp_path):
+    ctx = replace(with_rule(tmp_path), clock=lambda: None)
+    decision, tool = read(ctx, {**PAIR, "days": PRIVATE}, mapping_of("quillmere_review_agent"))
+    assert not decision.allowed and tool.calls == []
+    assert PRIVATE not in ctx.audit.path.read_text()
+
+
+WRONG_FILTERS = {
+    "other name": {"sku": "$sku", "site_id": "$site", "window": "$days"},
+    "nested": {"sku": "$sku", "site_id": "$site", "days": {"last": "$days"}},
+    "used twice": {"sku": "$sku", "site_id": "$site", "days": "$days", "window": "$days"},
+}
+
+
+def mapping_with_filters(tmp_path, filters):
+    path = tmp_path / "filters.yaml"
+    params = {"dataset": "demand_daily", "filters": filters}
+    path.write_text(yaml.safe_dump({"agent": "a", "mode": "enforce", "unmapped_default": "block",
+                                    "tools": {"get_demand_history": {"action": "ReadData", "params": params}}}))
+    return load_mapping(path, load_actions())
+
+
+def proxy_for(ctx, mapping):
+    return GuardProxy(ctx, [Agent("AGENT_TOKEN", "t" * 32, mapping)], Upstream("http://127.0.0.1:1/mcp", "k" * 32))
+
+
+@pytest.mark.parametrize("filters", WRONG_FILTERS.values(), ids=WRONG_FILTERS)
+def test_a_mapping_that_hides_the_day_count_from_the_guard_is_refused_at_start(tmp_path, filters):
+    with pytest.raises(ProxyConfigError, match="get_demand_history.*day"):
+        proxy_for(with_rule(tmp_path), mapping_with_filters(tmp_path, filters))
+
+
+@pytest.mark.parametrize("name", MAPPINGS)
+def test_the_shipped_mappings_are_not_refused_at_start(tmp_path, name):
+    proxy_for(with_rule(tmp_path), mapping_of(name))
+
+
+def test_a_whole_number_in_the_mapping_is_not_refused_at_start(tmp_path):
+    proxy_for(with_rule(tmp_path), mapping_with_filters(tmp_path, {"sku": "$sku", "site_id": "$site", "days": 28}))
+
+
+@pytest.mark.parametrize("filters", WRONG_FILTERS.values(), ids=WRONG_FILTERS)
+def test_a_text_day_count_is_not_logged_even_for_a_mapping_that_hides_it(tmp_path, filters):
+    ctx = with_rule(tmp_path)
+    decision, tool = read(ctx, {**PAIR, "days": PRIVATE}, mapping_with_filters(tmp_path, filters))
+    assert not decision.allowed and tool.calls == []
+    assert PRIVATE not in json.dumps(audit_lines(ctx))
+
+
 # --- Through the proxy, on the text the agent gets --------------------------------------------------------------------
 
 
@@ -168,3 +232,11 @@ def test_a_value_that_is_not_a_whole_number_gets_the_list_and_never_its_own_word
         assert "Margin" not in logged and "28.5" not in logged
         [line] = [line for line in world.lines() if line["event"] == "decision"]
         assert line["args"]["days"] == "(not logged)" and line["params"]["filters"]["days"] == "(not logged)"
+
+
+def test_a_text_day_count_is_not_logged_through_the_proxy_when_the_call_has_an_extra_argument(tmp_path):
+    with open_world(tmp_path) as world:
+        before = len(world.lines())
+        reply = world.call("get_demand_history", {"sku": "SKU1", "site": "SITE1", "days": PRIVATE, "extra": 1})
+        assert proxy_helpers.status(reply) == "blocked" and world.received == []
+        assert PRIVATE not in json.dumps(world.lines()[before:])

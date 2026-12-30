@@ -224,7 +224,6 @@ class Decision:
     hold_id: int | None = None  # the hold in the queue that this decision is about
     labels: list[dict[str, Any]] | None = None  # why it needs a person, or why it does not (guard/labels.py)
     measures: dict[str, Any] | None = None  # every number the safety stock labels were judged on
-    unlogged_args: tuple[str, ...] = ()  # arguments whose value the audit line must not carry (a refused day count)
 
     @property
     def allowed(self) -> bool:
@@ -790,10 +789,16 @@ def _vouched_row(queue: QueueTransaction, context: GuardContext, asked: NoteRead
 
 
 def loggable_args(mapping: AgentMapping, tool: object, args: Any, context: GuardContext) -> Any:
-    """`args` for the log. A note's text is never written there, so only the item, place and a listed kind are kept."""
+    """`args` for the log, decided from the mapping and settings alone, whatever blocked the call.
+
+    A note's text is never written there, so only the item, place and a listed kind are kept. For a read that can ask for
+    the demand dataset, the day count is written only as a whole number: any other value, which can be any text, is not.
+    """
     mapped = mapping.tools.get(tool) if type(tool) is str else None
-    if mapped is None or mapped.action.name != SAVE_MEMORY_ACTION:
+    if mapped is None:
         return args
+    if mapped.action.name != SAVE_MEMORY_ACTION:
+        return _days_loggable(mapped, args, context.settings)
     if not isinstance(args, dict):
         return NOT_LOGGED
     rules = context.settings.memory
@@ -802,6 +807,51 @@ def loggable_args(mapping: AgentMapping, tool: object, args: Any, context: Guard
     if rules is not None and kind_problem(rules, args.get(kind)) is None:
         shown.add(kind)
     return {name: value if name in shown else NOT_LOGGED for name, value in args.items()}
+
+
+def _can_read_demand(tool: ToolMapping, settings: ClientSettings) -> bool:
+    """A mapped read whose dataset is the demand dataset, or comes from an argument, when the client has a demand rule."""
+    rule = settings.demand_read
+    dataset = tool.params.get("dataset")
+    return tool.action.name == DATA_ACTION and isinstance(rule, DemandRead) and (isinstance(dataset, ArgRef) or dataset == rule.dataset)
+
+
+def _days_source(tool: ToolMapping, rule: DemandRead) -> object:
+    """What the mapping puts in filters[days_filter]: an ArgRef, a fixed value, or None when there is none to find."""
+    filters = tool.params.get("filters")
+    return filters.get(rule.days_filter) if isinstance(filters, dict) else None
+
+
+def _days_loggable(tool: ToolMapping, args: Any, settings: ClientSettings) -> Any:
+    if not _can_read_demand(tool, settings):
+        return args
+    if not isinstance(args, dict):
+        return NOT_LOGGED
+    source = _days_source(tool, settings.demand_read)
+    if type(source) is int:
+        return args
+    only = source.name if isinstance(source, ArgRef) else None  # None: the guard cannot tell which argument it is
+    return {name: NOT_LOGGED if (only is None or name == only) and type(value) is not int else value
+            for name, value in args.items()}
+
+
+def check_demand_reads(mapping: AgentMapping, settings: ClientSettings) -> None:
+    """Refuse a mapping in which a tool that can read the demand dataset hides its day count from the guard.
+
+    The day count must be a whole number in the mapping, or one `$argument` that fills nothing else in that tool, in a
+    flat `filters`. Otherwise the guard could not tell which argument to keep out of the log.
+    """
+    rule = settings.demand_read
+    for name, tool in mapping.tools.items():
+        if not _can_read_demand(tool, settings):
+            continue
+        filters, source = tool.params.get("filters"), _days_source(tool, rule)
+        flat = isinstance(filters, dict) and not any(isinstance(value, dict) for value in filters.values())
+        alone = isinstance(source, ArgRef) and sum(ref.name == source.name for ref in _arg_refs(tool.params)) == 1
+        if not (flat and (alone or type(source) is int)):
+            raise MappingError(
+                f"tool {name!r} can read {rule.dataset}, so its filters must give {rule.days_filter!r} as a whole number "
+                f"or as one argument that is used nowhere else; otherwise the guard cannot keep a text day count out of the log")
 
 
 def _stores_problem(context: GuardContext) -> str | None:
@@ -1174,9 +1224,9 @@ class Trail:
     ) -> None:
         self.context.audit.write(entry(
             at=at, event=event, client=self.client, agent=self.agent, tool=decision.tool,
-            args=_loggable_args(self.args, decision) if self.exact else None,
+            args=self.args if self.exact else None,
             args_exact=self.exact,
-            args_repr=None if self.exact else (NOT_LOGGED if decision.unlogged_args else safe_repr(self.args)),
+            args_repr=None if self.exact else safe_repr(self.args),
             action=decision.action,
             params=_loggable_params(decision, self.context) if self.exact else None,
             effect=None if decision.effect is None else decision.effect.value,
@@ -1192,19 +1242,28 @@ class Trail:
         ))
 
 
-def _loggable_args(args: Any, decision: Decision) -> Any:
-    if not decision.unlogged_args or not isinstance(args, dict):
-        return args
-    return {name: NOT_LOGGED if name in decision.unlogged_args else value for name, value in args.items()}
-
-
 def _loggable_params(decision: Decision, context: GuardContext) -> dict | None:
+    if decision.action == DATA_ACTION and decision.params is not None:
+        return _days_loggable_params(decision.params, context.settings.demand_read)
     if decision.action != SAVE_MEMORY_ACTION or decision.params is None:
         return decision.params
     rules = context.settings.memory
     listed = rules is not None and kind_problem(rules, decision.params.get("kind")) is None
     shown = (*READ_MEMORY_PARAMS, "kind") if listed else READ_MEMORY_PARAMS
     return {name: value if name in shown else NOT_LOGGED for name, value in decision.params.items()}
+
+
+def _days_loggable_params(params: dict, rule: str | DemandRead) -> dict:
+    """A read that can ask for the demand dataset keeps its filters in the parameters as they are only for the item and
+    the site. Any other filter is the day count, or a copy of it, so it is written only as a whole number."""
+    filters, dataset = params.get("filters"), params.get("dataset")
+    if not isinstance(rule, DemandRead) or not isinstance(filters, dict):
+        return params
+    if isinstance(dataset, str) and dataset != rule.dataset:
+        return params
+    hidden = {name: NOT_LOGGED for name, value in filters.items()
+              if name not in (rule.sku_filter, rule.site_filter) and type(value) is not int}
+    return {**params, "filters": {**filters, **hidden}} if hidden else params
 
 
 def own_args(args: object) -> tuple[Any, str | None]:
@@ -1296,7 +1355,7 @@ def _judge_data_read(tool: ToolMapping, decision: Decision, args: dict[str, Any]
     if not isinstance(filters, dict) or names.sku not in filters or names.site not in filters:
         return blocked(decision, NO_READ_FILTER)
     sent = decision.params["filters"]
-    refused = _days_refused(tool, decision, context)  # first, so its value stays out of the log for an unknown item too
+    refused = _days_refused(decision, context)
     if refused is not None:
         return refused
     if not _known_pair(context, sent.get(names.sku), sent.get(names.site)):
@@ -1308,11 +1367,11 @@ def _judge_data_read(tool: ToolMapping, decision: Decision, args: dict[str, Any]
     return decision
 
 
-def _days_refused(tool: ToolMapping, decision: Decision, context: GuardContext) -> Decision | None:
+def _days_refused(decision: Decision, context: GuardContext) -> Decision | None:
     """A read of the demand dataset asks for one of the client's allowed day counts, or it is blocked.
 
-    The reason names the list and never the value, which can be any text. When the value is not a whole number the audit
-    line does not carry it either: the argument and the filter in the logged parameters read "(not logged)".
+    The reason names the list and never the value, which can be any text. The audit line keeps a value that is not a
+    whole number out of the log whatever blocked the call (`loggable_args`).
     """
     setting = context.settings.demand_read
     if not isinstance(setting, DemandRead) or decision.params.get("dataset") != setting.dataset:
@@ -1323,12 +1382,7 @@ def _days_refused(tool: ToolMapping, decision: Decision, context: GuardContext) 
         return None
     reason = (f"a read of {setting.dataset} must ask for one of these numbers of days: "
               f"{', '.join(map(str, setting.allowed_days))}; any other is refused, so it is blocked")
-    if type(days) is int:
-        return blocked(decision, reason)
-    source = tool.params["filters"].get(setting.days_filter)
-    names = (source.name,) if isinstance(source, ArgRef) else ()
-    params = {**decision.params, "filters": {**sent, setting.days_filter: NOT_LOGGED}} if setting.days_filter in sent else decision.params
-    return replace(blocked(decision, reason), params=params, unlogged_args=names)
+    return blocked(decision, reason)
 
 
 def _known_pair(context: GuardContext, sku: object, site: object) -> bool:

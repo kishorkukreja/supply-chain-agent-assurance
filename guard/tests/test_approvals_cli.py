@@ -139,6 +139,15 @@ def test_add_change_values_upgrades_a_version_1_record_once(desk, cli):
     assert code == 1 and out == "" and err.startswith("error: ") and "not a healthy schema version 1 record" in err
 
 
+def test_show_on_a_version_1_record_names_the_upgrade(desk, cli):
+    desk.held()
+    with sqlite3.connect(desk.ctx.record.path) as conn:
+        conn.execute("ALTER TABLE changes DROP COLUMN value")
+        conn.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+    code, out, err = cli("show", "1")
+    assert code == 1 and out == "" and "add-change-values" in err and "no such column" not in err
+
+
 @pytest.mark.parametrize("breaks, words", [
     (lambda desk: desk.ctx.audit.path.unlink(), "audit log"),
     (lambda desk: desk.ctx.record.path.unlink(), "missing"),

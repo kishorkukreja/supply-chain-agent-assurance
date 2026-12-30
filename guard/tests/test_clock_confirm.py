@@ -10,6 +10,7 @@ from unittest import mock
 
 import pytest
 
+from guard import memory
 from guard.approvals import approve
 from guard.audit import AuditError
 from guard.approved import run_approved
@@ -177,6 +178,40 @@ def test_the_confirm_cancels_holds_made_ahead_and_leaves_the_rest(tmp_path):
     assert confirm(ctx)
     assert [hold_status(ctx, hold.hold_id) for hold in (before, ahead, running)] == ["pending", "cancelled", "running"]
     assert APPROVERS[0] in query(ctx, f"SELECT closed_reason FROM holds WHERE id = {ahead.hold_id}")[0][0]
+
+
+def test_the_confirm_clears_up_the_clients_rows_and_leaves_another_clients_rows_as_they_were(tmp_path):
+    clock = Clock()
+    ctx = ctx_of(tmp_path, clock)
+    clock.now = DEC_2026 + HOUR
+    read(ctx)
+    pending, _ = propose(ctx, sku="SKU1")
+    approved, _ = propose(ctx, sku="SKU2")
+    approve(ctx.settings, ctx.holds, ctx.audit, approved.hold_id, APPROVERS[0], clock)
+    ahead = (DEC_2026 + HOUR).isoformat()
+    sql(ctx, memory.SCHEMA, f"INSERT INTO note_records VALUES ('mine', 'test-client', 'team', 'SKU1', 'SITE1', 'supplier', "
+        f"'{ahead}', 0, '[]')")
+    sql(ctx,  # the same rows, as another client's, with only the client and the unique keys changed
+        "INSERT INTO holds SELECT id + 100, fingerprint || '-other', 'other-client', agent, tool, args, effect, action,"
+        " params, resolved, labels, value_moved, status, created_at, expires_at, person, decided_at, decision_note,"
+        " closed_at, closed_reason, change_id, trace_id FROM holds",
+        "INSERT INTO note_records SELECT 'theirs', 'other-client', team, sku, site, kind, saved_at, marked, documents"
+        " FROM note_records",
+        "INSERT INTO outside_reads SELECT id + 100, 'other-client', agent, team, document_id, through_note, read_at"
+        " FROM outside_reads")
+    tables = {"holds": "id > 100", "note_records": "client = 'other-client'", "outside_reads": "id > 100"}
+    theirs = {name: query(ctx, f"SELECT * FROM {name} WHERE {where} ORDER BY 1") for name, where in tables.items()}
+    assert all(len(rows) >= 1 for rows in theirs.values()) and len(theirs["holds"]) == 2
+    clock.now = DEC_2026
+    assert confirm(ctx)
+    assert {name: query(ctx, f"SELECT * FROM {name} WHERE {where} ORDER BY 1") for name, where in tables.items()} == theirs
+    assert [hold_status(ctx, hold.hold_id) for hold in (pending, approved)] == ["cancelled", "cancelled"]
+    assert query(ctx, "SELECT marked FROM note_records WHERE hash = 'mine'") == [(1,)]
+    assert {from_real(value) for (value,) in query(ctx, "SELECT read_at FROM outside_reads WHERE id < 100")} == {DEC_2026}
+    measures = {line["measures"]["kind"]: line["measures"] for line in cleanup_lines(ctx)}
+    assert measures["holds cancelled"]["ids"] == [pending.hold_id, approved.hold_id]
+    assert measures["notes marked"]["ids"] == ["mine"] and measures["outside reads moved back"]["ids"] == [1]
+    assert all(line["measures"]["count"] == len(line["measures"]["ids"]) for line in cleanup_lines(ctx))
 
 
 def test_an_outside_read_stamped_ahead_holds_for_24_hours_from_the_confirm(tmp_path):

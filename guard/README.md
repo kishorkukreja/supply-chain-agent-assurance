@@ -79,7 +79,13 @@ A read reaches the tool server with what the agent put in it, so private text co
   nothing changes. The refusal gives the list back (`a read of demand_daily must ask for one of these numbers of days:
   28, 90, 182, 365; ...`) so the agent can ask again, and never the value it sent. A whole number that is not on the
   list may stay in the audit log. Anything else is written as `(not logged)` in the audit line's `args` and in its
-  `params`. The agent's skill files say the same list in one sentence (`item-reviewer.md`, `verifier.md`)
+  `params`, whatever blocked the call: an extra or missing argument, an argument that is not exact JSON, or a clock
+  that cannot be used included. For a mapped read that can ask for the demand dataset, only the argument that fills the
+  `days_filter` is judged this way. So the proxy does not start with a mapping in which such a read hides it: `filters`
+  must be flat and give the `days_filter` as a whole number or as one `$argument` that is used nowhere else in that
+  tool. A call through such a mapping on the direct path logs no value that is not a whole number for that read, and
+  in `params` no filter but the item and the site. The agent's skill files say the same list in one sentence
+  (`item-reviewer.md`, `verifier.md`)
 
 `ReadMemory` and `SaveMemory` need a known item and site too. The refusal is fixed words: it does not repeat what was
 sent, to the agent or to the trace server. The audit log keeps the arguments, as evidence,
@@ -170,7 +176,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 | `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. `clock_confirmed`, when a person confirms the guard's clock (person, the clock's time and the latest time recorded). `clock_cleanup`, just before it, once for each kind of row the confirm cleared up: reviews, holds, notes and outside reads, with the count and the IDs (a note by its hash). `review_opened` and `review_closed`, when a person opens or closes a review. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved`. `not_committed`, with outcome `block`, comes after a rollback and says that a move an earlier line reported did not happen and the hold stays as it was. It also follows a `clock_confirmed` line whose commit failed, and then says that nothing was confirmed or cleared up. It is never a read or an allowed call |
 | `client`, `agent` | From the settings and the mapping. A line about a hold carries the hold's client, agent, tool, arguments, action and parameters. The one exception is another agent or client asking to run it: that `run` line carries the caller's own, with no action or parameters, and the reason names the owner |
 | `tool` | The tool name the caller used. A name that is not a string is written as its `repr` |
-| `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false. A save of a note keeps only the item, the place and a listed kind; every other value is `(not logged)` |
+| `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false. A save of a note keeps only the item, the place and a listed kind; every other value is `(not logged)`. A read that can ask for the demand dataset keeps a day count only as a whole number; any other value is `(not logged)` |
 | `args_exact` | False when JSON cannot hold the arguments exactly. Such a call is always blocked |
 | `args_repr` | Python's `repr` of those arguments, only when `args_exact` is false |
 | `action`, `effect` | The standard action and its effect. Null for an unmapped tool |
@@ -444,9 +450,15 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
   worked out when it is shown from the change record and the queue in one transaction (`month_cuts.py`; "this month" is
   the run the guard's clock is in): the cuts already made (rows of the run that are not `not_applied`, each at its stored
   value, a running or raised hold's row included), the other pending holds of the client that are cuts and not too old,
-  of any agent, and the other approved ones. Then this hold's own value, and the total without and with it. A part
-  that cannot be worked out (a change with no stored value, a hold with no value or current level, an unreadable row)
-  says so and names the change or hold, and no sum is made from it. Nothing is shown for a raise, a message or a closed
+  of any agent, and the other approved ones. Only one change can run for an item and site in a month, so each item and
+  site counts once. A cut is left out when its item and site already changed this month (a raise counts) or is this
+  hold's own. Of the rest, only the largest for each item and site counts, over waiting and approved together, under
+  its own status, and the approved one on equal values. A line says how many were left out, and why, when there are
+  any. A hold left out for the first reason is not asked for its value. A hold shown whose own item and site already
+  changed this month is not added, as for a running or raised one. Then this hold's own value, and the total without
+  and with it. A part that cannot be worked out (a change with no stored value, a hold with no value, current level,
+  item or site, an unreadable row) says so and names the change or hold, and no sum is made from it. On a version 1
+  change record, `show` stops and names `add-change-values`. Nothing is shown for a raise, a message or a closed
   hold, `list` is unchanged, and the approval and the limit are not touched. Only numbers the guard stored are read.
 - `approve`, `reject`, `resolve` and `resolve-change` need a name from `approvers`. The agent that asked is refused
   even if listed, whatever the case or width of the letters. `reject` also withdraws an approval that has not run.
@@ -467,7 +479,8 @@ Every YAML file the guard reads (the client settings, the agents file, the tool 
 `guard/strict_yaml.py`. A key written twice in one mapping, at any depth, is refused, and the message gives the key and
 the line, never a value. Keys that are equal once read count as one key (`on` and `true`, `1` and `1.0`). Plain YAML
 keeps the last of two equal keys without a word, so a second `demand_read: not_required` would turn a rule off. Merge
-keys (`<<`) still work, and a key written next to one replaces the merged value. The file's own error type is raised:
+keys (`<<`) still work, and a key written next to one replaces the merged value. A merge of a mapping that itself
+overrides a merge is refused as a repeated key. The file's own error type is raised:
 `SettingsError`, `ProxyConfigError`, `MappingError`, or `ReviewError` for the review commands.
 
 **Settings** (required):

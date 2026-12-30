@@ -610,6 +610,14 @@ These are built in the commits that follow this one.
   gets slower and does not stop: four counts carry 2 bits a read.
 - A day count that isn't a whole number is not written to the log either. For day counts this replaces the rule that the log
   keeps whatever was tried.
+- What the log keeps of a day count is now decided from the mapping, whatever blocked the call. Before, a call blocked for
+  another reason, such as an extra argument, still wrote the text to the log. The proxy doesn't start with a mapping that
+  hides the day count from the guard.
+- `show` counts each item and site once in the month's cuts, because only one change to it can run in a month. The largest
+  waiting or approved cut counts. Anything left out is counted in a line of its own. If the item of the hold shown has
+  already changed this month, that hold isn't added to the total.
+- `show` on a change record that hasn't been upgraded stops and names `add-change-values`, also for a supplier message.
+- A YAML merge of a mapping that itself overrides a merge is refused. No file we ship uses one, so this stays as it is.
 - A demand read from before the review was opened still counts: any read by the same agent in the last 24 hours does. Kish
   accepted the 24 hours on 28 December. Keeping them now that reviews are opened is Claude's choice.
 - What a last review of the guard's clock found is fixed in two commits. The scope is Claude's choice, not Kish's.

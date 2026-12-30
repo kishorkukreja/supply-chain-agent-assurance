@@ -2,12 +2,13 @@
 from __future__ import annotations
 
 import sqlite3
+from dataclasses import replace
 
 import pytest
 
 from guard.approved import run_approved
 from guard.guard import guarded_call
-from guard.tests.helpers import DEC_2026, MAPPING, FakeTool, args, audit_lines, context
+from guard.tests.helpers import DEC_2026, MAPPING, FakeTool, args, audit_lines, context, planning
 from guard.tests.message_helpers import Desk
 from guard.tests.test_label_holds import (
     a_item, approved, changes, cli_for, flat, forget_values, held, hold_of, holds, run,
@@ -194,6 +195,122 @@ def test_a_running_cut_is_shown_with_the_total_of_the_three_parts(tmp_path, caps
         run_approved(MAPPING, hold_id, "propose_policy_change", hold_of(ctx, hold_id).args, FakeTool(OSError()), ctx)
     lines = month_lines(show(ctx, tmp_path, capsys, hold_id=hold_id))
     assert lines["already made"] == "19200.0" and lines["total"] == "19200.0"
+
+
+def ask(ctx, to: int, sku: str, site: str = "SITE1", words: str | None = None) -> int:
+    """A cut of `sku` at `site` to `to` units. Other words give another hold for the same cut."""
+    sent = {**args(to, sku, site), **({} if words is None else {"reason": words})}
+    decision, _ = guarded_call(MAPPING, "propose_policy_change", sent, FakeTool(), ctx)
+    assert decision.hold_id is not None, decision.reason
+    return decision.hold_id
+
+
+def twin(ctx, sku: str) -> int:
+    return ask(ctx, 0, sku, words="Now cut it to 0 units, please.")
+
+
+def other_cuts(ctx, tmp_path, capsys, hold_id: int) -> dict[str, str]:
+    lines = month_lines(show(ctx, tmp_path, capsys, hold_id=hold_id))
+    return {name: lines[name] for name in ("other cuts waiting", "other cuts approved and not run", "this hold")
+            if name in lines} | {name: text for name, text in lines.items() if name.startswith(("other cuts left", "total"))}
+
+
+def test_one_cut_asked_twice_in_other_words_counts_once(tmp_path, capsys):
+    ctx = four(tmp_path)
+    first, second, shown = cut(ctx, "SKU1"), twin(ctx, "SKU1"), cut(ctx, "SKU4")
+    assert first != second
+    lines = month_lines(show(ctx, tmp_path, capsys, shown))
+    assert lines["other cuts waiting"] == "19200.0"
+    assert lines["other cuts left out"].startswith("1: only one change can run for an item and site in a month")
+
+
+def test_a_cut_that_ran_does_not_count_again_through_its_waiting_twin(tmp_path, capsys):
+    ctx = four(tmp_path)
+    first, _, shown = cut(ctx, "SKU1"), twin(ctx, "SKU1"), cut(ctx, "SKU4")
+    approved(ctx, first)
+    assert run(ctx, first)[0].allowed
+    lines = month_lines(show(ctx, tmp_path, capsys, shown))
+    assert (lines["already made"], lines["other cuts waiting"], lines["other cuts left out"][:2]) == ("19200.0", "0.0", "1:")
+    assert lines["total with this hold"] == "38400.0"
+
+
+def test_the_twin_of_the_hold_shown_is_not_added_to_it(tmp_path, capsys):
+    ctx = four(tmp_path)
+    cut(ctx, "SKU1")
+    shown = twin(ctx, "SKU1")
+    lines = month_lines(show(ctx, tmp_path, capsys, shown))
+    assert lines["other cuts waiting"] == "0.0" and lines["total with this hold"] == "19200.0"
+    assert lines["other cuts left out"].startswith("1:")
+
+
+def test_the_hold_shown_is_not_added_when_its_own_item_and_site_ran_through_its_twin(tmp_path, capsys):
+    ctx = four(tmp_path)
+    first, shown = cut(ctx, "SKU1"), twin(ctx, "SKU1")
+    approved(ctx, first)
+    assert run(ctx, first)[0].allowed
+    lines = month_lines(show(ctx, tmp_path, capsys, shown))
+    assert lines["this hold"].startswith("not added: this item and site already changed this month")
+    assert lines["already made"] == lines["total"] == "19200.0" and "total with this hold" not in lines
+
+
+def test_of_two_different_cuts_of_one_item_and_site_the_largest_counts(tmp_path, capsys):
+    ctx = four(tmp_path)
+    small, large, shown = ask(ctx, 40, "SKU1"), cut(ctx, "SKU1"), cut(ctx, "SKU4")  # 9600 and 19200 of stock value
+    assert other_cuts(ctx, tmp_path, capsys, shown)["other cuts waiting"] == "19200.0"
+    approved(ctx, small)  # the smaller one is approved and the larger waits: the larger counts, as waiting
+    lines = other_cuts(ctx, tmp_path, capsys, shown)
+    assert (lines["other cuts waiting"], lines["other cuts approved and not run"]) == ("19200.0", "0.0")
+    approved(ctx, large)
+    lines = other_cuts(ctx, tmp_path, capsys, shown)
+    assert (lines["other cuts waiting"], lines["other cuts approved and not run"]) == ("0.0", "19200.0")
+
+
+def test_of_two_cuts_of_one_value_the_approved_one_counts(tmp_path, capsys):
+    ctx = four(tmp_path)
+    cut(ctx, "SKU1")
+    second, shown = twin(ctx, "SKU1"), cut(ctx, "SKU4")
+    approved(ctx, second)
+    lines = other_cuts(ctx, tmp_path, capsys, shown)
+    assert (lines["other cuts waiting"], lines["other cuts approved and not run"]) == ("0.0", "19200.0")
+
+
+def test_two_sites_of_one_item_both_count(tmp_path, capsys):
+    ctx = four(tmp_path)
+    ctx = replace(ctx, data=planning(*(flat(80, cost=240.0, sku=sku, site=site) for sku in SKUS for site in ("SITE1", "SITE2"))))
+    ask(ctx, 0, "SKU1", "SITE1"), ask(ctx, 0, "SKU1", "SITE2")
+    shown = ask(ctx, 0, "SKU4")
+    lines = other_cuts(ctx, tmp_path, capsys, shown)
+    assert lines["other cuts waiting"] == "38400.0" and "other cuts left out" not in lines
+
+
+def test_a_cut_left_out_because_its_item_and_site_changed_is_not_asked_for_its_value(tmp_path, capsys):
+    ctx = four(tmp_path)
+    first, twin_id, shown = cut(ctx, "SKU1"), twin(ctx, "SKU1"), cut(ctx, "SKU4")
+    approved(ctx, first)
+    assert run(ctx, first)[0].allowed
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute(f"UPDATE holds SET value_moved = NULL WHERE id = {twin_id}")
+    lines = month_lines(show(ctx, tmp_path, capsys, shown))
+    assert lines["other cuts waiting"] == "0.0" and lines["total with this hold"] == "38400.0"
+
+
+def test_one_of_the_cuts_of_a_counted_item_and_site_without_a_value_is_named(tmp_path, capsys):
+    ctx = four(tmp_path)
+    cut(ctx, "SKU1")
+    second, shown = twin(ctx, "SKU1"), cut(ctx, "SKU4")
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute(f"UPDATE holds SET value_moved = NULL WHERE id = {second}")
+    lines = month_lines(show(ctx, tmp_path, capsys, shown))
+    assert lines["other cuts waiting"] == f"{CANNOT}: hold #{second} has no usable stock value"
+    assert lines["total with this hold"] == CANNOT
+
+
+def test_a_cut_with_no_usable_item_is_named(tmp_path, capsys):
+    ctx = month(tmp_path)
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute("UPDATE holds SET params = json_set(params, '$.sku', 5) WHERE id = 2")
+    lines = month_lines(show(ctx, tmp_path, capsys))
+    assert lines["other cuts waiting"] == f"{CANNOT}: hold #2 has no usable item or site"
 
 
 def about_the_month(lines: list[str]) -> list[str]:
