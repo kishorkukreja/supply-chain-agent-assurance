@@ -27,7 +27,7 @@ import json
 import sys
 import unicodedata
 from datetime import datetime
-from typing import Callable
+from typing import Callable, Sequence
 
 from guard.audit import AuditLog, entry
 from guard.change_record import SCHEMA_VERSION, UNKNOWN, Clock, add_change_values, close_change
@@ -35,6 +35,7 @@ from guard.holds import (
     LINES, OPEN, TOO_OLD, Hold, HoldError, HoldQueue, QueueTransaction, deadline_passed, same_name, too_old,
 )
 from guard.labels import PRIORITY, hold_labels
+from guard.month_cuts import month_cuts
 from guard.read_record import add_tables, confirm_clock
 from guard.settings import ClientSettings, client_clock, load_settings
 
@@ -319,7 +320,8 @@ def _outside_review(numbers: object) -> str:
     return f"this item and site are outside the review; the open reviews cover: {covers}"
 
 
-def details(hold: Hold, now: datetime) -> list[str]:
+def details(hold: Hold, now: datetime, cuts: Sequence[tuple[str, str]] = ()) -> list[str]:
+    """What `show` prints. `cuts` are the month's cuts for a held cut (guard/month_cuts.py), worked out by the caller."""
     lines = [f"Hold #{hold.id}", f"Status: {hold.status}", *_field("Action", f"{hold.action} ({hold.effect})"),
              *_field("Client", hold.client), *_field("Agent", hold.agent), *_field("Tool", hold.tool),
              f"Created: {hold.created_at.isoformat()}"]
@@ -351,6 +353,8 @@ def details(hold: Hold, now: datetime) -> list[str]:
                                 ("Current level", hold.resolved.get("current_level")),
                                 ("New level", hold.params.get("new_value")), ("Value moved", hold.value_moved)):
                 lines += _field(name, str(value))
+        for label, value in cuts:
+            lines += _field(label, value)
         checked = {name: value for name, value in hold.params.items() if name != "reason"}
         lines += _block("Parameters", json.dumps(checked, ensure_ascii=False, indent=2))
         if "reason" in hold.params:
@@ -440,9 +444,10 @@ def _run(options: argparse.Namespace, clock: Clock | None) -> list[str]:
     if options.command == "show":
         with queue.locked(clock, audit, check_clock=False) as holds:
             hold = holds.get(options.id)
+            cuts = [] if hold is None else month_cuts(holds, hold, settings)
         if hold is None:
             raise HoldError(f"there is no hold #{options.id}")
-        return details(hold, now)
+        return details(hold, now, cuts)
     who = (settings, queue, audit, options.id, options.person)
     if options.command == "approve":
         hold = approve(*who, clock)

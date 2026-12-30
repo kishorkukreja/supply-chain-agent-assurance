@@ -272,7 +272,6 @@ def _read_state(conn: sqlite3.Connection, sku: str, site: str, run: str, level_a
         raise RecordError(f"change record holds an invalid level {recorded!r} for {sku} at {site}")
     month_before = previous_run(run)
     raised_before = tuple(_raised(conn, sku, site, month) for month in (month_before, previous_run(month_before)))
-    _check_runs(conn)
     moves = _run_moves(conn, run)
     return RecordState(recorded, unresolved[0] if unresolved else None, used[0] if used else None, raised_before,
                        run_raises=tuple(move for move in moves if move[2] > move[1]),
@@ -306,8 +305,10 @@ def _check_runs(conn: sqlite3.Connection) -> None:
             raise RecordError(f"change record holds change #{change_id} with a month that cannot be read: {run!r:.40}")
 
 
-def _run_moves(conn: sqlite3.Connection, run: str) -> list[Move]:
-    """Every change in the run as (sku, old, new, value), on any item, except those a person found did not reach the planning system."""
+def _run_rows(conn: sqlite3.Connection, run: str) -> list[tuple[int, str, int, int, float | None]]:
+    """(id, sku, old, new, stored value) of every change in the run, on any item, except those a person found did not
+    reach the planning system. A row that cannot be read raises RecordError and names the change."""
+    _check_runs(conn)
     rows = conn.execute(
         "SELECT id, sku, old_value, new_value, value FROM changes WHERE run_id = ? AND status != 'not_applied' ORDER BY id",
         (run,),
@@ -317,7 +318,17 @@ def _run_moves(conn: sqlite3.Connection, run: str) -> list[Move]:
             raise RecordError(f"change record holds an unreadable change #{change_id} for {sku!r} in run {run}")
         if value is not None and not (type(value) is float and math.isfinite(value) and value >= 0):
             raise RecordError(f"change record holds a stock value that cannot be used for change #{change_id}: {value!r}")
-    return [(sku, old, new, value) for _, sku, old, new, value in rows]
+    return rows
+
+
+def _run_moves(conn: sqlite3.Connection, run: str) -> list[Move]:
+    return [(sku, old, new, value) for _, sku, old, new, value in _run_rows(conn, run)]
+
+
+def cuts_in_run(conn: sqlite3.Connection, run: str) -> list[tuple[int, float | None]]:
+    """(change id, stored value) of every cut in the run that may have run, on any item. The value is None for a change
+    made before the record kept values. For a person's view of the month's cuts (guard/approvals.py)."""
+    return [(change_id, value) for change_id, _, old, new, value in _run_rows(conn, run) if new < old]
 
 
 def _is_level(value: object) -> bool:

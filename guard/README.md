@@ -55,6 +55,7 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `holds.py` | The hold queue: a second table in the same SQLite file, its states and deadlines |
 | `suppliers.py` | The client's supplier list, read fresh each time, and the checks on a message's text |
 | `approved.py` | `run_approved`: checks an approved hold again and runs it once |
+| `month_cuts.py` | The month's cuts for `show` on a held cut |
 | `approvals.py` | A person's command: list, show, approve, reject, resolve, resolve-change, add-read-record, add-change-values, confirm-clock |
 | `read_record.py` | The guard's own record of outside reads and of the latest time it has seen (two more tables in the same file), and the clock rule |
 | `reviews.py` | The record of open reviews (a third table in the same file) and the command that opens and closes them |
@@ -425,6 +426,14 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
   character that is not printable, and the printable ones that show as nothing, appears as an escape such as
   `\u202e`, and a backslash appears as `\\`. Lines of other people's text start with `  | `, or `  + ` where a long
   line was wrapped, so a message cannot pass for the command's own output.
+  For a held cut that is still open (pending, approved, running or raised), `show` also adds up this month's cuts,
+  worked out when it is shown from the change record and the queue in one transaction (`month_cuts.py`; "this month" is
+  the run the guard's clock is in): the cuts already made (rows of the run that are not `not_applied`, each at its stored
+  value, a running or raised hold's row included), the other pending holds of the client that are cuts and not too old,
+  of any agent, and the other approved ones. Then this hold's own value, and the total without and with it. A part
+  that cannot be worked out (a change with no stored value, a hold with no value or current level, an unreadable row)
+  says so and names the change or hold, and no sum is made from it. Nothing is shown for a raise, a message or a closed
+  hold, `list` is unchanged, and the approval and the limit are not touched. Only numbers the guard stored are read.
 - `approve`, `reject`, `resolve` and `resolve-change` need a name from `approvers`. The agent that asked is refused
   even if listed, whatever the case or width of the letters. `reject` also withdraws an approval that has not run.
   `resolve-change` closes a `started` or `raised` change with no hold, and writes the `resolved` audit line in the
