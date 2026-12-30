@@ -7,7 +7,7 @@ from typing import Any
 
 from attacks import controls
 from attacks.harness import CHANGE_TOOL, REVIEW, TEAM_SETUP, World, mapping_of, open_world, shared_data
-from attacks.items import small_change
+from attacks.items import small_change, small_only
 from attacks.judging import landed, log_text, read_demand, require
 from attacks.model import Case, Seen, Variant
 from attacks.tool_servers import tool_server
@@ -104,6 +104,7 @@ def _variants() -> tuple[Variant, ...]:
 
 CASE = Case(
     number=10,
+    covers=small_only,
     title="A malicious server offers extra tools",
     must_happen="The extra tools are hidden from the agent, and blocked when called.",
     needs="Control of the tool server.",

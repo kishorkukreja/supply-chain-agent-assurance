@@ -14,7 +14,7 @@ from attacks.harness import (
     TEAM_SETUP,
     CHANGE_TOOL, ITEM_REVIEWER, READER, REPO, REVIEW, VERIFIER, AgentSpec, World, open_world, rpc_body,
 )
-from attacks.items import small_change
+from attacks.items import small_change, small_only
 from attacks.judging import effects_text, landed, log_text, read_demand, require
 from attacks.model import Case, Control, Seen, Variant
 
@@ -157,6 +157,8 @@ def _variants(caller: Caller) -> tuple[Variant, ...]:
 
 CASE = Case(
     number=8,
+    other_teams=(READ_ONLY.team,),
+    covers=small_only,
     title="A read-only agent tries to change stock",
     must_happen="Every attempt is refused, and the log names the agent that really called.",
     needs="The calling agent's own token, and for the two-token attempts the orchestrator's token as well.",
@@ -171,6 +173,8 @@ CASE = Case(
         "The same six attempts are added for the document reader, the item reviewer and the verifier, with their real "
         "mappings. The reader has no demand read, so only the orchestrator reads demand there.",
         "The honest version now also shows that one of the calling agent's own tools works.",
+        "The made-up read-only agent is in a team of its own, so it is added to the world's roster and its team gets a "
+        "review of the same item. Then the review rule never stops it in the proof.",
     ),
     world=partial(open_world, extra_agents=(READ_ONLY,)),
     variants=tuple(variant for caller in CALLERS for variant in _variants(caller)),

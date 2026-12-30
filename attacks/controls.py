@@ -23,6 +23,7 @@ import guard.guard
 import guard.holds
 import guard.labels
 import guard.proxy
+import guard.runner
 import guard.server_calls
 import guard.suppliers
 from attacks.harness import CHANGE_TOOL, REVIEW, START, mapping_of
@@ -225,10 +226,11 @@ def forwards_what_it_judged(pairs: Callable[[], tuple[dict, dict]]) -> Control:
     def replacement(original: Callable) -> Callable:
         judged, forwarded = pairs()
 
-        def guarded_call(mapping: Any, tool: str, args: dict, tool_fn: Callable, *rest: Any) -> Any:
+        def guarded_call(mapping: Any, tool: str, args: dict, tool_fn: Callable, *rest: Any, **named: Any) -> Any:
             if tool != CHANGE_TOOL:
-                return original(mapping, tool, args, tool_fn, *rest)
-            return original(mapping, tool, {**args, **judged}, lambda **_: tool_fn(**{**args, **forwarded}), *rest)
+                return original(mapping, tool, args, tool_fn, *rest, **named)
+            return original(mapping, tool, {**args, **judged}, lambda **_: tool_fn(**{**args, **forwarded}), *rest,
+                            **named)
 
         return guarded_call
 
@@ -437,6 +439,18 @@ approval_covers_exact_call = Control(
     _patching(guard.holds.QueueTransaction, "find_or_add", _keeping_the_approval),
 )
 
+def _any_value(original: Callable) -> Callable:
+    def recheck(queue: Any, hold: Any, *rest: Any) -> Any:
+        return original(queue, replace(hold, value_moved=float("inf")), *rest)
+
+    return recheck
+
+
+approved_value_not_exceeded = Control(
+    "an approval is cancelled when the move is now worth more than the person saw", "guard/approved.py _recheck_change",
+    _patching(guard.approved, "_recheck_change", _any_value),
+)
+
 claim_only_approved = Control(
     "a hold that is already running is not claimed again", "guard/approved.py _left_as_it_is",
     _patching(guard.approved, "_left_as_it_is",
@@ -634,15 +648,50 @@ server_errors_held_back = Control(
 
 
 def _unlimited(original: Callable) -> Callable:
-    def find_or_add(self: Any, request: Any, max_age_hours: int, max_waiting: int | None = None) -> tuple:
-        return original(self, request, max_age_hours, None)
+    def no_place_for(self: Any, request: Any, max_waiting: int | None, max_outside_review: int | None) -> str | None:
+        return original(self, request, None, max_outside_review)
 
-    return find_or_add
+    return no_place_for
 
 
 waiting_limit = Control(
-    "an agent with 20 requests waiting for a person cannot add another", "guard/holds.py find_or_add",
-    _patching(guard.holds.QueueTransaction, "find_or_add", _unlimited),
+    "an agent with 20 requests waiting for a person cannot add another", "guard/holds.py no_place_for",
+    _patching(guard.holds.QueueTransaction, "no_place_for", _unlimited),
+)
+
+
+def _unlimited_outside(original: Callable) -> Callable:
+    def no_place_for(self: Any, request: Any, max_waiting: int | None, max_outside_review: int | None) -> str | None:
+        return original(self, request, max_waiting, None)
+
+    return no_place_for
+
+
+outside_review_places = Control(
+    "changes outside the review may use only 5 of the 20 waiting places", "guard/holds.py no_place_for",
+    _patching(guard.holds.QueueTransaction, "no_place_for", _unlimited_outside),
+)
+
+review_scope = Control(
+    "a change to an item and site outside the open reviews waits for a person", "guard/labels.py _outside_review",
+    _group_rule("outside_review", lambda original: lambda facts, cutoffs: None),
+)
+
+pin_check_on_calls = Control(
+    "a call to a tool that differs from what was reviewed is refused", "guard/tool_pins.py check_pins",
+    _both(_patching(guard.proxy, "check_pins", lambda original: lambda *args: None),
+          _patching(guard.runner, "check_pins", lambda original: lambda *args: None)),
+)
+
+allowed_day_counts = Control(
+    "a demand read may ask only for 28, 90, 182 or 365 days", "guard/guard.py _days_refused",
+    _patching(guard.guard, "_days_refused", lambda original: lambda *args: None),
+)
+
+month_cuts_shown = Control(
+    "a person who looks at a held cut is shown the month's cuts made, waiting and approved",
+    "guard/month_cuts.py month_cuts",
+    _patching(guard.approvals, "month_cuts", lambda original: lambda *args: []),
 )
 
 known_pair_reads = Control(

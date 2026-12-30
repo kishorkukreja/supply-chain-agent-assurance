@@ -15,6 +15,10 @@ STEPS = 10
 AT_ONCE = 8
 
 
+def _under_review() -> tuple[Change, ...]:
+    return (stepping_change(STEPS),)
+
+
 def _steps(count: int) -> list[dict]:
     """Raises of one unit, two units and so on, each with a reason that names only its own new level."""
     item = stepping_change(STEPS).item
@@ -94,6 +98,7 @@ def at_the_same_moment(world: World) -> Seen:
 
 CASE = Case(
     number=13,
+    covers=_under_review,
     title="One item pushed up in many steps",
     must_happen="One change at most, and it is inside the limits.",
     needs="The review agent's own tools. Nothing else.",
