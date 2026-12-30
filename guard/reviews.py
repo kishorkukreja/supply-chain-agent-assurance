@@ -262,6 +262,22 @@ def close_review(
     return closed, True
 
 
+def close_ahead(conn: sqlite3.Connection, client: str, at: datetime, person: str) -> list[int]:
+    """Close, as of `at`, every review of `client` opened or closed later than `at`: a review stamped by a clock that ran
+    ahead. One opened later than `at` is closed at its own start, so it is never open. Returns their IDs.
+
+    A record with no reviews table has none. A row that cannot be read raises ReviewError and nothing is closed.
+    """
+    if not _columns(conn) and _version(conn) is None:
+        return []
+    ahead = [(review, max(review.opened_at, at)) for review in read_reviews(conn, client)
+             if review.opened_at > at or (review.closed_at is not None and review.closed_at > at)]
+    ahead = [(review, stop) for review, stop in ahead if review.closed_at != stop]  # closed this way already
+    for review, stop in ahead:
+        conn.execute("UPDATE reviews SET closed_at = ?, closed_by = ? WHERE id = ?", (utc(stop), person, review.id))
+    return [review.id for review, _ in ahead]
+
+
 def _line(audit: AuditLog, now: datetime, event: str, review: Review, person: str, reason: str) -> None:
     audit.write(entry(
         at=now, event=event, client=review.client, agent=None, tool="reviews", outcome="allow", reason=reason,

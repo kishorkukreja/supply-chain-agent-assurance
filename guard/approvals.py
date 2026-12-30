@@ -36,7 +36,7 @@ from guard.holds import (
 )
 from guard.labels import PRIORITY, hold_labels
 from guard.month_cuts import month_cuts
-from guard.read_record import add_tables, confirm_clock
+from guard.read_record import add_tables
 from guard.settings import ClientSettings, client_clock, load_settings
 
 WIDTH = 76  # columns of someone else's text on a line, before the prefix
@@ -406,6 +406,8 @@ def _confirm_clock(settings: ClientSettings, audit: AuditLog, person: str, now: 
     """A person who is on the approvers list says that the clock is right. It changes nothing if it is not behind."""
     if person not in settings.approvers:
         raise HoldError(f"{person!r} is not on the approvers list in the client's settings")
+    from guard.clock_confirm import confirm_clock  # here, not at the top: it needs guard.reviews, which needs this module
+
     said = confirm_clock(settings.record_path, audit, client=settings.client, person=person, now=now)
     if said is None:
         return "the guard's clock is not behind the latest time it has seen; nothing changed"

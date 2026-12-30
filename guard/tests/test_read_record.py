@@ -23,10 +23,11 @@ import yaml
 from guard import audit as audit_module
 from guard.approvals import approve, details, main
 from guard.approved import run_approved
+from guard.clock_confirm import confirm_clock
 from guard.audit import AuditLog
 from guard.guard import Outcome, check, guarded_call, load_actions
 from guard.read_record import (
-    CLOCK_TOLERANCE, UNREADABLE_LINE, ClockError, add_tables, confirm_clock, from_real, to_real,
+    CLOCK_TOLERANCE, UNREADABLE_LINE, ClockError, add_tables, from_real, to_real,
 )
 from guard.proxy import create_stores, open_context
 from guard.reviews import add_table, close_review, open_review
@@ -112,14 +113,21 @@ def append_line(ctx, at, **changed) -> None:
 
 
 class _NoCommit(sqlite3.Connection):
+    allowed = 0  # commits that still go through, counted over every connection the patch makes
+
     def execute(self, statement, *rest):
         if statement == "COMMIT":
-            raise sqlite3.OperationalError("database or disk is full")
+            if _NoCommit.allowed > 0:
+                _NoCommit.allowed -= 1
+            else:
+                raise sqlite3.OperationalError("database or disk is full")
         return super().execute(statement, *rest)
 
 
-def commits_fail():
+def commits_fail(skip=0):
+    """Every commit fails, after the first `skip` of them."""
     connect = sqlite3.connect
+    _NoCommit.allowed = skip
     return mock.patch("guard.change_record.sqlite3.connect", lambda *a, **k: connect(*a, factory=_NoCommit, **k))
 
 
@@ -613,13 +621,14 @@ def test_confirm_clock_works_when_only_the_logs_newest_line_is_behind(tmp_path, 
     assert_ran(*propose(ctx))
 
 
-def test_known_limit_when_only_the_logs_newest_line_is_behind_one_blocked_call_clears_it(tmp_path, cli):
-    """The README's known limit, as it is: the refusal's own line is then the newest one, with the clock's time."""
+def test_a_call_stays_blocked_when_only_the_logs_newest_line_is_behind_until_a_person_confirms(tmp_path, cli):
     ctx = ctx_of(tmp_path)
     append_line(ctx, (DEC_2026 + HOUR).isoformat())
-    assert_clock_blocked(*propose(ctx))
+    for _ in range(3):  # the refusals' own lines and the data reads carry the latest time seen, so none of them clears it
+        assert_clock_blocked(*propose(ctx))
+        assert demand(ctx)[0].allowed
     code, out, _ = cli(ctx, tmp_path, "confirm-clock", "--as", APPROVERS[0])
-    assert code == 0 and "not behind" in out
+    assert code == 0 and "confirmed" in out
     assert_ran(*propose(ctx))
 
 

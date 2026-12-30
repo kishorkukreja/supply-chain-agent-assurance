@@ -13,6 +13,7 @@ import json
 import sqlite3
 import unicodedata
 from dataclasses import dataclass, replace
+from datetime import datetime
 from typing import Any
 
 from guard.exact import canonical
@@ -113,6 +114,24 @@ def find(conn: sqlite3.Connection, digest: str) -> NoteRecord | None:
     if marked not in (0, 1) or type(documents) is not list or not all(type(name) is str for name in documents):
         raise ValueError("a note record cannot be read")
     return NoteRecord(*first, bool(marked), tuple(documents))
+
+
+def mark_ahead(conn: sqlite3.Connection, client: str, at: datetime) -> list[str]:
+    """Mark every note of `client` first saved later than `at`, which a clock that ran ahead stamped: its read of an
+    outside document may have looked old when it was saved. Returns the hashes it newly marked, never a text.
+
+    A record with no notes table has none. A row that cannot be read raises ValueError and nothing is marked.
+    """
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'note_records'").fetchone() is None:
+        return []
+    ahead = []
+    for digest, owner, saved, marked in conn.execute("SELECT hash, client, saved_at, marked FROM note_records").fetchall():
+        if marked not in (0, 1) or type(saved) is not str or datetime.fromisoformat(saved).utcoffset() is None:
+            raise ValueError("a note record cannot be read")
+        if owner == client and not marked and datetime.fromisoformat(saved) > at:
+            ahead.append(digest)
+    conn.executemany("UPDATE note_records SET marked = 1 WHERE hash = ?", [(digest,) for digest in ahead])
+    return ahead
 
 
 def saved_reply(data: object) -> dict[str, int]:

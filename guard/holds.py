@@ -472,6 +472,36 @@ class QueueTransaction:
         return [_hold(dict(zip(COLUMNS, row))) for row in rows]
 
 
+def cancel_ahead(conn: sqlite3.Connection, client: str, at: datetime, reason: str) -> list[int]:
+    """Cancel, as of `at`, the pending holds of `client` made later than `at` and the approved ones made or approved
+    later than `at`: they were stamped by a clock that ran ahead. Running and raised holds are left for a person.
+
+    Returns their IDs. A record with no queue has none. A row that cannot be read raises HoldError and nothing changes.
+    """
+    if not _columns(conn):
+        return []
+    rows = conn.execute(f"SELECT {', '.join(COLUMNS)} FROM holds WHERE status IN ('pending', 'approved') ORDER BY id")
+    holds = [_hold(dict(zip(COLUMNS, row))) for row in rows.fetchall()]
+    ahead = [hold for hold in holds if _made_ahead(hold, at) and hold.client == client]  # every row is read first
+    for hold in ahead:
+        conn.execute("UPDATE holds SET status = 'cancelled', closed_at = ?, closed_reason = ? WHERE id = ?",
+                     (utc(at), reason, hold.id))
+    return [hold.id for hold in ahead]
+
+
+def _made_ahead(hold: Hold, at: datetime) -> bool:
+    made = _later(hold.created_at, at)
+    approved = hold.status == "approved" and _later(hold.decided_at, at)
+    return made or approved
+
+
+def _later(value: datetime | str | None, at: datetime) -> bool:
+    try:
+        return (value if isinstance(value, datetime) else datetime.fromisoformat(value)) > at
+    except (TypeError, ValueError) as err:
+        raise HoldError(f"the hold queue holds a time that cannot be read: {value!r:.40}") from err
+
+
 def _outside_review(held: Hold | HoldRequest) -> bool:
     """True if the labels have a hold label named outside_review (group 19)."""
     return any(label.get("name") == "outside_review" for label in hold_labels(held.labels))

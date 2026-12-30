@@ -167,7 +167,7 @@ One JSON object per line, ASCII only. Every field is on every line:
 |---|---|
 | `at` | The guard's clock in UTC, ISO 8601. Null if the clock could not be used |
 | `clock_offset_days` | The fixed shift in days stamped by the audit log itself (0 unless synthetic data shifts the clock). An entry cannot override it |
-| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. `clock_confirmed`, when a person confirms the guard's clock (person, the clock's time and the latest time recorded). `review_opened` and `review_closed`, when a person opens or closes a review. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved`. `not_committed`, with outcome `block`, comes after a rollback and says that a move an earlier line reported did not happen and the hold stays as it was. It is never a read or an allowed call |
+| `event` | `decision`, or `outcome` once the tool has run. `marked_note_read`, before a marked note is returned. `clock_confirmed`, when a person confirms the guard's clock (person, the clock's time and the latest time recorded). `clock_cleanup`, just before it, once for each kind of row the confirm cleared up: reviews, holds, notes and outside reads, with the count and the IDs (a note by its hash). `review_opened` and `review_closed`, when a person opens or closes a review. About a hold: `expired`, `approved`, `rejected`, `cancelled`, `run` (the decision to run or refuse an approved hold) and `resolved`. `not_committed`, with outcome `block`, comes after a rollback and says that a move an earlier line reported did not happen and the hold stays as it was. It is never a read or an allowed call |
 | `client`, `agent` | From the settings and the mapping. A line about a hold carries the hold's client, agent, tool, arguments, action and parameters. The one exception is another agent or client asking to run it: that `run` line carries the caller's own, with no action or parameters, and the reason names the owner |
 | `tool` | The tool name the caller used. A name that is not a string is written as its `repr` |
 | `args` | The arguments. An allowed tool is sent exactly these. Null when `args_exact` is false. A save of a note keeps only the item, the place and a listed kind; every other value is `(not logged)` |
@@ -540,17 +540,31 @@ is no such read does not count. The search still stops at a readable line more t
 
 **The clock rule.** One number: 5 minutes. Inside the transaction, and before anything is expired or judged, every change
 (also a preview, which writes nothing), hold, approval, run, outside document read, note call, and the opening and closing
-of a review compares the real time now with the latest time in `guard_clock` and with the time of the newest readable
-line of the audit log. If now is more than 5 minutes behind either, the call is blocked, with a line in the audit log.
-The message gives what the clock reads, the latest time recorded and the command below. Otherwise `guard_clock` moves up
-to now, never down. An approved hold stays approved and unsent until the clock is right. Not blocked: plain data reads,
-internal documents, `list` and `show`, and recording what already happened (`done` or `raised` of a hold and of its change).
+of a review compares the real time now with the latest time in `guard_clock` and with the latest time the audit log has
+seen. If now is more than 5 minutes behind either, the call is blocked, with a line in the audit log. The log keeps its
+own mark: every line carries `latest_seen`, the later of the previous line's mark and its own real time, so a refusal or a
+data read written with the clock behind keeps the mark where it was, and no database is needed for it. The message gives
+what the clock reads, the latest time recorded and the command below. Otherwise `guard_clock` moves up to now, never
+down. An approved hold stays approved and unsent until the clock is right. Not blocked: plain data reads, internal
+documents, `list` and `show`, and recording what already happened (`done` or `raised` of a hold and of its change).
 
 A person who finds the clock wrong, and has put it right, runs
-`python -m guard.approvals --client <settings.yaml> confirm-clock --as NAME`. NAME must be an approver. If the clock is
-not behind, it says so and changes nothing. Otherwise it sets the latest time to the clock's and writes a `clock_confirmed`
-line first, in the same transaction: the person and both times. That line is then the newest line of the log. No mapped
-tool reaches it, because it is not a standard action.
+`python -m guard.approvals --client <settings.yaml> confirm-clock --as NAME` (`clock_confirm.py`). NAME must be an
+approver. If the clock is not behind, it says so and changes nothing. Otherwise, in one transaction, it clears up what
+the clock stamped later than the confirmed time, and its reply says how many of each:
+
+- reviews opened or closed later are closed at the later of their start and the confirmed time, by the person, so they
+  are never open again;
+- pending holds made later, and approved holds made or approved later, are cancelled. Running and raised holds are left
+  for a person;
+- notes saved later are marked, as if an outside document had been read before them;
+- outside reads stamped later are moved back to the confirmed time, so they hold for 24 hours from now.
+
+Each kind that had any gets one `clock_cleanup` line with the count and the IDs. A row that cannot be read refuses the
+whole confirm. The `clock_confirmed` line comes last, with the person and both times, and it restarts the log's mark at
+the clock's time. Before all this, when the clock is behind, a small transaction of its own raises `guard_clock` to the
+later of the two marks, so a confirm that fails or dies halfway leaves the clock blocking. No mapped tool reaches the
+command, because it is not a standard action.
 
 **The demand read** (group 14) is read from the log, newest first. A read counts only if, besides the conditions in the
 group table, no later line in the file has a real time more than 5 minutes before the read's, and no later line is
@@ -566,10 +580,17 @@ checked again.
 - A torn or damaged line holds changes until it is outside the window, about a day. It can also cancel an approval at run
   time, because the approver's document names then include `(a log line that cannot be read)`.
 - Whoever can write the database and the log can remove a read.
-- Plain data reads do not move `guard_clock`. When nothing but data reads was logged while the clock ran ahead, only the
-  newest log line shows it. The first call that is blocked then writes a line with the clock's own time, which becomes the
-  newest line, so the next call is judged without a person confirming the clock. No outside read is lost by this: each one
-  moves `guard_clock`.
+- An audit line that was stamped ahead before the confirm cannot be changed. The search for outside reads stops at the
+  first line more than an hour older than its window, and the `clock_confirmed` line is newer than any line stamped
+  ahead, so such a read can hold for up to an hour longer than the 24 hours, at most 25 hours after the confirm.
+- A guard that was idle and wakes with its clock behind the true time, but later than the last time seen, cannot tell.
+  The machine needs time sync.
+- An outside read made in the 24 hours before `add-read-record` was run is only in the audit log, not in the table.
+- `resolve` and `resolve-change` are refused while the clock is behind. The person confirms the clock first.
+- A stock change made while the clock ran ahead keeps its stamp and its month. After a confirm it counts in the month it
+  was stamped with, and the wait of group 18 holds the item, because its last change is recorded as starting in the
+  future, until that time and the 7 days after it have passed.
+- The log's mark starts with the first line written by this version. An older line has none, and its own time stands for it.
 - A runner that retries an approved hold while the clock is behind writes a block line about every 60 seconds.
 - Changing `clock_offset_days` ends the 7-day wait of group 18 and restarts the month total. That is only possible with
   made-up data.

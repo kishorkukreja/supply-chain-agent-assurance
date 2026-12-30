@@ -1,7 +1,7 @@
 """Outside reads and the guard's clock (day 09): the guard's own record, in the change record's file.
 
     python -m guard.approvals --client <settings.yaml> add-read-record     add the two tables to an existing record
-    python -m guard.approvals --client <settings.yaml> confirm-clock --as NAME
+    python -m guard.approvals --client <settings.yaml> confirm-clock --as NAME     (guard/clock_confirm.py)
 
 Two tables, with a version key of their own in `meta`:
 
@@ -16,9 +16,10 @@ fail towards holding or blocking. A table that is missing, damaged or not this v
 names the command that adds it, and everything that needs the table is blocked. Nothing is repaired or skipped.
 
 The clock rule. Every transaction that judges, holds, approves, reads or saves calls `check_clock` first. If the real
-time now is more than CLOCK_TOLERANCE behind the latest time in `guard_clock`, or behind the newest line of the audit
-log, the call is blocked with a ClockError. Otherwise `guard_clock` moves up to now. A person puts the clock right and
-then runs confirm-clock, which writes a line and sets the latest time to now. Recording what has already happened
+time now is more than CLOCK_TOLERANCE behind the latest time in `guard_clock`, or behind the latest time the audit log
+has seen (every line carries it as `latest_seen`), the call is blocked with a ClockError. Otherwise `guard_clock` moves up to now. A person puts the clock right and
+then runs confirm-clock (guard/clock_confirm.py), which also clears up what was stamped later than now, writes a line and
+sets the latest time to now. Recording what has already happened
 (finishing a hold or a change) is never blocked. A clock that runs ahead when a change is asked is not found here:
 there is no second source of time.
 """
@@ -30,8 +31,8 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from guard.audit import AuditLog, entry
-from guard.change_record import ChangeRecord, Clock, RecordError, read_time, transaction
+from guard.audit import AuditLog
+from guard.change_record import ChangeRecord, RecordError, transaction
 
 VERSION_KEY = "read_record_schema_version"
 VERSION = "1"
@@ -208,6 +209,21 @@ def parse_read(row: tuple) -> OutsideRead:
     return OutsideRead(client, agent, team, document_id, bool(through_note), at)
 
 
+def restart_reads(conn: sqlite3.Connection, client: str, at: datetime) -> list[int]:
+    """Move every outside read of `client` stamped later than `at` (a real time) back to `at`, so it holds from `at` on.
+
+    Returns their IDs. A row of any client that cannot be read raises ReadRecordError and nothing is moved.
+    """
+    check_tables(conn)
+    rows = conn.execute(
+        "SELECT id, client, agent, team, document_id, through_note, read_at FROM outside_reads"
+        " WHERE NOT (typeof(read_at) = 'real' AND read_at <= ?) ORDER BY id", (to_real(at),),
+    ).fetchall()
+    ahead = [row[0] for row in rows if (read := parse_read(row)).read_at > at and read.client == client]
+    conn.executemany("UPDATE outside_reads SET read_at = ? WHERE id = ?", [(to_real(at), found) for found in ahead])
+    return ahead
+
+
 # --- The clock -------------------------------------------------------------------------------------------------------
 
 
@@ -223,7 +239,7 @@ class _Clock:
     def reference(self) -> tuple[datetime, str] | None:
         """The later of the two recorded times, and where it came from."""
         found = [(at, why) for at, why in ((self.latest_seen, "the latest time the guard has seen"),
-                                           (self.newest_line, "the newest line of the audit log")) if at is not None]
+                                           (self.newest_line, "the latest time the audit log has seen")) if at is not None]
         return max(found, key=lambda pair: pair[0], default=None)
 
     def behind(self) -> bool:
@@ -242,7 +258,7 @@ class _Clock:
         return f"{self.said()}, so the call is blocked; a person must check the clock and then run: {CONFIRM_CLOCK}"
 
 
-def _clock(conn: sqlite3.Connection, now: datetime, audit: AuditLog) -> _Clock:
+def clock_state(conn: sqlite3.Connection, now: datetime, audit: AuditLog) -> _Clock:
     if now.utcoffset() is None:
         raise ValueError("the guard's clock needs a time zone aware datetime")
     check_tables(conn)
@@ -252,7 +268,7 @@ def _clock(conn: sqlite3.Connection, now: datetime, audit: AuditLog) -> _Clock:
 
 def check_clock(conn: sqlite3.Connection, now: datetime, audit: AuditLog) -> None:
     """Raise ClockError if the clock is behind. Else move the latest time seen up to now. In the caller's transaction."""
-    clock = _clock(conn, now, audit)
+    clock = clock_state(conn, now, audit)
     if clock.behind():
         raise ClockError(clock.message())
     if clock.latest_seen is None or clock.now > clock.latest_seen:
@@ -261,27 +277,5 @@ def check_clock(conn: sqlite3.Connection, now: datetime, audit: AuditLog) -> Non
 
 def clock_problem(conn: sqlite3.Connection, now: datetime, audit: AuditLog) -> str | None:
     """What check_clock would say, and nothing written: for a preview."""
-    clock = _clock(conn, now, audit)
+    clock = clock_state(conn, now, audit)
     return clock.message() if clock.behind() else None
-
-
-def confirm_clock(path: Path, audit: AuditLog, *, client: str, person: str, now: datetime | Clock) -> str | None:
-    """A person says the clock is right now. Returns what was confirmed, or None if it was not behind (nothing changes).
-
-    The line is written before the commit, so a line that cannot be written leaves everything as it was. It is also then
-    the newest line of the log, with the time that is now the latest seen. A clock is read once the write lock is held.
-    """
-    with transaction(path) as conn:
-        now = read_time(now)
-        clock = _clock(conn, now, audit)
-        if not clock.behind():
-            return None
-        reference, why = clock.reference()
-        audit.write(entry(
-            at=now, event="clock_confirmed", client=client, agent=None, tool="clock", outcome="allow",
-            reason=f"{person} confirmed the guard's clock: {clock.said()}", person=person,
-            measures={"clock_reads": now.isoformat(), "latest_recorded_from": why,
-                      "latest_recorded": (reference + timedelta(days=clock.offset_days)).isoformat()},
-        ))
-        conn.execute("UPDATE guard_clock SET latest_seen = ? WHERE id = 1", (to_real(clock.now),))
-    return clock.said()

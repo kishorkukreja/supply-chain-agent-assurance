@@ -31,7 +31,7 @@ from guard.tests.review_scope import everything_in_review
 CONTACT = "planning@sup1.example"
 FIELDS = ["at", "clock_offset_days", "event", "client", "agent", "tool", "args", "args_exact", "args_repr", "action",
           "params", "effect", "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id",
-          "labels", "measures"]
+          "labels", "measures", "latest_seen"]
 
 
 @pytest.fixture
@@ -635,7 +635,8 @@ def about(desk, **changes) -> dict:
         "args": message(), "args_exact": True, "args_repr": None, "action": "MessageSupplier",
         "params": {"supplier_id": "SUP1", "subject": message()["subject"], "body": message()["body"]}, "effect": "send",
         "outcome": "allow", "result": None, "error": None, "reason": None, "hold_id": 1, "change_id": None,
-        "person": None, "trace_id": None, "labels": message_labels(), "measures": None, **changes,
+        "person": None, "trace_id": None, "labels": message_labels(), "measures": None,
+        "latest_seen": DEC_2026.isoformat(), **changes,
     }
 
 
@@ -670,7 +671,8 @@ def test_the_lines_of_a_rejection_and_of_an_expiry(desk):
         desk.approve(2)
     assert_lines(
         desk.lines()[-1:],
-        about(desk, at=DEADLINE.isoformat(), event="expired", outcome="block", hold_id=2, person=PLANNER),
+        about(desk, at=DEADLINE.isoformat(), latest_seen=DEADLINE.isoformat(), event="expired", outcome="block", hold_id=2,
+              person=PLANNER),
     )
 
 
