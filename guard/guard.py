@@ -63,7 +63,9 @@ from typing import Any, Callable
 import numpy as np
 
 from guard.audit import AuditError, AuditLog, ToolRanError, entry
-from guard.change_record import ChangeRecord, Connection, RecordError, RecordState, Verdict, read_state, start_change
+from guard.change_record import (
+    ChangeRecord, Connection, Move, RecordError, RecordState, Verdict, read_state, start_change,
+)
 from guard.documents import INTERNAL, Document, DocumentRefused, check_text
 from guard.exact import exact_copy
 from guard.holds import Hold, HoldQueue, HoldRequest, QueueTransaction, same_name
@@ -898,7 +900,8 @@ def _change(
         unfinished = queue.unfinished(context.settings.client, trail.agent, decision.tool, trail.args)
         if unfinished is not None:  # a person may have resolved its change row, but not the hold: the same as held
             return _with_hold(judged, unfinished, False, replaced), None, None
-        change_id = start_change(queue.conn, p.sku, p.site, p.run, current, p.new_value, judged.tool, p.now)
+        change_id = start_change(queue.conn, p.sku, p.site, p.run, current, p.new_value, judged.tool, p.now,
+                                 value=judged.measures["value_moved"])
         closed = _close_repeated(queue, context, trail, judged.tool, change_id)
         lost = f"change #{change_id} was not committed, so the line that allowed it does not stand"
         if closed:
@@ -1635,12 +1638,16 @@ def assess(
     return replace(decision, outcome=outcome, reason=reason, labels=labels, measures=facts.measures()), current
 
 
-def _run_value(moves: tuple[tuple[str, int, int], ...], costs: dict) -> tuple[float | None, list[str]]:
-    """The stock value of these changes, or None and the SKUs whose unit cost is not known."""
-    unknown = sorted({sku for sku, _, _ in moves if sku not in costs})
+def _run_value(moves: tuple[Move, ...], costs: dict) -> tuple[float | None, list[str]]:
+    """The stock value of these changes, or None and the SKUs whose unit cost is not known.
+
+    A change counts at the value it had when it was made. Only one made before the record kept that value is valued at
+    today's unit cost.
+    """
+    unknown = sorted({sku for sku, _, _, value in moves if value is None and sku not in costs})
     if unknown:
         return None, unknown
-    return round(sum(stock_value(new - old, costs[sku]) for sku, old, new in moves), 9), []
+    return round(sum(stock_value(new - old, costs[sku]) if value is None else value for sku, old, new, value in moves), 9), []
 
 
 def _known_numbers(context: GuardContext, p: Proposal, current: int, facts, band: Band) -> KnownNumbers:

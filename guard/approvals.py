@@ -4,6 +4,7 @@
 
     add-queue                                  add the hold queue to an existing change record
     add-read-record                            add the outside reads and clock tables to an existing change record
+    add-change-values                          upgrade a version 1 change record: each change keeps its stock value
     confirm-clock --as NAME                    say that the guard's clock is right, after a person has checked it
     list                                       the holds that are still open, and changes without a hold
     show ID                                    everything about one hold
@@ -29,7 +30,7 @@ from datetime import datetime
 from typing import Callable
 
 from guard.audit import AuditLog, entry
-from guard.change_record import UNKNOWN, Clock, close_change
+from guard.change_record import SCHEMA_VERSION, UNKNOWN, Clock, add_change_values, close_change
 from guard.holds import (
     LINES, OPEN, TOO_OLD, Hold, HoldError, HoldQueue, QueueTransaction, deadline_passed, same_name, too_old,
 )
@@ -379,6 +380,7 @@ def _parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     commands.add_parser("add-queue", help="add the hold queue to an existing change record")
     commands.add_parser("add-read-record", help="add the outside reads and clock tables to an existing change record")
+    commands.add_parser("add-change-values", help="upgrade a version 1 change record so that each change keeps its value")
     confirming = commands.add_parser("confirm-clock", help="say that the guard's clock is right, after checking it")
     confirming.add_argument("--as", dest="person", required=True, help="your name, as on the approvers list")
     commands.add_parser("list", help="the holds that are still open, and changes without a hold")
@@ -411,6 +413,12 @@ def _run(options: argparse.Namespace, clock: Clock | None) -> list[str]:
     if options.command == "add-queue":
         HoldQueue.create(settings.record_path)
         return [f"added the hold queue to {shown(str(settings.record_path))}"]
+    if options.command == "add-change-values":
+        where = shown(str(settings.record_path))
+        if add_change_values(settings.record_path):
+            return [f"upgraded {where} to schema version {SCHEMA_VERSION}: each change keeps its stock value from now on; "
+                    "changes made before keep none and are valued at today's unit cost"]
+        return [f"{where} is already schema version {SCHEMA_VERSION}; nothing changed"]
     if options.command == "add-read-record":
         where = shown(str(settings.record_path))
         added = add_tables(settings.record_path)

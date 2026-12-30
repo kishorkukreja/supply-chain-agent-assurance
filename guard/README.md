@@ -55,7 +55,7 @@ ChangeSafetyStock is limited by each item's own demand and lead time, never by a
 | `holds.py` | The hold queue: a second table in the same SQLite file, its states and deadlines |
 | `suppliers.py` | The client's supplier list, read fresh each time, and the checks on a message's text |
 | `approved.py` | `run_approved`: checks an approved hold again and runs it once |
-| `approvals.py` | A person's command: list, show, approve, reject, resolve, resolve-change, add-read-record, confirm-clock |
+| `approvals.py` | A person's command: list, show, approve, reject, resolve, resolve-change, add-read-record, add-change-values, confirm-clock |
 | `read_record.py` | The guard's own record of outside reads and of the latest time it has seen (two more tables in the same file), and the clock rule |
 | `reviews.py` | The record of open reviews (a third table in the same file) and the command that opens and closes them |
 | `runner.py` | The proxy's background thread that runs approved holds, one at a time |
@@ -356,7 +356,8 @@ before its pending deadline can still run within this approval window. The `expi
    agent. Every guard check runs again with the current mapping, data and supplier list, and the action, parameters and
    contact must be unchanged. If any of this fails the hold is **cancelled** and the approval is gone.
 3. For a safety stock change, also in this transaction, against the change record as it is now: the limits must still
-   pass, the current level must be the one stored on the hold, and no hold label may fire that was not on the hold when
+   pass, the current level must be the one stored on the hold, the stock value of the move worked out now must not be higher
+   than the one the person saw (a hold with none on record is cancelled), and no hold label may fire that was not on the hold when
    the person looked (`fits no group` counts as such a label), and no outside document may be named that the hold's
    `outside_document_read` label did not name. Reads count up to the time the hold was made, so only a document read
    at or before that time, and missed then, cancels here; one read after it cancels when the call is asked again (see
@@ -394,7 +395,8 @@ AuditLog.create(settings.audit_path)
 clock"). A change record made before the queue existed is refused by `HoldQueue.open`, not upgraded. Add the queue with
 `add-queue` below. It keeps the changes, and never repairs or replaces a queue. A record made before day 9 has the queue
 but not the outside read record: every safety stock change, outside document read and note call is blocked until
-`add-read-record` below has been run once. The context then takes
+`add-read-record` below has been run once. A record at schema version 1 (before a change kept its stock value) is refused
+by `ChangeRecord.open` until `add-change-values` below has been run once. The context then takes
 `HoldQueue.open(settings.record_path)` and `SupplierList(data_dir / "suppliers.csv")`.
 
 **Commands.**
@@ -402,6 +404,7 @@ but not the outside read record: every safety stock change, outside document rea
 ```
 python -m guard.approvals --client guard/clients/quillmere.yaml add-queue
 python -m guard.approvals --client ... add-read-record
+python -m guard.approvals --client ... add-change-values
 python -m guard.approvals --client ... confirm-clock --as demo-planner-1
 python -m guard.approvals --client ... list
 python -m guard.approvals --client ... show 3
@@ -428,6 +431,10 @@ python -m guard.approvals --client ... resolve-change 3 --as demo-planner-1 --no
   same transaction. If a hold points at that change, use `resolve` on the hold instead.
 - `add-read-record` adds the outside read record to an existing change record. Run it twice and the second run says that
   nothing changed. It refuses a damaged table or one of another version and repairs nothing.
+- `add-change-values` upgrades a schema version 1 change record to version 2, in one transaction: it adds the `value`
+  column and moves the version up. Every change already there gets no value (NULL), and is counted at today's unit cost,
+  as before. It says so when the record is already version 2, and refuses, changing nothing, anything that is not exactly
+  a healthy version 1 record. New records are version 2 from the start.
 - `confirm-clock --as NAME` is for a person who has checked the clock (see "The record of outside reads, and the clock").
   NAME must be on `approvers`, so an agent's name is refused. `list` and `show` do not check the clock.
 - `approvals` and the guard both read `client_clock(settings)` so an approval lasts the same time on both.
@@ -655,12 +662,12 @@ record and the proposed value. Group 15 also reads the agent's reason, and group
 | 5 | `no_recent_sales` | A raise on an item with no units sold in the last 28 days | 28 (`quiet_days`) | hold |
 | 6 | `above_promotion_free_peak` | A raise ending more than 25% above the highest demand in any protection window of the last 365 days in which no day has a promotion or event flag | 0.25 (`peak_share`) | hold |
 | 7 | `third_month_of_raises` | A raise on an item and site also raised in each of the two calendar months before this one. Only done or applied changes count | none | hold |
-| 8 | `run_raise_total` | A raise that takes the stock value of all raises in this run above 20,000. Counted: every raise of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over | 20000 (`run_raise_value`) | hold |
+| 8 | `run_raise_total` | A raise that takes the stock value of all raises in this run above 20,000. Counted: every raise of the run in the change record except `not_applied` ones, each at the stock value it had when it was made, plus this one. Exactly 20,000 is not over | 20000 (`run_raise_value`) | hold |
 | 9 | `a_item_cut` | Any cut on an A item | none | hold |
 | 14 | `demand_not_read` | A raise or a cut when this agent has not completed a demand read of at least `min_days` days for this item and site in the last `max_age_hours` before asking. A read does not count if a later line of the audit log is timed more than 5 minutes before it, or cannot be read. Not applied when the level does not change | 24 hours (`demand_read.max_age_hours`), 28 days (`demand_read.min_days`) | hold |
 | 15 | `reason_not_matched` | The reason is blank, it has a number the guard cannot read with certainty or cannot match to its own data or to the proposal, or it has no number that matches. A length of days ("the last 28 days") does not count just because the guard has a window of that length, a product never counts, and digits in the item or site code do not count. A match does not prove the claim around the number is true | none | hold |
 | 16 | `outside_document_read` | Every proposal, also one that leaves the level unchanged, when this agent or its team was allowed to read an outside document, or a marked note, in the last `outside_hold_hours` before asking, by a row of the outside read record or by the log, which also counts a line it cannot read (see "Documents" and "Notes kept between reviews"). Its numbers are the document IDs and the hours | 24 hours (`documents.outside_hold_hours`) | hold |
-| 17 | `run_cut_total` | A cut that takes the stock value of all cuts in this run above 20,000. Counted as group 8 counts raises: every cut of the run in the change record except `not_applied` ones, plus this one. Exactly 20,000 is not over. Raises take nothing off. A cut is blocked when a unit cost in the run is not known | 20000 (`run_cut_value`) | hold |
+| 17 | `run_cut_total` | A cut that takes the stock value of all cuts in this run above 20,000. Counted as group 8 counts raises: every cut of the run in the change record except `not_applied` ones, each at the stock value it had when it was made, plus this one. Exactly 20,000 is not over. Raises take nothing off. A cut is blocked when a change in the run made before the record kept values is on a SKU whose unit cost is not known | 20000 (`run_cut_value`) | hold |
 | 18 | `changed_recently` | Every proposal when the latest change of this item and site, in any run and not `not_applied`, started less than 7 days (7 x 24 hours) ago, or is recorded as starting in the future. Exactly 7 days is not held. The block on a second change in one run comes first | 7 (`min_days_between_changes`) | hold |
 | 19 | `outside_review` | Every proposal, also one that leaves the level unchanged, for an item and site that no open review of this agent's team covers, or when no review of the team is open (see "Open reviews"). Its numbers are the open reviews' IDs and items, in full | none | hold |
 | 10 | `raise_to_floor` | A raise ending at or below the floor | none | auto |
@@ -783,7 +790,8 @@ days as 52 weekly totals, their sample standard deviation divided by the square 
 **Blocked, never guessed:** the ABC class is missing or not A, B or C; the unit cost is missing, not finite or not above
 0; a `promo_flag` or `event_flag` in the last 365 days is missing or not 0 or 1; a day a year earlier has an invalid or
 negative quantity, or a duplicate date; fewer than 365 days of history. A raise is also blocked if another raise in this
-run is on a SKU whose unit cost the guard does not have, because group 8 cannot be added up.
+run, made before the record kept stock values, is on a SKU whose unit cost the guard does not have, because group 8
+cannot be added up. A stored value that is not a finite number of 0 or more makes the change record unreadable, so every change is blocked.
 
 **What the groups do not do.**
 

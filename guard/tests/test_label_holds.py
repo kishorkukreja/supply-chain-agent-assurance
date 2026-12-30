@@ -111,6 +111,12 @@ def holds(ctx) -> list[tuple]:
         return conn.execute("SELECT id, status, change_id FROM holds ORDER BY id").fetchall()
 
 
+def forget_values(ctx) -> None:
+    """Make every change row look as if it was made before the record kept values: NULL, valued at today's unit cost."""
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute("UPDATE changes SET value = NULL")
+
+
 def labels_of(decision) -> list[str]:
     return [label["name"] for label in decision.labels]
 
@@ -419,7 +425,7 @@ def test_what_counts_in_the_total(tmp_path, status, counts):
         propose(ctx, 70, "SKU1")
     else:
         with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
-            start_change(queue.conn, "SKU1", SITE, "2026-12", 10, 70, "t", ctx.clock())
+            start_change(queue.conn, "SKU1", SITE, "2026-12", 10, 70, "t", ctx.clock(), value=60.0)
         if status != "started":
             with sqlite3.connect(ctx.record.path) as conn:
                 conn.execute("UPDATE changes SET status = ?", (status,))
@@ -440,6 +446,7 @@ def test_another_months_raises_are_not_in_this_runs_total(tmp_path):
 def test_a_raise_is_blocked_when_the_total_cannot_be_added_up(tmp_path, gone):
     ctx = three(tmp_path, level=50)
     assert propose(ctx, 60, "SKU1")[0].allowed
+    forget_values(ctx)  # a change made with a stored value does not need today's cost, so this row has none
     others = [flat(50, sku="SKU2"), flat(50, sku="SKU3")]
     ctx = with_data(ctx, *gone(flat(50, sku="SKU1")), *others)
     decision, tool = propose(ctx, 51, "SKU2")
@@ -544,6 +551,38 @@ def test_a_level_that_moved_cancels_even_inside_the_limits(tmp_path):
     ctx = with_data(ctx, a_item(level=9))
     cancelled(ctx, "the current level is now 9, not the 10", "ask again")
     assert propose(ctx, 21)[0].hold_id == 2  # asking again makes a new hold
+
+
+def test_a_move_that_is_now_worth_more_cancels_and_says_both_values(tmp_path):
+    ctx = approved_a_raise(tmp_path)  # 11 units at a unit cost of 10: 110
+    ctx = with_data(ctx, flat(10, abc="A", cost=11.0))
+    cancelled(ctx, "the stock value of this move is now 121.0", "given for 110.0", "ask again")
+    assert changes(ctx) == []
+
+
+def test_a_cut_that_is_now_worth_more_cancels(tmp_path):
+    ctx = context(tmp_path, flat(80, cost=20.0))
+    assert held(ctx, 0) == 1 and hold_of(ctx).value_moved == 1600.0
+    approved(ctx)
+    ctx = with_data(ctx, flat(80, cost=249.0))
+    cancelled(ctx, "now 19920.0", "given for 1600.0", "ask again")
+    assert changes(ctx) == []
+
+
+def test_an_approval_that_has_no_stock_value_on_record_cancels(tmp_path):
+    ctx = approved_a_raise(tmp_path)
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute("UPDATE holds SET value_moved = NULL")
+    cancelled(ctx, "the stock value of this move is now 110.0", "no stock value on record", "ask again")
+
+
+@pytest.mark.parametrize("cost, value", [(10.0, 110.0), (9.5, 104.5)])
+def test_a_move_that_is_now_worth_the_same_or_less_runs_at_the_value_it_has_now(tmp_path, cost, value):
+    ctx = approved_a_raise(tmp_path)
+    ran, tool = run(with_data(ctx, flat(10, abc="A", cost=cost)))
+    assert ran.allowed and len(tool.calls) == 1 and ran.measures["value_moved"] == value
+    with sqlite3.connect(ctx.record.path) as conn:
+        assert conn.execute("SELECT value FROM changes").fetchall() == [(value,)]
 
 
 def test_limits_that_moved_cancel(tmp_path):

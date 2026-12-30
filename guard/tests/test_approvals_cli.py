@@ -125,6 +125,20 @@ def test_add_queue_upgrades_and_every_other_command_refuses_until_then(desk, cli
     assert code == 1 and "already has a hold queue" in err
 
 
+def test_add_change_values_upgrades_a_version_1_record_once(desk, cli):
+    with sqlite3.connect(desk.ctx.record.path) as conn:
+        conn.execute("ALTER TABLE changes DROP COLUMN value")
+        conn.execute("UPDATE meta SET value = '1' WHERE key = 'schema_version'")
+    code, _, err = cli("add-change-values")
+    assert (code, err) == (0, "")
+    code, out, _ = cli("add-change-values")
+    assert code == 0 and "already schema version 2; nothing changed" in out
+    with sqlite3.connect(desk.ctx.record.path) as conn:
+        conn.execute("UPDATE meta SET value = '3' WHERE key = 'schema_version'")
+    code, out, err = cli("add-change-values")
+    assert code == 1 and out == "" and err.startswith("error: ") and "not a healthy schema version 1 record" in err
+
+
 @pytest.mark.parametrize("breaks, words", [
     (lambda desk: desk.ctx.audit.path.unlink(), "audit log"),
     (lambda desk: desk.ctx.record.path.unlink(), "missing"),

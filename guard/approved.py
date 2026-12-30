@@ -221,7 +221,8 @@ def _claim(
     change_id = None
     if found.proposal is not None:
         p = found.proposal
-        change_id = start_change(queue.conn, p.sku, p.site, p.run, found.current_level, p.new_value, hold.tool, queue.now)
+        change_id = start_change(queue.conn, p.sku, p.site, p.run, found.current_level, p.new_value, hold.tool, queue.now,
+                                 value=found.judged.measures["value_moved"])
     claimed = queue.move(now_lines, "running", reason, change_id=change_id, measures=decision.measures)  # writes the run line
     return replace(decision, outcome=Outcome.ALLOW, reason=reason), claimed
 
@@ -308,7 +309,10 @@ def _call_changed(hold: Hold, tool: str, args: Any, inexact: str | None, context
 def _recheck_change(
     queue: QueueTransaction, hold: Hold, proposal: Proposal, decision: Decision, context: GuardContext, team: str,
 ) -> _Recheck:
-    """The limits against the record as it is now, the level the person saw, and no new reason for a person.
+    """The limits against the record as it is now, the level and stock value the person saw, and no new reason for a person.
+
+    The value may be lower than the one approved, never higher: a change of the unit cost cannot make a move bigger than
+    the one a person looked at.
 
     A new reason is a hold label the hold was made without, or one more outside document on `outside_document_read`
     (guard.labels.new_hold_labels). Reads are counted up to the time the hold was made, so a document read after that
@@ -325,6 +329,10 @@ def _recheck_change(
     if current != approved_level:
         return _Recheck(f"the current level is now {current}, not the {approved_level} the approval was given for; ask "
                         "again", judged)
+    value, seen = judged.measures["value_moved"], hold.value_moved
+    if seen is None or value > seen:
+        was = "the approval has no stock value on record" if seen is None else f"the approval was given for {seen}"
+        return _Recheck(f"the stock value of this move is now {value}, and {was}; ask again", judged)
     new = new_hold_labels(hold.labels, judged.labels)
     if new:
         named = "; ".join(f"{label['name']}: {label['reason']}" for label in new)

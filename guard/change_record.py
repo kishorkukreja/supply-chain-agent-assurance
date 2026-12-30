@@ -7,6 +7,10 @@ Lifecycle of a row:
   applied      a person checked a started or raised change and found it in the planning system
   not_applied  a person checked and found it did not reach the planning system
 
+Each row keeps the stock value of its move (`value`), worked out when the change was made, so a later change of the unit
+cost does not alter what a month's totals count. A row made before that column existed has NULL, and is valued at today's
+unit cost. A version 1 record is upgraded once by a person (`add_change_values`).
+
 A started row whose process died, or a raised row, blocks its SKU and site in every run until a person
 resolves it, because nobody knows the current level. Only not_applied rows leave the run free.
 An unreadable, corrupt or missing record raises RecordError, and the guard blocks: it never starts afresh.
@@ -17,6 +21,7 @@ that transaction's connection.
 """
 from __future__ import annotations
 
+import math
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -26,7 +31,7 @@ from typing import Callable, Iterator, Literal
 
 from guard.limits import previous_run
 
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 SCHEMA = """
 CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
 CREATE TABLE changes(
@@ -34,15 +39,20 @@ CREATE TABLE changes(
   sku TEXT NOT NULL, site TEXT NOT NULL, run_id TEXT NOT NULL,
   old_value INTEGER NOT NULL, new_value INTEGER NOT NULL,
   status TEXT NOT NULL CHECK (status IN ('started', 'done', 'raised', 'applied', 'not_applied')),
-  started_at TEXT NOT NULL, finished_at TEXT, tool TEXT NOT NULL, note TEXT);
+  started_at TEXT NOT NULL, finished_at TEXT, tool TEXT NOT NULL, note TEXT, value REAL);
 CREATE UNIQUE INDEX one_change_per_run ON changes(sku, site, run_id) WHERE status != 'not_applied';
 """
-COLUMNS = ["id", "sku", "site", "run_id", "old_value", "new_value", "status", "started_at", "finished_at", "tool", "note"]
+COLUMNS_V1 = ["id", "sku", "site", "run_id", "old_value", "new_value", "status", "started_at", "finished_at", "tool", "note"]
+COLUMNS = [*COLUMNS_V1, "value"]
+ADD_CHANGE_VALUES = "python -m guard.approvals --client <settings.yaml> add-change-values"
 UNKNOWN = ("started", "raised")  # it may have: a person must check
 
 
 class RecordError(RuntimeError):
     """The change record cannot be trusted. The guard blocks."""
+
+
+Move = tuple[str, int, int, float | None]  # sku, old level, new level, the stock value stored with it (None: made before)
 
 
 @dataclass(frozen=True)
@@ -51,8 +61,8 @@ class RecordState:
     unresolved_id: int | None  # a started or raised change for this SKU and site, in any run
     run_change_id: int | None  # the change that already used this run
     raised_before: tuple[bool, bool] = (False, False)  # a raise that ran, in the month before and the one before that
-    run_raises: tuple[tuple[str, int, int], ...] = ()  # (sku, old, new) of every raise in this run that may have run
-    run_cuts: tuple[tuple[str, int, int], ...] = ()  # the same for every cut
+    run_raises: tuple[Move, ...] = ()  # every raise in this run that may have run
+    run_cuts: tuple[Move, ...] = ()  # the same for every cut
     last_started_at: datetime | None = None  # the latest change of this SKU and site, in any run, not not_applied
 
 
@@ -86,12 +96,13 @@ class ChangeRecord:
         if not record.path.is_file():
             raise RecordError(f"change record {record.path} is missing; refusing to start a new one silently")
         with Connection(record.path) as conn:
-            if conn.execute("PRAGMA quick_check").fetchone()[0] != "ok":
-                raise RecordError(f"change record {record.path} failed its integrity check")
-            version = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
-            columns = [row[1] for row in conn.execute("PRAGMA table_info(changes)")]
-            index = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'one_change_per_run'").fetchone()
-        if version != (SCHEMA_VERSION,) or columns != COLUMNS or index is None or "not_applied" not in index[0]:
+            healthy, version, columns, indexed = _shape(conn)
+        if not healthy:
+            raise RecordError(f"change record {record.path} failed its integrity check")
+        if version == ("1",):
+            raise RecordError(f"change record {record.path} is schema version 1, from before a change kept its stock value; "
+                              f"a person runs this once to upgrade it: {ADD_CHANGE_VALUES}")
+        if version != (SCHEMA_VERSION,) or columns != COLUMNS or not indexed:
             raise RecordError(f"change record {record.path} does not have schema version {SCHEMA_VERSION}")
         return record
 
@@ -114,6 +125,37 @@ class ChangeRecord:
     def _update(self, change_id: int, from_statuses: tuple[str, ...], status: str, now: datetime, note: str | None) -> None:
         with Connection(self.path) as conn:
             close_change(conn, change_id, from_statuses, status, now, note)
+
+
+def _shape(conn: sqlite3.Connection) -> tuple[bool, tuple | None, list[str], bool]:
+    """Whether the file passes its integrity check, its schema version row, its `changes` columns and its unique index."""
+    healthy = conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    version = conn.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()
+    columns = [row[1] for row in conn.execute("PRAGMA table_info(changes)")]
+    index = conn.execute("SELECT sql FROM sqlite_master WHERE name = 'one_change_per_run'").fetchone()
+    return healthy, version, columns, index is not None and "not_applied" in index[0]
+
+
+def add_change_values(path: Path) -> bool:
+    """Upgrade a healthy version 1 record to version 2: True if upgraded, False if it already is version 2.
+
+    One transaction adds the `value` column (NULL for every row already there) and moves the version up. Anything that
+    is not exactly a healthy version 1 or version 2 record is refused and changed in no way.
+    """
+    path = Path(path)
+    if not path.is_file():
+        raise RecordError(f"change record {path} is missing; refusing to start a new one silently")
+    with transaction(path) as conn:
+        healthy, version, columns, indexed = _shape(conn)
+        if healthy and indexed and (version, columns) == ((SCHEMA_VERSION,), COLUMNS):
+            return False
+        if not (healthy and indexed and (version, columns) == (("1",), COLUMNS_V1)):
+            raise RecordError(f"change record {path} is not a healthy schema version 1 record, so it is not upgraded and "
+                              "nothing was changed")
+        conn.execute("ALTER TABLE changes ADD COLUMN value REAL")
+        if conn.execute("UPDATE meta SET value = ? WHERE key = 'schema_version'", (SCHEMA_VERSION,)).rowcount != 1:
+            raise RecordError(f"change record {path} has no schema version row to move up, so nothing was changed")
+    return True
 
 
 class Connection:
@@ -169,12 +211,18 @@ def utc(now: datetime) -> str:
 
 def start_change(
     conn: sqlite3.Connection, sku: str, site: str, run: str, old_value: int, new_value: int, tool: str, now: datetime,
+    *, value: float,
 ) -> int:
-    """Write the started row that uses the run. The caller's transaction has read the state and judged the change."""
+    """Write the started row that uses the run. The caller's transaction has read the state and judged the change.
+
+    `value` is the stock value of the move as judged (measures["value_moved"]). It stays with the row for the month's totals.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+        raise ValueError(f"a change's stock value must be a finite number, 0 or more, not {value!r}")
     return conn.execute(
-        "INSERT INTO changes (sku, site, run_id, old_value, new_value, status, started_at, tool)"
-        " VALUES (?, ?, ?, ?, ?, 'started', ?, ?)",
-        (sku, site, run, old_value, new_value, utc(now), tool),
+        "INSERT INTO changes (sku, site, run_id, old_value, new_value, status, started_at, tool, value)"
+        " VALUES (?, ?, ?, ?, ?, 'started', ?, ?, ?)",
+        (sku, site, run, old_value, new_value, utc(now), tool, float(value)),
     ).lastrowid
 
 
@@ -250,15 +298,18 @@ def _raised(conn: sqlite3.Connection, sku: str, site: str, run: str) -> bool:
     return any(new > old for old, new in rows)
 
 
-def _run_moves(conn: sqlite3.Connection, run: str) -> list[tuple[str, int, int]]:
-    """Every change in the run as (sku, old, new), on any item, except those a person found did not reach the planning system."""
+def _run_moves(conn: sqlite3.Connection, run: str) -> list[Move]:
+    """Every change in the run as (sku, old, new, value), on any item, except those a person found did not reach the planning system."""
     rows = conn.execute(
-        "SELECT sku, old_value, new_value FROM changes WHERE run_id = ? AND status != 'not_applied' ORDER BY id", (run,),
+        "SELECT id, sku, old_value, new_value, value FROM changes WHERE run_id = ? AND status != 'not_applied' ORDER BY id",
+        (run,),
     ).fetchall()
-    for sku, old, new in rows:
+    for change_id, sku, old, new, value in rows:
         if not (isinstance(sku, str) and _is_level(old) and _is_level(new)):
-            raise RecordError(f"change record holds an unreadable change for {sku!r} in run {run}")
-    return [(sku, old, new) for sku, old, new in rows]
+            raise RecordError(f"change record holds an unreadable change #{change_id} for {sku!r} in run {run}")
+        if value is not None and not (type(value) is float and math.isfinite(value) and value >= 0):
+            raise RecordError(f"change record holds a stock value that cannot be used for change #{change_id}: {value!r}")
+    return [(sku, old, new, value) for _, sku, old, new, value in rows]
 
 
 def _is_level(value: object) -> bool:
