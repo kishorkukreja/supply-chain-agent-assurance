@@ -20,9 +20,10 @@ from guard.proxy import ProxyConfigError, load_agents
 from guard.settings import DemandRead
 from guard.tests import proxy_helpers
 from guard.tests.helpers import (
-    APPROVERS, DEC_2026, MAPPING, SITE, Clock, FakeTool, args, audit_lines, context, held_for, item, spawn,
+    ALL_DAYS, APPROVERS, DEC_2026, MAPPING, SITE, Clock, FakeTool, args, audit_lines, context, held_for, item, spawn,
 )
 from guard.tests.test_documents import TEXT, FailingAudit, sha
+from guard.tests.review_scope import everything_in_review
 
 LIST = Documents((Document("SOP", INTERNAL, sha(TEXT)), Document("NOTE", OUTSIDE), Document("MAIL", OUTSIDE)),
                  outside_hold_hours=24)
@@ -163,7 +164,7 @@ def test_a_blocked_read_does_not_count(tmp_path):
 def test_a_teammates_demand_read_does_not_count_as_the_agents_own(tmp_path):
     ctx = ctx_of(tmp_path)
     rule = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24,
-                      days_filter="days", min_days=28)
+                      days_filter="days", min_days=28, allowed_days=ALL_DAYS)
     ctx = replace(ctx, settings=replace(ctx.settings, demand_read=rule))
     guarded_call(agent("reader", "team-a"), "get_demand_history", {"sku": "SKU1", "site": SITE, "days": 28}, FakeTool(),
                  ctx)
@@ -238,13 +239,24 @@ def test_a_read_not_recorded_as_exactly_internal_counts(tmp_path, measures):
     assert_held(*propose(ctx))
 
 
-@pytest.mark.parametrize("ahead", [MICRO, HOUR, 40 * DAY])
-def test_a_clock_that_steps_back_cannot_hide_a_read(tmp_path, ahead):
+@pytest.mark.parametrize("ahead", [MICRO, timedelta(minutes=5)])
+def test_a_clock_that_steps_back_a_little_cannot_hide_a_read(tmp_path, ahead):
     clock = Clock(DEC_2026 + ahead)
     ctx = ctx_of(tmp_path, clock=clock)
     read(ctx)
     clock.now = DEC_2026
     assert_held(*propose(ctx))
+
+
+@pytest.mark.parametrize("ahead", [HOUR, 40 * DAY])
+def test_a_clock_that_steps_back_a_long_way_blocks_instead_of_judging(tmp_path, ahead):
+    """Day 9: more than 5 minutes behind the latest time seen, the guard no longer trusts the clock at all."""
+    clock = Clock(DEC_2026 + ahead)
+    ctx = ctx_of(tmp_path, clock=clock)
+    read(ctx)
+    clock.now = DEC_2026
+    decision, tool = propose(ctx)
+    assert decision.outcome is Outcome.BLOCK and "clock" in decision.reason and tool.calls == []
 
 
 @pytest.mark.parametrize("earlier_offset", [-725, -365, -359, 0])
@@ -315,7 +327,7 @@ def test_a_later_read_does_not_cancel_the_approval_of_a_change_held_for_somethin
     clock = Clock()
     ctx = ctx_of(tmp_path, clock=clock)
     rule = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24,
-                      days_filter="days", min_days=28)
+                      days_filter="days", min_days=28, allowed_days=ALL_DAYS)
     ctx = replace(ctx, settings=replace(ctx.settings, demand_read=rule))
     held, _ = propose(ctx)
 
@@ -329,7 +341,7 @@ def test_a_later_read_does_not_cancel_the_approval_of_a_change_held_for_somethin
 def test_a_read_timed_before_the_hold_cancels_an_approval_that_did_not_cover_it(tmp_path):
     ctx = ctx_of(tmp_path)
     rule = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24,
-                      days_filter="days", min_days=28)
+                      days_filter="days", min_days=28, allowed_days=ALL_DAYS)
     ctx = replace(ctx, settings=replace(ctx.settings, demand_read=rule))
     held, _ = propose(ctx, mapping=agent("writer", "team-a"))
     read_line(ctx, agent="reader", measures={"document_id": "NOTE", "source": "outside", "team": "team-a"})
@@ -414,6 +426,7 @@ def test_reads_and_changes_from_threads(tmp_path):
 
 
 def _in_a_process(job, barrier, folder, name, team):
+    everything_in_review()  # a spawned process has no fixture
     ctx = ctx_of(folder)
     mapping = agent(name, team)
     barrier.wait()

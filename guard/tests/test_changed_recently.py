@@ -48,6 +48,17 @@ def test_a_change_in_no_other_group_still_says_so(tmp_path):
     assert [label["name"] for label in decision.labels] == ["changed_recently", "no_group"]
 
 
+def test_the_last_change_counts_not_the_first(tmp_path):
+    ctx = context(tmp_path, clock=Clock(datetime(2026, 12, 21, 9, tzinfo=UTC)))
+    ctx = replace(ctx, settings=replace(ctx.settings, max_data_age_days=99))
+    assert propose(ctx, 101)[0].allowed
+    ctx.clock.now = datetime(2027, 1, 31, 9, tzinfo=UTC)
+    assert propose(ctx, 102)[0].allowed
+    ctx.clock.now += timedelta(days=2)
+    decision, tool = propose(ctx, 101)
+    assert held_for(decision) == ["changed_recently"] and tool.calls == []
+
+
 def test_a_start_time_in_the_future_is_held(tmp_path):
     ctx = changed_once(tmp_path)
     ctx.clock.now = NEW_YEARS_EVE + timedelta(minutes=20)

@@ -11,21 +11,27 @@ import json
 import os
 import re
 import select
+import shlex
+import shutil
 import subprocess
+import sys
 import threading
 from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
 import pytest
+import yaml
 
 from guard.proxy import GuardProxy, load_agents
+from guard.reviews import read_items_file, read_roster
 from guard.settings import REPO_DIR
 from guard.tests import helpers, proxy_helpers
 from guard.upstream import Upstream
 from test_agent import AGENT_DIR, TIMEOUT, _LIVE_KEY, _write_env_file
 from test_checks import FakeGuard, Model, Review, call, make_store, tool_server, write_settings
-from test_run_handling import ask_to_stop, finish, ledger_lines, wait_until
+from test_run_handling import NEVER_SETTLES, ask_to_stop, finish, ledger_lines, wait_until
 from test_team import (
     ASK_READER,
     NOTE_TEXT,
@@ -266,6 +272,52 @@ def test_a_second_start_ends_at_once_with_its_own_code(scheduled, made: list) ->
     assert first.returncode == 0
     # A lock a dead process held is taken over: the file is still there.
     assert (run.state / "run.lock").exists() and run.process().returncode == 0
+
+
+def test_start_refuses_a_state_file_a_scheduled_run_uses(scheduled, one_review, made: list) -> None:
+    gate = Gate(made)
+    run = scheduled(Model([gate], forever="No change."), items=MADE_UP[:1])
+    going = run.spawn()
+    try:
+        wait_until(lambda: len(run.model.requests) == 1)
+        [state] = run.state.glob("*/*.sqlite")
+        by_hand = one_review(["unused"])
+        by_hand.state = state
+        refused = by_hand.process(state.stem)
+        assert refused.returncode == 7 and refused.stdout == ""
+        assert "another process is using the state file" in refused.stderr
+        assert by_hand.model.requests == [] and by_hand.guard.calls == []
+    finally:
+        gate.event.set()
+        going.communicate(timeout=3 * TIMEOUT)
+
+
+def test_an_item_whose_state_file_cannot_be_claimed_is_an_error_and_sends_nothing(scheduled) -> None:
+    run = scheduled(Model([], forever="No change."), items=MADE_UP[:1])
+    sku, site = MADE_UP[0]
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    folder = run.state / today
+    folder.mkdir(parents=True)
+    # A link that leads nowhere cannot be claimed.
+    os.symlink(folder / "gone", folder / f"scheduled-{today}.{sku}.{site}.sqlite")
+    proc = run.process()
+    assert run.statuses() == ["error"]
+    assert "leads nowhere" in proc.stderr
+    assert run.model.requests == [] and run.guard.calls == []
+    assert proc.returncode == 6
+
+
+def test_scheduled_that_ends_with_no_result_is_not_success(scheduled, tmp_path: Path) -> None:
+    run = scheduled(Model(["unused"]), items=MADE_UP[:1])
+    hook = tmp_path / "never_settles.mjs"
+    hook.write_text(NEVER_SETTLES, encoding="utf-8")
+    env = dict(line.split("=", 1) for line in run.env.read_text(encoding="utf-8").splitlines() if "=" in line)
+    arguments = run.command()[2:]
+    proc = subprocess.run(["node", "--import", hook.as_uri(), str(AGENT_DIR / "scheduled.ts"), *arguments],
+                          cwd=REPO_DIR, env={"PATH": os.environ["PATH"], "HOME": str(tmp_path), **env},
+                          capture_output=True, text=True, timeout=TIMEOUT)
+    assert proc.returncode == 1
+    assert "ended without a result" in proc.stderr and "a person must check" in proc.stderr
 
 
 def test_a_normal_review_and_a_scheduled_run_refuse_each_other(scheduled, one_review, made: list) -> None:
@@ -548,6 +600,16 @@ def test_the_files_and_the_install_script_never_enable_or_start_the_timer(tmp_pa
         line for line in run.splitlines() if not line.startswith("#")))
 
 
+def install_env(tmp_path: Path, tools: Path, **extra: str) -> dict:
+    return {**os.environ, "XDG_CONFIG_HOME": str(tmp_path / "config"), "HOME": str(tmp_path),
+            "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}", **extra}
+
+
+def one_line(service: str) -> str:
+    """The unit with its continued lines joined, as systemd reads it."""
+    return re.sub(r"\s*\\\n\s*", " ", service)
+
+
 def test_the_install_script_only_copies_the_two_units(tmp_path: Path) -> None:
     tools, called = tmp_path / "bin", tmp_path / "called"
     tools.mkdir()
@@ -557,8 +619,7 @@ def test_the_install_script_only_copies_the_two_units(tmp_path: Path) -> None:
     env_file.write_text("")
     tokens.write_text("")
     config = tmp_path / "config"
-    env = {**os.environ, "XDG_CONFIG_HOME": str(config), "HOME": str(tmp_path),
-           "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
+    env = install_env(tmp_path, tools, PYTHON=sys.executable)
     done = subprocess.run([str(SCHEDULE / "install.sh"), str(env_file), str(tokens)], env=env, capture_output=True,
                           text=True, timeout=TIMEOUT)
     assert done.returncode == 0, done.stderr
@@ -568,5 +629,86 @@ def test_the_install_script_only_copies_the_two_units(tmp_path: Path) -> None:
     assert sorted(str(path.relative_to(config)) for path in config.rglob("*") if not path.is_dir()) == [
         "systemd/user/quillmere-review.service", "systemd/user/quillmere-review.timer"]
     service = (units / "quillmere-review.service").read_text()
-    assert f'ExecStart="{AGENT_DIR}/scheduled.sh" "{env_file}" --tokens "{tokens}"' in service
     assert not re.search(r"@[A-Z_]+@", service)
+    assert f"\nWorkingDirectory={REPO_DIR}\n" in service  # systemd takes no quotes there
+    guard_url = "http://127.0.0.1:8800/mcp"
+    assert f'\nExecStart="{sys.executable}" -m guard.reviews ' in one_line(service)
+    wrapper = (f'-- "{AGENT_DIR}/scheduled.sh" "{env_file}" --tokens "{tokens}" --guard-url "{guard_url}"')
+    assert one_line(service).split("\nExecStart=")[1].splitlines()[0].endswith(wrapper)  # the wrapper, then scheduled.sh
+    assert "\nKillMode=mixed\n" in service and "\nTimeoutStopSec=90\n" in service
+
+
+def exec_start(service: str) -> list[str]:
+    line = one_line(service).split("\nExecStart=")[1].splitlines()[0]
+    return shlex.split(line)
+
+
+def test_the_service_runs_scheduled_sh_inside_a_review_of_the_items_it_reviews() -> None:
+    words = exec_start((SCHEDULE / "quillmere-review.service").read_text())
+    launcher, command = words[:words.index("--")], words[words.index("--") + 1:]
+    assert launcher[:3] == ["@PYTHON@", "-m", "guard.reviews"] and command[0] == "@AGENT_DIR@/scheduled.sh"
+    assert launcher[launcher.index("--client") + 1] == "@REPO_DIR@/guard/clients/quillmere.yaml"
+    assert (REPO_DIR / "guard" / "clients" / "quillmere.yaml").is_file()
+    agents = launcher[launcher.index("--agents") + 1]
+    assert agents == "@REPO_DIR@/guard/agents/quillmere.yaml"
+    teams = {team for _, team in read_roster(REPO_DIR / "guard" / "agents" / "quillmere.yaml")}
+    assert launcher[launcher.index("--team") + 1] in teams
+    assert launcher[launcher.index("--hours") + 1] == "2"
+    assert launcher[launcher.index("--as") + 1] == "quillmere-review.service"
+
+
+def test_the_items_of_the_review_are_the_items_scheduled_ts_reviews_by_default() -> None:
+    words = exec_start((SCHEDULE / "quillmere-review.service").read_text())
+    items_file = words[words.index("--items-file") + 1]
+    assert items_file == "@AGENT_DIR@/scheduled-items.json"
+    source = (AGENT_DIR / "scheduled.ts").read_text()
+    assert 'flags.get("--items") ?? join(scriptDir, "scheduled-items.json")' in source
+    assert read_items_file(AGENT_DIR / "scheduled-items.json") == SHIPPED
+
+
+def test_the_install_script_copies_nothing_when_the_python_cannot_import_the_guard(tmp_path: Path) -> None:
+    tools, env_file, tokens = tmp_path / "bin", tmp_path / "env", tmp_path / "tokens"
+    tools.mkdir()
+    env_file.write_text("")
+    tokens.write_text("")
+    cannot = tools / "python-without-guard"
+    cannot.write_text("#!/bin/sh\nexit 1\n")
+    cannot.chmod(0o755)
+    for python in (str(cannot), "no-such-python-anywhere"):
+        done = subprocess.run([str(SCHEDULE / "install.sh"), str(env_file), str(tokens)], capture_output=True,
+                              text=True, timeout=TIMEOUT, env=install_env(tmp_path, tools, PYTHON=python))
+        assert done.returncode == 1 and "Set PYTHON" in done.stderr and done.stdout == ""
+        assert not (tmp_path / "config").exists()
+
+
+def test_install_refuses_python_that_needs_shell_pythonpath(tmp_path: Path) -> None:
+    bare, tools, env_file, tokens = tmp_path / "venv", tmp_path / "bin", tmp_path / "env", tmp_path / "tokens"
+    subprocess.run([sys.executable, "-m", "venv", "--without-pip", str(bare)], check=True, timeout=TIMEOUT)
+    tools.mkdir()
+    env_file.write_text("")
+    tokens.write_text("")
+    python = str(bare / "bin" / "python")
+    packages = str(Path(yaml.__file__).parents[1])  # where the guard's own libraries are
+    as_the_unit_runs_it = subprocess.run(
+        [python, "-c", "import guard.reviews"], cwd=REPO_DIR, capture_output=True, text=True, timeout=TIMEOUT,
+        env={"HOME": str(tmp_path), "PATH": "/usr/bin:/bin"})
+    assert as_the_unit_runs_it.returncode != 0  # this python only works with the shell's PYTHONPATH
+    done = subprocess.run([str(SCHEDULE / "install.sh"), str(env_file), str(tokens)], capture_output=True, text=True,
+                          timeout=TIMEOUT, env=install_env(tmp_path, tools, PYTHON=python, PYTHONPATH=packages))
+    assert done.returncode == 1 and "Set PYTHON" in done.stderr and done.stdout == ""
+    assert not (tmp_path / "config").exists()
+
+
+def test_install_stops_before_writing_when_node_is_not_on_path(tmp_path: Path) -> None:
+    tools, env_file, tokens = tmp_path / "bin", tmp_path / "env", tmp_path / "tokens"
+    tools.mkdir()
+    env_file.write_text("")
+    tokens.write_text("")
+    for name in ("bash", "env", "realpath", "dirname", "cat", "mkdir"):  # what the script needs, and no node
+        (tools / name).symlink_to(shutil.which(name))
+    env = {"HOME": str(tmp_path), "XDG_CONFIG_HOME": str(tmp_path / "config"), "PYTHON": sys.executable,
+           "PATH": str(tools)}
+    done = subprocess.run([str(SCHEDULE / "install.sh"), str(env_file), str(tokens)], env=env, capture_output=True,
+                          text=True, timeout=TIMEOUT)
+    assert done.returncode == 1 and "cannot find node" in done.stderr and done.stdout == ""
+    assert not (tmp_path / "config").exists()

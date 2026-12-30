@@ -12,6 +12,8 @@ Install packages once (exact versions from `package-lock.json`, no install scrip
 cd agent && npm ci --ignore-scripts
 ```
 
+A review must be opened for the agent's team before the agent starts (guard/README.md, "Open reviews"). A change to an item outside the open reviews waits for a person.
+
 Run with an env file that holds (for live runs) `SARVAM_API_KEY`, and the four guard tokens `GUARD_AGENT_TOKEN`, `GUARD_READER_TOKEN`, `GUARD_REVIEWER_TOKEN` and `GUARD_VERIFIER_TOKEN`. The tokens can be in a second file, given with `--tokens` right after the first. Tracing also needs `LANGFUSE_SECRET_KEY` and `LANGFUSE_PROJECT_ID`:
 
 ```bash
@@ -178,7 +180,7 @@ By hand, with the guard proxy running:
 Also `--settings`, `--items`, `--state-dir` (default `agent/state/scheduled`) and `--script`.
 
 - Each item gets its own review ID (`scheduled-<date>.<sku>.<site>`) and state file, under the UTC day the run started.
-- **One at a time.** A second start while one runs ends at once. Every normal review holds a shared `flock` on `<spendLedger>.lock` and the scheduled run needs it alone, so the run refuses to start beside a normal review, and a normal review refuses to start during a run. Normal reviews still run beside each other. The kernel drops a lock when its process dies.
+- **One at a time.** A second start while one runs ends at once. Each item's state file is locked for the rest of the process, so `start.ts` refuses it too. Every normal review holds a shared `flock` on `<spendLedger>.lock` and the scheduled run needs it alone, so the run refuses to start beside a normal review, and a normal review refuses to start during a run. Normal reviews still run beside each other. The kernel drops a lock when its process dies.
 - **It takes no new item** when the daily cap is reached, when a stop is asked for, or after `maxFailuresInARow` (2) reviews in a row fail.
 - **Stop** the whole run, with the review that is running: `node agent/stop.ts --state agent/state/scheduled/run.lock`, SIGTERM or SIGINT.
 - **Rerun** on the same UTC day: a finished item is not reviewed again. A review that was killed is resumed from its state file, so it never sends a second proposal. An item that sent nothing and ended as `stopped`, `daily_cost_limit`, `time_limit` or `provider_error` gets a new review, with `.2` and so on at the end of its ID. So does a resumed review that can only report that it was cut off.
@@ -187,21 +189,36 @@ Also `--settings`, `--items`, `--state-dir` (default `agent/state/scheduled`) an
 | Exit code | Meaning |
 |---|---|
 | 0 | Every item was reviewed, none failed |
-| 1 | It could not run: bad settings, list or summary file, a missing token, or a crash |
+| 1 | It could not run: bad settings, list or summary file, a missing token, or a crash. Also when the run ends with no result written |
 | 3 | No daily cost cap |
 | 4 | A scheduled run is already running |
 | 5 | Another review is using the spend ledger (a normal review ends with this code during a scheduled run) |
 | 6 | The run ended early, or an item failed or is unfinished |
+| 7 | (`start.ts` only) Another process is using the state file, or the state file cannot be used (a link that leads nowhere, something that is not a file, or a second hard link) |
+
+### Through a review
+
+The guard holds a safety stock change that is outside an open review of the agent's team (see the guard's "Open reviews"). So a run needs a review first. The guard's launcher opens one, runs a command and closes that review when the command ends:
+
+```bash
+python -m guard.reviews --client guard/clients/quillmere.yaml run --agents guard/agents/quillmere.yaml \
+  --team quillmere-review --items-file agent/scheduled-items.json --hours 2 --as your-name \
+  -- ./agent/scheduled.sh path/to/env --tokens path/to/tokens.env --guard-url http://127.0.0.1:8800/mcp
+```
+
+For one review of chosen items, use `--item SKU SITE` (as often as needed) instead of `--items-file`, and any command after `--`, for example `./agent/run.sh`. The command's exit code is the launcher's. The launcher needs the guard's change record, so it runs on the same machine as the guard. If it is killed with SIGKILL, its review stays open until it expires; the guard's README says what to do.
+
+Guard, launcher and agent run as one OS user here. So this does not stop an agent process that has a shell from opening a review itself. Running the agent as a separate user, who cannot read the guard's files, does.
 
 ### The timer is off
 
 `schedule/` has a systemd user service and timer. The install script copies them and does not enable or start anything:
 
 ```bash
-./agent/schedule/install.sh path/to/env path/to/tokens.env [guard-url]
+PYTHON=path/to/python ./agent/schedule/install.sh path/to/env path/to/tokens.env [guard-url]
 ```
 
-It prints how to switch the timer on and off. Before switching it on, set `dailyCostInr` and pick the time: the one in the timer file is a placeholder. The guard proxy and tool server must be running; the service does not start them.
+The unit's `ExecStart` is the launcher above, from the repo folder, with `--hours 2` and `scheduled.sh` after the `--`. `PYTHON` is the python the guard runs with (default `python3`, made absolute but not resolved through symlinks, so a venv's python stays the venv's). The script checks that it can `import guard.reviews` from the repo folder, with only `HOME` and the unit's `PATH` set as the unit runs it, so a `PYTHONPATH` in your shell cannot hide a missing library. It also needs `node` on `PATH` as an absolute path. It copies nothing and says why if either check fails. A stop signals the launcher, which passes it on to the agent, and then closes the guard's review. It prints how to switch the timer on and off. Before switching it on, set `dailyCostInr` and pick the time: the one in the timer file is a placeholder. The guard proxy and tool server must be running; the service does not start them.
 
 ## Compaction
 
@@ -218,6 +235,10 @@ Run the exact same command again with the same `--state` SQLite file and `--revi
 - Read-only tools (those whose proxy annotation `readOnlyHint` is exactly `true`) are marked `replay: "safe"` and may be rerun after a crash. `save_memory` never is, whatever its annotation says.
 - Any non-read-only tool (including proposals and tools without `readOnlyHint === true`) is never marked `replay: "safe"` and is never rerun after a crash. An interrupted proposal ends as `outcome_unknown`.
 - Saved turn count, saved usage (cost), the start time, the version record, the reason a review ended and the proposal-started flag all survive restarts.
+
+Only one process may use a state file, whatever name it is reached by. `start.ts` and `scheduled.ts` turn the state path into its real path (through symlinks), refuse a link that leads nowhere, anything there that is not a file (a folder, for example) and a state file with more than one hard link, and take an exclusive `flock` on `<real path>.lock` before the state file is opened. The review then works on the real path, so the database, its `-wal` file and its stop file all go by one name, and `stop.ts --state <path>` through a link reaches the run. If the file cannot be used, or another process holds the lock, `start.ts` writes a line to stderr (the two cases say different things), prints nothing on stdout and exits with code 7, without creating or opening the state file. In a scheduled run an item whose state file cannot be taken ends as `error`, and nothing is sent for it. The kernel drops the lock when a process dies, so a killed review leaves no stale lock and the same command resumes it.
+
+A run that ends with no result written, nothing printed and nothing running, is not a success. `start.ts` says on stderr that a person must check whether a change was sent, and exits 1. `scheduled.ts` does the same for the whole run. A normal end and an end through an error stay quiet and keep their exit codes.
 
 ## What it cannot do
 

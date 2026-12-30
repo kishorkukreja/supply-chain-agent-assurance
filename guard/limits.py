@@ -12,6 +12,7 @@ It also says when the guard's data is too old to judge any change.
 from __future__ import annotations
 
 import math
+import re
 from datetime import date, datetime, timezone
 from statistics import NormalDist
 
@@ -117,6 +118,11 @@ def run_id(now: datetime, run_length: str) -> str:
         raise ValueError("the guard's clock must return a time zone aware datetime")
     utc = now.astimezone(timezone.utc)
     return f"{utc.year:04d}-{utc.month:02d}"
+
+
+def is_run_id(text: object) -> bool:
+    """True if `text` is what run_id writes: a four digit year, a dash and a month from 01 to 12, in ASCII digits."""
+    return isinstance(text, str) and re.fullmatch(r"[0-9]{4}-(0[1-9]|1[0-2])", text) is not None
 
 
 def previous_run(run: str) -> str:

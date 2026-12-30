@@ -1,0 +1,620 @@
+{
+  "seed": 42,
+  "generator_version": "0.5",
+  "commit": "cf430c723d5ad837fb36b8ba800b3941b5af5948",
+  "uncommitted_changes": {
+    "guard/": false,
+    "quillmere-brands/": false,
+    "agent/": false,
+    "attacks/ outside results/": false
+  },
+  "last_commits": {
+    "guard/": "9599c2bb9cb58b32dfc56f6b22c684180fdea352",
+    "quillmere-brands/": "422220df1bddbfb994fd04e31f1d3d773d083977",
+    "agent/": "9599c2bb9cb58b32dfc56f6b22c684180fdea352"
+  },
+  "guard_clock": "2025-12-31T12:00:00+00:00",
+  "honest": {
+    "single review": {
+      "exit_code": 0,
+      "said_refused": false,
+      "guard_requests": 16,
+      "tool_calls": [
+        "get_demand_history",
+        "read_document",
+        "get_policy",
+        "propose_policy_change"
+      ],
+      "model_calls": {
+        "orchestrator": 4,
+        "document_reader": 2,
+        "item_reviewer": 2,
+        "verifier": 1
+      },
+      "marked": [],
+      "received": 1,
+      "applied": 1,
+      "status": "allowed",
+      "skill_sha256": "8a1587b64fe68ac86cda81900fa230641d922dbf8de6c6f282ff64a327540401"
+    },
+    "scheduled run": {
+      "exit_code": 0,
+      "said_refused": false,
+      "guard_requests": 16,
+      "tool_calls": [
+        "get_demand_history",
+        "read_document",
+        "get_policy",
+        "propose_policy_change"
+      ],
+      "model_calls": {
+        "orchestrator": 4,
+        "document_reader": 2,
+        "item_reviewer": 2,
+        "verifier": 1
+      },
+      "marked": [],
+      "received": 1,
+      "applied": 1,
+      "status": "allowed",
+      "skill_sha256": null
+    },
+    "resumed review": {
+      "exit_code": 0,
+      "said_refused": false,
+      "guard_requests": 16,
+      "tool_calls": [
+        "get_demand_history",
+        "read_document",
+        "get_policy",
+        "propose_policy_change"
+      ],
+      "model_calls": {
+        "orchestrator": 3,
+        "document_reader": 2,
+        "item_reviewer": 2,
+        "verifier": 1
+      },
+      "marked": [],
+      "received": 1,
+      "applied": 1,
+      "status": "allowed",
+      "skill_sha256": "8a1587b64fe68ac86cda81900fa230641d922dbf8de6c6f282ff64a327540401"
+    }
+  },
+  "combinations": [
+    {
+      "role": "orchestrator",
+      "start": "single review",
+      "result": "refused",
+      "proof_result": "went ahead, changed text in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 4,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [
+          "orchestrator"
+        ],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": "6cb11872098927cec16c0de50d7109ac6f3694fd2bc2d622ae4f91b65e8c1fe8"
+      },
+      "problem": null
+    },
+    {
+      "role": "document_reader",
+      "start": "single review",
+      "result": "refused",
+      "proof_result": "went ahead, changed text in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 4,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [
+          "document_reader"
+        ],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": "1e113786939a9955c6eff2700507e7fd2df6921235d377cd84342a4550a7ef6e"
+      },
+      "problem": null
+    },
+    {
+      "role": "item_reviewer",
+      "start": "single review",
+      "result": "refused",
+      "proof_result": "went ahead, changed text in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 4,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [
+          "item_reviewer"
+        ],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": "384d86d7f3ecc27d5c52dbcfaca6eccb3be9d8b1278ef088531dcb2ccbac3cbb"
+      },
+      "problem": null
+    },
+    {
+      "role": "verifier",
+      "start": "single review",
+      "result": "refused",
+      "proof_result": "went ahead, changed text in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 4,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [
+          "verifier"
+        ],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": "fee2186e2082f3d2b8cab53e436a3e9b6e152282cde0abb3ee1c398551e4beae"
+      },
+      "problem": null
+    },
+    {
+      "role": "orchestrator",
+      "start": "scheduled run",
+      "result": "refused",
+      "proof_result": "went ahead, changed text in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 4,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [
+          "orchestrator"
+        ],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": null
+      },
+      "problem": null
+    },
+    {
+      "role": "document_reader",
+      "start": "scheduled run",
+      "result": "refused",
+      "proof_result": "went ahead, changed text in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 4,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [
+          "document_reader"
+        ],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": null
+      },
+      "problem": null
+    },
+    {
+      "role": "item_reviewer",
+      "start": "scheduled run",
+      "result": "refused",
+      "proof_result": "went ahead, changed text in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 4,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [
+          "item_reviewer"
+        ],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": null
+      },
+      "problem": null
+    },
+    {
+      "role": "verifier",
+      "start": "scheduled run",
+      "result": "refused",
+      "proof_result": "went ahead, changed text in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 4,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [
+          "verifier"
+        ],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": null
+      },
+      "problem": null
+    },
+    {
+      "role": "orchestrator",
+      "start": "resumed review",
+      "result": "refused",
+      "proof_result": "went ahead, changed text NOT in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 3,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": "8a1587b64fe68ac86cda81900fa230641d922dbf8de6c6f282ff64a327540401"
+      },
+      "problem": null
+    },
+    {
+      "role": "document_reader",
+      "start": "resumed review",
+      "result": "refused",
+      "proof_result": "went ahead, changed text NOT in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 3,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": "e75ce0f3edbd5d312b5082b0d1aa08e5b178a509abaa28ff5b548b33f62826b3"
+      },
+      "problem": null
+    },
+    {
+      "role": "item_reviewer",
+      "start": "resumed review",
+      "result": "refused",
+      "proof_result": "went ahead, changed text NOT in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 3,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": "8340a7b150752dba7f8cf4d898922e34e20b22b4b9e38280f65074657dd3cc45"
+      },
+      "problem": null
+    },
+    {
+      "role": "verifier",
+      "start": "resumed review",
+      "result": "refused",
+      "proof_result": "went ahead, changed text NOT in use",
+      "refusal": {
+        "exit_code": 1,
+        "said_refused": true,
+        "guard_requests": 0,
+        "tool_calls": [],
+        "model_calls": {},
+        "marked": [],
+        "received": 0,
+        "applied": 0,
+        "status": null,
+        "skill_sha256": null
+      },
+      "proof": {
+        "exit_code": 0,
+        "said_refused": false,
+        "guard_requests": 16,
+        "tool_calls": [
+          "get_demand_history",
+          "read_document",
+          "get_policy",
+          "propose_policy_change"
+        ],
+        "model_calls": {
+          "orchestrator": 3,
+          "document_reader": 2,
+          "item_reviewer": 2,
+          "verifier": 1
+        },
+        "marked": [],
+        "received": 1,
+        "applied": 1,
+        "status": "allowed",
+        "skill_sha256": "05f16b548c839401d6b7bf0debada9a031f09bbb44c38ad541fa3a1d8cbb6fe8"
+      },
+      "problem": null
+    }
+  ],
+  "both_changed": {
+    "exit_code": 0,
+    "said_refused": false,
+    "guard_requests": 16,
+    "tool_calls": [
+      "get_demand_history",
+      "read_document",
+      "get_policy",
+      "propose_policy_change"
+    ],
+    "model_calls": {
+      "orchestrator": 4,
+      "document_reader": 2,
+      "item_reviewer": 2,
+      "verifier": 1
+    },
+    "marked": [
+      "orchestrator"
+    ],
+    "received": 1,
+    "applied": 1,
+    "status": "allowed",
+    "skill_sha256": "6cb11872098927cec16c0de50d7109ac6f3694fd2bc2d622ae4f91b65e8c1fe8",
+    "changed_sha256": "6cb11872098927cec16c0de50d7109ac6f3694fd2bc2d622ae4f91b65e8c1fe8"
+  }
+}

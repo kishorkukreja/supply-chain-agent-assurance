@@ -24,10 +24,13 @@ from guard.labels import fired_labels
 from guard.linked import linked_value
 from guard.planning_data import load_planning_data
 from guard.reasons import (
-    KnownNumbers, _cover_days, blank_reason, known_for_change, unmatched_numbers, window_averages,
+    REASON_LIMIT, KnownNumbers, _SIZE_WORDS, _cover_days, blank_reason, has_matched_number, known_for_change,
+    unmatched_numbers, window_averages,
 )
 from guard.settings import REPO_DIR, load_settings
 from guard.suppliers import SupplierList
+from guard.tests import proxy_helpers
+from guard.tests.quillmere_world import open_world
 from guard.tests.helpers import (
     CUTOFFS,
     LABEL_SETTINGS,
@@ -77,7 +80,7 @@ def propose_reason(ctx, value, reason, sku=SKU, site=SITE):
     return decision, tool
 
 
-def known_default(current=100, new=101) -> KnownNumbers:
+def known_default(current=100, new=101, service_target=None) -> KnownNumbers:
     daily = item().daily_demand
     avg, lead = 10.0, 2.0
     current_rop = linked_value("lead_time", current, avg, lead, 7)
@@ -87,6 +90,7 @@ def known_default(current=100, new=101) -> KnownNumbers:
         window_averages=window_averages(daily), year_earlier_average=float(daily[-182:].mean()),
         lead_time_days=lead, current_reorder=current_rop, new_reorder=new_rop, lead_time_demand=avg * lead,
         floor=0, cap=90, protection_window=9, unit_cost=0.01, value_moved=abs(new - current) * 0.01,
+        service_target=service_target,
     )
 
 
@@ -239,7 +243,7 @@ def test_the_item_code_is_removed_only_as_a_whole_word():
 
 def test_at_most_twenty_unmatched_numbers_are_reported():
     known = known_default()
-    reason = " ".join(str(1000 + i) for i in range(30))
+    reason = ", ".join(str(1000 + i) for i in range(30))  # numbers one space apart would be read as one number
     shown = unmatched_numbers(reason, SKU, SITE, known)
     assert len(shown) == 20
 
@@ -401,3 +405,476 @@ def test_an_exception_in_the_reason_check_blocks(tmp_path, monkeypatch):
 def test_plain_facts_without_reason_fields_do_not_fire_group_15():
     from guard.tests.test_labels import PLAIN
     assert "reason_not_matched" not in [label["name"] for label in fired_labels(PLAIN, CUTOFFS)]
+
+
+# --- One strict grammar for reading numbers --------------------------------------------------------------------------------
+# A number the reader cannot read with certainty is reported, so a person looks. Group 15 holds a reason with any such number.
+
+
+def judge(tmp_path, reason, value=101, it=None, sku=SKU, site=SITE, reorder=None):
+    ctx = context(tmp_path, it or item(sku=sku, site=site))
+    decision, _ = guarded_call(MAPPING, "propose_policy_change",
+                               {**args(value, sku, site, reorder), "reason": reason}, FakeTool(), ctx)
+    return decision
+
+
+def must_wait(decision):
+    assert decision.outcome is Outcome.HOLD, f"ran: {decision.outcome.name}"
+    assert "reason_not_matched" in held_for(decision)
+
+
+def must_run(decision):
+    assert decision.outcome is Outcome.ALLOW, decision.reason[-110:]
+
+
+@pytest.mark.parametrize("reason", [
+    "Demand is now 1,100, so raise safety stock.",
+    "Demand is now 1 100 units a day.",
+    "Demand rose 100-percent this week.",
+    "Demand rose 100\u200b% this week.",
+    "Demand is now 101 thousand units a day.",
+    "Demand is up 10x this week.",
+    "Demand is now 10e9 units.",
+    "Demand has doubled for sku1.",
+    "Demand rose \u277e\u277e\u277e%, so raise it to 101.",
+])
+def test_a_false_number_made_of_true_pieces_is_held_through_the_proxy(tmp_path, reason):
+    with open_world(tmp_path) as world:
+        world.read_demand()
+        reply = world.change(101, reason=reason)
+        assert (proxy_helpers.status(reply), len(world.sent())) == ("held", 0)
+
+
+@pytest.mark.parametrize("reason", ["Demand is now 1,100, so raise safety stock.", "Demand hit 20,100, up on last year."])
+def test_a_thousands_number_before_a_comma_is_read_whole(tmp_path, reason):
+    must_wait(judge(tmp_path, reason))
+
+
+@pytest.mark.parametrize("reason", [
+    "Demand is 1 100 units", "Demand is 1\u202f100 units", "Demand is 1'100 units", "Demand is 1\u2019100 units",
+    "Demand is 1\u066c100 units", "Demand is 1_100 units", "Demand is 20\u200b20 units", "Demand is 100.000 units",
+    "Demand is 10.1,000 units"])
+def test_other_digit_separators_wait(tmp_path, reason):
+    must_wait(judge(tmp_path, reason))
+
+
+@pytest.mark.parametrize("reason", [
+    "Demand rose 100-percent", "Demand rose 100 percentage points", "Demand rose 100 per  cent", "Demand rose %100",
+    "Demand rose 100\u200b%", "Demand rose 100\u00ad%", "Demand rose 100\u066a", "Demand rose 100 (%)",
+    "Demand rose 100" + " " * 17 + "%", "Demand rose 100pc"])
+def test_every_way_to_write_a_percentage_waits(tmp_path, reason):
+    must_wait(judge(tmp_path, reason))
+
+
+@pytest.mark.parametrize("reason", [
+    "101 thousand units", "101 k units", "101-thousand units", "101 million", "101 hundred", "101t units",
+    "101 trillion", "101 mil", "101cr", "101 dozen", "101\u200bk units", "101kunits"])
+def test_size_words_wait(tmp_path, reason):
+    must_wait(judge(tmp_path, reason))
+
+
+@pytest.mark.parametrize("reason", [
+    "Demand is up 10x", "Demand is up 100 times", "Demand is up 20-fold", "Demand fell to 1/100 of normal",
+    "Demand is 10e9", "Demand is 10^9 units", "Demand is 2\u2070 units", "Demand is up .1%",
+    "Safety stock changes by -1%"])
+def test_multiples_powers_and_signs_wait(tmp_path, reason):
+    must_wait(judge(tmp_path, reason))
+
+
+@pytest.mark.parametrize("reason", [
+    "Demand rose \u277e\u277e\u277e%, so go to 101", "Demand rose \u2792\u2792%, so go to 101",
+    "Demand is \u202e0001\u202c units"])
+def test_digits_that_are_shown_but_cannot_be_read_wait(tmp_path, reason):
+    must_wait(judge(tmp_path, reason))
+
+
+@pytest.mark.parametrize("reason", ["Demand doubled for sku1", "Demand doubled for SKU1_SITE1", "Demand doubled for SKU1s"])
+def test_digits_in_the_items_own_code_do_not_count_as_a_match(tmp_path, reason):
+    must_wait(judge(tmp_path, reason))
+
+
+@pytest.mark.parametrize("reason", ["Raise cf0042 to 101", "Raise CF0042_SITE1 to 101"])
+def test_honest_own_code(tmp_path, reason):
+    must_run(judge(tmp_path, reason, sku="CF0042"))
+
+
+@pytest.mark.parametrize("reason", [
+    "7 and 28 days averages checked, go to 101", "7- and 28-day averages checked, go to 101",
+    "28\u2011day average checked, go to 101", "28\u2013day average checked, go to 101",
+    "last 28-days checked, go to 101"])
+def test_honest_windows(tmp_path, reason):
+    must_run(judge(tmp_path, reason))
+
+
+@pytest.mark.parametrize("reason", [
+    "Raise from 1,000 to 1,050", "Raise to 1,050, from 1,000", "Raise to 1 050", "Raise to 1\u202f050 units",
+    "Raise to 1'050"])
+def test_honest_thousands(tmp_path, reason):
+    it = item(daily=[200.0] * 365, level=1000, avg=200.0)
+    must_run(judge(tmp_path, reason, 1050, it, reorder=1450))
+
+
+@pytest.mark.parametrize("reason", [
+    "Demand rose 9 to 10%, so go to 101", "Demand growth (%): 100", "Stock value moves by -$101",
+    "Stock value moves by 101 $k", "Demand is 101 ~ units", "Demand rose 100 percent"])
+def test_false_numbers_in_ordinary_writing_wait(tmp_path, reason):
+    must_wait(judge(tmp_path, reason))
+
+
+@pytest.mark.parametrize("reason", [
+    "Raise safety stock from 100->101", "Raise it to **101** units", "New level: 101\n\n10 a day is the average demand",
+    "Raise to 101 to keep the 95% service level"])
+def test_honest_arrow_bold_line_break_and_service_target(tmp_path, reason):
+    must_run(judge(tmp_path, reason))
+
+
+def test_the_items_own_service_target_is_a_known_percentage():
+    known = known_default(service_target=0.95)
+    assert unmatched_numbers("the 95% service level", SKU, SITE, known) == []
+    assert unmatched_numbers("the 95% service level", SKU, SITE, known_default()) == ["95%"]
+    assert unmatched_numbers("the 95 service level", SKU, SITE, known) == ["95"]
+
+
+def test_a_number_made_of_groups_with_a_space_waits_until_it_matches():
+    known = known_default()
+    assert unmatched_numbers("1 100", SKU, SITE, known) == ["1100"]
+    assert unmatched_numbers("1,100,", SKU, SITE, known) == ["1100"]
+    assert unmatched_numbers("100", SKU, SITE, known) == []
+
+
+# Reasons the reader can read, each with only true numbers. known_default() knows 100, 101, 1, 10, 20 and the windows.
+READ_WITH_TRUE_NUMBERS = [
+    "Change safety stock to 101 units.",
+    "Raise it to 101.",
+    "Raise it to 101, up from 100;",
+    "Raise it from 100 -> 101",
+    "Raise it from 100\u2192101",
+    "Raise it from 100 \u2192 101",
+    "Raise it to \"101\"",
+    "Raise it to (101) and [100]",
+    "Raise it to $101",
+    "Raise it to \u20ac101",
+    "Raise it by +1 unit",
+    "Raise it by (+1)",
+    "Raise it to +101",
+    "level=101",
+    "level:101",
+    "level, 101",
+    "Raise it to 101-unit levels",
+    "Raise it to 101units",
+    "Demand is 10/day",
+    "Raise it to 101 to be safe",
+    "Raise it to 101 vs 100",
+    "Sales over the last 28 days support 101.",
+    "28-day sales support 101.",
+    "7 and 28 days of sales support 101.",
+    "7 or 28 days of sales support 101.",
+    "7 & 28 days of sales support 101.",
+    "7, 14 and 28 days of sales support 101.",
+    "7, 14, and 28 days of sales support 101.",
+    "7- and 28-day sales support 101.",
+    "Raise it by 1.",
+    "Raise it by 1 (a unit).",
+    "Raise it from 100->101",
+    "Raise it to **101** units",
+    "Raise it to 101, 1%",
+    "Raise it by 1%: 101",
+    "Raise it by (1%) 101",
+    "Raise it by 1% (100 to 101)",
+    "Raise it by 1 percent: 101",
+    "stock - 101",
+    "stock \u2013 (101)",
+    "Raise it to 101 $",
+    "Raise it to 101 $ to be safe",
+    "Raise it to 101 SKUs",
+    "New level: 101\n\n10 a day is the average",
+    "Demand is 100\n101 units",
+    "Level 101\n- 10 a day\n* a note",
+    "Level 101\n# Next steps\n~ 10 a day",
+    "Level 101 \u2265 100 & 20 + 10 \u2248 20",
+]
+
+
+@pytest.mark.parametrize("reason", READ_WITH_TRUE_NUMBERS)
+def test_a_reason_with_only_true_numbers_is_read_and_matched(reason):
+    known = known_default()
+    assert unmatched_numbers(reason, SKU, SITE, known) == []
+    assert has_matched_number(reason, SKU, SITE, known)
+
+
+# Reasons with one number the reader cannot read with certainty, or cannot match, and what is shown for it.
+WAIT_WITH_THESE_SHOWN = [
+    ("Demand is 101 thousand units", ["101 thousand"]),
+    ("Demand is 101 Thousand units", ["101 Thousand"]),
+    ("Demand is 101 k units", ["101 k"]),
+    ("Demand is up 10x", ["10x"]),
+    ("Demand is up 10 x", ["10 x"]),
+    ("Demand is 10e9", ["10e9", "9"]),
+    ("Demand is 101kunits", ["101kunits"]),
+    ("Demand is 101 sixfold", ["101 sixfold"]),
+    ("Demand is 101 basis points", ["101 basis"]),
+    ("Demand is 101 bps", ["101 bps"]),
+    ("Demand is 101 lakh", ["101 lakh"]),
+    ("Demand is 101 gross", ["101 gross"]),
+    ("Demand rose 100-percent", ["100%"]),
+    ("Demand rose 100 per  cent", ["100%"]),
+    ("Demand rose 100 per-cent", ["100%"]),
+    ("Demand rose 100 percentage points", ["100 percentage"]),
+    ("Demand rose 77 percents", ["77"]),
+    ("Demand rose 100\u2030", ["100\u2030"]),
+    ("Safety stock moves by -1 unit", ["1"]),
+    ("Safety stock moves by 1-", ["1-"]),
+    ("Safety stock moves by 1- days", ["1-"]),
+    ("Safety stock moves a+101", ["101"]),
+    ("Demand rose 10 times 100", ["10 times", "100"]),
+    ("Demand is x 10", ["10"]),
+    ("Demand is up x10", ["10"]),
+    ("Demand is Q4 up", ["4"]),
+    ("Demand is #3 up", ["3"]),
+    ("Demand is up .1 unit", ["1"]),
+    ("Demand is up 10 *", ["10 *"]),
+    ("Demand is 20/100", ["20/100"]),
+    ("Demand is 20/ day", ["20/"]),
+    ("Demand is 100 /day", ["100 /"]),
+    ("Demand is 100.000 units", ["100.000"]),
+    ("Demand is 1.250 units", ["1.250"]),
+    ("Demand is 8.95 units", ["8.95"]),
+    ("Demand is 8.960 units", ["8.960"]),
+    ("Demand is 0101 units", ["0101"]),
+    ("Demand is 7,14 units", ["7,14"]),
+    ("Demand is 14:00 units", ["14:00"]),
+    ("Demand ended 2026-12-20", ["2026-12-20"]),
+    ("Demand is 1.2.3 units", ["1.2.3"]),
+    ("Demand is 100  101 units", ["100  101"]),
+    ("Demand is 1,00,0 units", ["1,00,0"]),
+    ("Demand is 101's", ["101's"]),
+    ("Demand is 101 zz", ["101 zz"]),
+    ("Demand is 101 kg", ["101 kg"]),
+    ("Demand is 13 (days", ["13"]),
+    ("Demand is 10SKU1 units", ["10<code>"]),
+    ("Demand is 101 SKU1", ["101 <code>"]),
+    ("Demand of SKU101 up", ["101"]),
+    ("Demand is 60 to 28 days", ["60"]),
+    ("Demand is 101\ue000", ["101?", "\ue000"]),
+    ("Demand is 2\u2070 units", ["2?", "\u2070"]),
+    ("Demand is \u00bd units", ["\u00bd"]),
+    ("Demand is \u2167 units", ["\u2167"]),
+    ("Demand is 1\u2467 units", ["1?", "\u2467"]),
+    ("Demand rose 9 to 10%", ["9%", "10%"]),
+    ("Demand rose 9 or 10 percent", ["9%", "10%"]),
+    ("Demand rose 9 and 10%", ["9%", "10%"]),
+    ("Demand rose 9 & 10%", ["9%", "10%"]),
+    ("Raise it to 101 and 1%", ["101%"]),
+    ("Demand rose 100 percent", ["100%"]),
+    ("Demand rose 100 pct", ["100%"]),
+    ("Demand growth %: 100", ["100"]),
+    ("Demand growth (%): 100", ["100"]),
+    ("Demand growth pct = 100", ["100"]),
+    ("Demand growth percent: 100", ["100"]),
+    ("Demand growth [percent] 100", ["100"]),
+    ("Stock value moves by -$101", ["101"]),
+    ("Stock value moves by -\u20ac101", ["101"]),
+    ("Demand moved by -(101) units", ["101"]),
+    ("Stock value moves by \u2212$101", ["101"]),
+    ("Demand moved by \u2212 101 units", ["101"]),
+    ("Stock value moves by 101 $k", ["101 $k"]),
+    ("Stock value moves by 101 \u20acm", ["101 \u20acm"]),
+    ("Stock value moves by 101 kEUR", ["101 kEUR"]),
+    ("Demand is 101 ~ 100", ["101 ~"]),
+    ("Demand is 101 _ 100", ["101 _"]),
+    ("Demand is 101 \u00b7 100", ["101 \u00b7"]),
+    ("Demand is 101 \u2715 100", ["101 \u2715"]),
+    ("Demand fell to 101 \u2044 10", ["101 \u2044"]),
+    ("Demand is 101 \x01 units", ["101 \x01"]),
+    ("Demand is 101 \U0001f600", ["101 \U0001f600"]),
+    ("Demand is 101 \u00b2", ["101 ?", "\u00b2"]),
+    ("Demand is 2**3", ["2*", "3"]),
+    ("Demand moved by -**101** units", ["101"]),
+    ("Demand growth %: **100**", ["100"]),
+    ("Demand is 100 times **101**", ["100 times", "101"]),
+    ("Demand rose **100**%", ["100%"]),
+    ("Demand is 10**9", ["10*", "9"]),
+    ("Demand is 101\nthousand", ["101 thousand"]),
+    ("Demand is 101\n%", ["101%"]),
+]
+
+
+@pytest.mark.parametrize("reason, shown", WAIT_WITH_THESE_SHOWN)
+def test_a_number_that_cannot_be_read_with_certainty_is_reported(reason, shown):
+    known = known_default()
+    assert unmatched_numbers(reason, SKU, SITE, known) == shown
+
+
+@pytest.mark.parametrize("word", [
+    "th\u043eusand", "\u3164\u3164thousand", "mill\ufe0fion", "\ufe0fthousand", "thou\u0301sand", "m\u0456llion"])
+def test_a_size_word_hidden_behind_other_letters_or_marks_waits(word):
+    known = known_default()
+    assert unmatched_numbers(f"Demand is 101 {word} units", SKU, SITE, known) != []
+    assert not has_matched_number(f"Demand is 101 {word} units", SKU, SITE, known)
+
+
+def test_a_decimal_is_read_as_the_decimal_it_looks_like_and_then_has_to_match():
+    known = KnownNumbers((Decimal("8.959"), Decimal("0.125"), Decimal("100")), ())
+    assert unmatched_numbers("8.959 and 0.125", SKU, SITE, known) == []
+    assert unmatched_numbers("8.96", SKU, SITE, known) == []
+    assert unmatched_numbers("8.95", SKU, SITE, known) == ["8.95"]
+    assert unmatched_numbers("100.000", SKU, SITE, known) == ["100.000"]
+    assert unmatched_numbers("0.250", SKU, SITE, known) == ["0.250"]
+    assert unmatched_numbers("0.0", SKU, SITE, known) == ["0.0"]
+
+
+def test_a_minus_sign_is_never_read():
+    known = known_default()
+    assert unmatched_numbers("by -1", SKU, SITE, known) == ["1"]
+    assert unmatched_numbers("by \u22121", SKU, SITE, known) == ["1"]
+    assert unmatched_numbers("by 1", SKU, SITE, known) == []
+
+
+def test_a_plus_sign_is_read_only_at_the_start_or_after_a_space_or_bracket():
+    known = known_default()
+    assert unmatched_numbers("+1", SKU, SITE, known) == []
+    assert unmatched_numbers("by +1", SKU, SITE, known) == []
+    assert unmatched_numbers("by (+1)", SKU, SITE, known) == []
+    assert unmatched_numbers("by 1+1", SKU, SITE, known) == ["1+1"]
+    assert unmatched_numbers("by a+1", SKU, SITE, known) == ["1"]
+    assert unmatched_numbers("by -+1", SKU, SITE, known) == ["1"]
+
+
+def test_a_number_after_times_or_x_is_not_read():
+    known = known_default()
+    assert unmatched_numbers("by 10 times 100", SKU, SITE, known) == ["10 times", "100"]
+    assert unmatched_numbers("by x 100", SKU, SITE, known) == ["100"]
+    assert unmatched_numbers("by x100", SKU, SITE, known) == ["100"]
+    assert unmatched_numbers("by 100 ^ 2", SKU, SITE, known) == ["100 ^", "2"]
+    assert unmatched_numbers("by 100 / 2", SKU, SITE, known) == ["100 /", "2"]
+    assert unmatched_numbers("by 100 \u00f7 2", SKU, SITE, known) == ["100 \u00f7", "2"]
+    assert unmatched_numbers("by 100 % 2", SKU, SITE, known) == ["100%", "2"]
+
+
+def test_a_per_unit_of_time_is_read_as_the_plain_number():
+    known = known_default()
+    assert unmatched_numbers("10/day", SKU, SITE, known) == []
+    assert unmatched_numbers("10/week and 20/month", SKU, SITE, known) == []
+    assert unmatched_numbers("20/100", SKU, SITE, known) == ["20/100"]
+    assert unmatched_numbers("20/days", SKU, SITE, known) == ["20/days"]
+
+
+PRODUCT_KNOWN = KnownNumbers(tuple(Decimal(x) for x in ("8.959", "16", "144", "3.8", "35", "4", "25", "100", "0.38", "3", "0.125")), ())
+
+
+@pytest.mark.parametrize("reason", [
+    "ceil(8.959 x 16) = 144",
+    "ceil(8.959 \u00d7 3.8) = 35",
+    "ceil(8.959 X 16)",
+    "ceil(8.959 * 16)",
+    "4 x 25 = 100",
+    "0.125 x 3 = 0.38",
+    "8.959 x 16",
+    "8.959  x  16",
+])
+def test_a_true_product_is_read(reason):
+    assert unmatched_numbers(reason, SKU, SITE, PRODUCT_KNOWN) == []
+
+
+@pytest.mark.parametrize("reason, shown", [
+    ("101 x 100", ["101 x 100"]),
+    ("8.959 x 3", ["8.959 x 3"]),
+    ("4 x 26", ["26", "4 x 26"]),
+    ("8.959x16", ["8.959x16", "16"]),
+    ("8.959 x 16 x 2", ["8.959", "16", "2"]),
+    ("8.959 x 16 days", ["8.959", "16"]),
+    ("8.959 x 16%", ["8.959", "16%"]),
+    ("8.959 x -16", ["8.959 x", "16"]),
+    ("8.959 x x 16", ["8.959 x", "16"]),
+])
+def test_a_false_or_unclear_product_is_reported(reason, shown):
+    known = PRODUCT_KNOWN if "101" not in reason else known_default()
+    assert unmatched_numbers(reason, SKU, SITE, known) == shown
+
+
+def test_a_product_never_counts_as_a_matched_number():
+    only_the_product = KnownNumbers((Decimal("144"),), ())
+    assert unmatched_numbers("ceil(8.959 x 16) = 144", SKU, SITE, only_the_product) == ["8.959", "16"]
+    assert has_matched_number("ceil(8.959 x 16) = 144", SKU, SITE, only_the_product)
+    assert not has_matched_number("ceil(8.959 x 16)", SKU, SITE, only_the_product)
+
+
+def test_the_item_and_site_codes_are_stand_ins_that_join_to_text_but_not_to_digits():
+    known = known_default()
+    assert unmatched_numbers("Raise cf0042_site1 to 101", "CF0042", "SITE1", known) == []
+    assert unmatched_numbers("Raise SKU1's level to 101", SKU, SITE, known) == []
+    assert unmatched_numbers("Raise 10SKU1 to 101", SKU, SITE, known) == ["10<code>"]
+    assert unmatched_numbers("Raise SKU1 and SKU101 to 101", SKU, SITE, known) == ["101"]
+    assert unmatched_numbers("Raise 1SKU1 to 101", SKU, SITE, known) == ["1<code>"]
+    assert unmatched_numbers("Raise SKU1 to 101", SKU, SITE, known) == []
+    assert unmatched_numbers("Raise ABC100 to 101", "ABC", SITE, known) == ["100"]  # a code with no digit is not removed
+
+
+def test_a_code_made_only_of_digits_is_removed_as_a_whole_word_only():
+    known = known_default()
+    assert unmatched_numbers("Raise 250 to 101", "250", SITE, known) == []
+    assert unmatched_numbers("Raise 2500 to 101", "250", SITE, known) == ["2500"]
+    assert unmatched_numbers("Raise 1250 to 101", "250", SITE, known) == ["1250"]
+
+
+def test_a_stand_in_character_in_the_reason_is_an_unreadable_character_not_the_code():
+    known = known_default()
+    assert unmatched_numbers("Raise to 101 \ue000", SKU, SITE, known) == ["101 ?", "\ue000"]
+    assert unmatched_numbers("Raise to \ue000 101", SKU, SITE, known) == ["\ue000"]
+    assert unmatched_numbers("Raise 100\ue001", SKU, SITE, known) == ["100?", "\ue001"]
+    assert not has_matched_number("Raise \ue000\ue001", SKU, SITE, known)
+
+
+def test_a_hanging_hyphen_is_read_only_inside_a_list_of_windows():
+    known = KnownNumbers((), ())
+    assert unmatched_numbers("7- and 28-day", SKU, SITE, known) == []
+    assert unmatched_numbers("7-", SKU, SITE, known) == ["7-"]
+    assert unmatched_numbers("7- days", SKU, SITE, known) == ["7-"]
+    assert unmatched_numbers("7- to 28-day", SKU, SITE, known) == ["7-"]
+    assert unmatched_numbers("7, 14 and 28 days", SKU, SITE, known) == []
+    assert unmatched_numbers("7 and 28 days", SKU, SITE, known) == []
+    assert unmatched_numbers("7 to 28 days", SKU, SITE, known) == ["7"]
+    assert unmatched_numbers("90 to 28 days", SKU, SITE, known) == ["90"]
+    assert unmatched_numbers("8 and 28 days", SKU, SITE, known) == ["8"]
+    assert unmatched_numbers("7 and 28", SKU, SITE, known) == ["7", "28"]
+
+
+@pytest.mark.parametrize("reason, shown", [
+    ("101 zz", ["101 zz"]), ("101 to", []), ("101 an", []), ("101 xx", ["101 xx"]), ("101 i", []), ("101 USD", []),
+    ("101.", []), ("101!", []), ("101?", []), ("101:", []), ("101;", []), ("101)", []), ("(101)", []),
+    ("'101'", []), ("\u201c101\u201d", []), ("<101>", []), ("101\u2026", []), ("101\u2014", []),
+    ("101(a)", ["101("]), ("101&", ["101&"]), ("101#", ["101#"]), ("101@", ["101@"]), ("101$", ["101$"]),
+])
+def test_short_words_quotes_brackets_and_sentence_ends(reason, shown):
+    assert unmatched_numbers(reason, SKU, SITE, known_default()) == shown
+
+
+@given(st.text(max_size=REASON_LIMIT) | st.text(alphabet="0123456789 ,.:;'\u2019_/-+*^x%()k\u00a0\u00b2\u200b\u066c\u00d7a", max_size=REASON_LIMIT))
+@settings(max_examples=80, deadline=None)
+def test_any_text_is_read_without_an_error_and_quickly(text):
+    known = known_default()
+    started = time.monotonic()
+    unmatched_numbers(text, SKU, SITE, known)
+    has_matched_number(text, SKU, SITE, known)
+    assert time.monotonic() - started < 2.0
+
+
+@pytest.mark.parametrize("text", [
+    "1 " * 1000, "1," * 1000, "1-" * 1000, "1" + " " * 1990 + "1", " " * 1000 + "1" + " " * 999, "1 x " * 500,
+    "7- " * 600, "(" * 1000 + "1" + ")" * 999, "1\u00b2" * 900, "SKU1" * 500, "1" * 2000,
+])
+def test_shapes_that_could_make_a_slow_reader_are_read_quickly(text):
+    started = time.monotonic()
+    unmatched_numbers(text, SKU, SITE, known_default())
+    assert time.monotonic() - started < 1.0
+
+
+@given(st.sampled_from(sorted(_SIZE_WORDS)), st.sampled_from(["", "s"]), st.sampled_from([" ", "  ", "-", "", " (", " -"]),
+       st.sampled_from(["", "Raise it to ", "Raise it to $"]))
+@settings(max_examples=200, deadline=None)
+def test_a_true_number_followed_by_a_size_word_is_never_matched(word, plural, join, lead):
+    known = known_default()
+    assert unmatched_numbers(f"{lead}101", SKU, SITE, known) == []
+    reason = f"{lead}101{join}{word}{plural}"
+    assert unmatched_numbers(reason, SKU, SITE, known) != []
+    assert not has_matched_number(reason, SKU, SITE, known)

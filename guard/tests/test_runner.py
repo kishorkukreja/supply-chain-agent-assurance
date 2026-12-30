@@ -23,10 +23,11 @@ from guard.proxy import create_stores, open_context
 from guard.runner import Runner
 from guard.settings import REPO_DIR, load_settings
 from guard.tests import helpers
-from guard.tests.message_helpers import PLANNER, Desk, message, message_mapping
+from guard.tests.message_helpers import LISTED, PINNED_TOOLS, PLANNER, Desk, message, message_mapping
 from guard.tests.proxy_helpers import (
     AGENT_ENV, CountingTools, ProxyProcess, agents_file, env, load_test_mapping, mapping_file, settings_file,
 )
+from guard.tests.review_scope import open_real_reviews
 
 
 def a_item(level=10):
@@ -200,6 +201,7 @@ def approved_changes(tmp_path, skus):
     agents = agents_file(tmp_path, [{"token_env": AGENT_ENV, "mapping": str(mapping), "team": "made-up-team"}])
     settings = load_settings(client)
     create_stores(settings)
+    open_real_reviews(settings, ["made-up-team"], [(sku, "SITE1") for sku in skus])  # the proxy processes read it
     ctx = open_context(settings, data)
     writer = load_test_mapping(mapping)
     hold_ids = []
@@ -328,11 +330,11 @@ def test_an_exception_in_one_hold_does_not_stop_the_next_and_is_retried_with_del
     real = runner_mod.run_approved
     h1_attempts = []
 
-    def flaky(mapping, hold_id, tool, args, tool_fn, context, trace_id=None):
+    def flaky(mapping, hold_id, tool, args, tool_fn, context, trace_id=None, **checks):
         if hold_id == h1:
             h1_attempts.append(time.monotonic())
             raise RuntimeError("boom in the first hold")
-        return real(mapping, hold_id, tool, args, tool_fn, context, trace_id)
+        return real(mapping, hold_id, tool, args, tool_fn, context, trace_id, **checks)
 
     monkeypatch.setattr(runner_mod, "run_approved", flaky)
     upstream = FakeUpstream()
@@ -386,7 +388,8 @@ def test_a_supplier_message_hold_and_a_safety_stock_hold_both_run(tmp_path):
     approve_hold(ctx, ss_id)
     approve_hold(ctx, msg_id)
     upstream = FakeUpstream()
-    with running(ctx, upstream, mappings=(helpers.MAPPING, message_mapping(tmp_path))):
+    upstream.extra_tools.append(LISTED)
+    with running(ctx, upstream, mappings=(helpers.MAPPING, message_mapping(tmp_path, PINNED_TOOLS))):
         wait_until(lambda: status(ctx, ss_id) == "done" and status(ctx, msg_id) == "done", timeout=10)
     by_name = {name: args for name, args in upstream.calls}
     assert by_name["propose_policy_change"] == helpers.args(21)

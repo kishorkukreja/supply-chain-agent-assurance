@@ -83,11 +83,11 @@ def test_an_extra_field_in_a_row_is_dropped_too(tmp_path):
         return {**reply, "history": [{**row, "comment": INSTRUCTION} for row in reply["history"]]}
 
     with open_world(tmp_path, server_tools=server_returns("get_demand_history", add)) as world:
-        reply = world.read_demand(days=3)
+        reply = world.read_demand(days=28)
         assert not reply.is_error and "QZX" not in reply.model_dump_json()
         assert [set(row) for row in reply.structured_content["history"]] == [{"date", "qty", "promo_flag",
-                                                                               "event_flag"}] * 3
-        assert world.lines()[-1]["reason"].endswith("reply: 3")
+                                                                               "event_flag"}] * 28
+        assert world.lines()[-1]["reason"].endswith("reply: 28")
 
 
 @pytest.mark.parametrize("method, tool", [("get_policy", "get_policy"),

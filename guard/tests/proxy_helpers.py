@@ -10,6 +10,7 @@ import subprocess
 import sys
 import threading
 import time
+from dataclasses import replace
 from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
@@ -77,6 +78,11 @@ class ThreadApp:
         self.sock.close()
 
 
+def _no_param_schema(tool_name: str) -> None:
+    # Same as the guard: the library must not run the list handler before a call, so only real list requests count.
+    return None
+
+
 class CountingTools:
     """An MCP tool server with no names or behaviour from the reference agent."""
 
@@ -87,7 +93,8 @@ class CountingTools:
         self.levels: dict[tuple, dict] = {}  # what the last set_buffer of each item and site wrote
         self.lock = threading.Lock()
         self.app_server: ThreadApp | None = None
-        server = Server("counting-tools", on_list_tools=self._list, on_call_tool=self._call)
+        server = Server("counting-tools", get_tool_input_schema=_no_param_schema,
+                        on_list_tools=self._list, on_call_tool=self._call)
         self.app = server.streamable_http_app(stateless_http=True)
 
     def start(self) -> "CountingTools":
@@ -125,6 +132,11 @@ class CountingTools:
                                                        "reorder_point": {"type": "number"}, "reason": {"type": "string"}},
                               "required": ["sku", "site", "safety_stock", "reorder_point", "reason"]},
                 annotations=types.ToolAnnotations(read_only_hint=True, destructive_hint=False), title="upstream title",
+            ),
+            types.Tool(
+                name="level_read", description="Read one made-up level.",
+                input_schema={**common, "properties": {"sku": {"type": "string"}, "site": {"type": "string"}},
+                              "required": ["sku", "site"]},
             ),
             types.Tool(name="hidden_lookup", description="A tool absent from the agent mapping.",
                        input_schema={**common, "properties": {}, "required": []}),
@@ -185,9 +197,9 @@ def mapping_file(tmp_path: Path, name: str = "made-up-writer", change: bool = Tr
             "read_back": {"tool": "level_read", "args": {"sku": "$sku", "site": "$site"},
                           "expect": {"safety_stock": "$safety_stock", "reorder_point": "$reorder_point"}},
         }
-        # The guard's read back. The server does not list it, so no agent is shown it and its pin matches nothing.
+        # The guard's read back. The server lists it, so an agent with this mapping is shown it too.
         tools["level_read"] = {
-            "action": "ReadData", "pin": "0" * 64,
+            "action": "ReadData",
             "params": {"dataset": "items", "filters": {"sku": "$sku", "site_id": "$site"}},
             "returns": {"sku": "sku", "site": "site", "safety_stock": "whole", "reorder_point": "whole"},
         }
@@ -201,6 +213,16 @@ def mapping_file(tmp_path: Path, name: str = "made-up-writer", change: bool = Tr
 
 def load_test_mapping(path: Path):
     return load_mapping(path, load_actions())
+
+
+def pinned(mapping, listed: list[types.Tool]):
+    """The mapping with each listed tool's pin set from that tool, as a reviewer would. Other tools keep theirs."""
+    by_name = {tool.name: tool for tool in listed}
+    return replace(mapping, tools={
+        name: replace(mapped, pin=tool_pin(name, by_name[name].description, by_name[name].input_schema))
+        if name in by_name else mapped
+        for name, mapped in mapping.tools.items()
+    })
 
 
 def agents_file(tmp_path: Path, entries: list[dict], filename: str = "agents.yaml") -> Path:
@@ -286,6 +308,7 @@ def settings_file(tmp_path: Path) -> Path:
         "label_cutoffs": dict(helpers.LABEL_SETTINGS["label_cutoffs"]),
         "demand_read": "not_required", "read_filters": dict(helpers.LABEL_SETTINGS["read_filters"]),
         "min_days_between_changes": 7, "max_waiting_holds": 20,
+        "max_outside_review_holds": 20,  # as many as all the places (helpers.LABEL_SETTINGS says why)
         "tracing": "not_sent", "documents": "none", "memory": "none",
     }
     path = tmp_path / "client.yaml"
@@ -302,14 +325,28 @@ def process_files(tmp_path: Path, *, entries: list[dict] | None = None) -> tuple
     return data, client, agents
 
 
-def make_stores(client: Path) -> None:
+def make_stores(client: Path, agents: Path | None = None, data: Path | None = None) -> None:
+    """The change record, hold queue, reviews table and audit log.
+
+    With `agents` and `data` (a proxy that runs as a process, which the review stand-in does not reach) every team in
+    the agents file also gets one real open review of every item in the data (guard/tests/review_scope.py).
+    """
+    import pandas as pd
+
     from guard.settings import load_settings
     from guard.audit import AuditLog
+    from guard.reviews import add_table
+    from guard.tests.review_scope import open_real_reviews
 
     settings = load_settings(client)
     ChangeRecord.create(settings.record_path)
     HoldQueue.create(settings.record_path)
+    add_table(settings.record_path)
     AuditLog.create(settings.audit_path, clock_offset_days=settings.clock_offset_days)
+    if agents is not None and data is not None:
+        teams = sorted({spec["team"] for spec in yaml.safe_load(Path(agents).read_text())["agents"]})
+        policy = pd.read_csv(Path(data) / "policy_cover.csv")
+        open_real_reviews(settings, teams, list(zip(policy["sku_id"], policy["site_id"])))
 
 
 def env(tokens: dict[str, str] | None = None, key: str | None = KEY) -> dict[str, str]:
@@ -370,7 +407,7 @@ class ProxyProcess:
 def start_proxy(tmp_path: Path, upstream: str, *, client: Path | None = None, agents: Path | None = None,
                 data: Path | None = None, environment: dict[str, str] | None = None) -> tuple[ProxyProcess, str]:
     data, default_client, default_agents = process_files(tmp_path) if data is None else (data, client, agents)
-    make_stores(default_client)
+    make_stores(default_client, default_agents, data)
     proc = subprocess.Popen(
         [sys.executable, "-m", "guard.proxy", "--client", str(default_client), "--agents", str(default_agents),
          "--data", str(data), "--upstream", upstream, "--port", "0"],

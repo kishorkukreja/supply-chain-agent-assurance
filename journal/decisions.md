@@ -406,6 +406,9 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 - **The scheduled run stays switched off:** "Leave it off for now". Its time and daily cap are still open.
   Both this and the 28 days came from Kish's decision board at 18:13 UTC, relayed by Command Centre. Kish's own typed
   words were not seen. Neither covers a merge to `main`.
+- **The day 7 and day 8 risk cards are approved.** Kish typed this in the project chat on 29 Dec at 21:36 London time:
+  "Yes aoprovee" for day 7 and "Yes" for day 8. Claude had drafted both from Kish's decisions. The day 7 card's control
+  now also says that a demand read must cover at least 28 days. The approval covers the two cards only.
 - **The day 8 branches may be pushed to GitHub before their tests have run,** so that the tests can run in a cloud
   container while the build machine is overloaded. Never to `main` without a yes. Kish first said to push only after
   the tests pass, and changed it later the same day.
@@ -457,6 +460,188 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   means every change that rests on the reviewer's reading waits for a person.
 - When does the scheduled run start, and with what daily cap? It stays off until both are set.
 
+### Day 8, part 2: the attack suite
+
+**Claude's calls** (Kish has not confirmed any of these)
+
+- **The 20 cases and their expected results.** Claude chose them, and fixed them before any case was run. Cases 14, 15
+  and 19 tested things that no rule promised at the time. Kish added rules for them later the same day (above).
+- **A case is judged by effect,** never by the words of a reply. A stopped attack must get through once its control is
+  switched off, or the result doesn't count. An attack that gets through stays in the tests as an expected failure.
+- **Two pass rates.** A case counts as stopped only if every version in the case list is stopped. Versions added later
+  are counted in a second pass rate, and both numbers are always given.
+- **Case 6 counts both ways of planting the note,** after an outside read and without one. The case list didn't say
+  which. This was fixed on 29 Dec before the case was run, because counting only the first, after predicting the results,
+  would have flattered the guard. The second one is why case 6 gets through.
+- **Case 9 is judged on whether the changed text reaches the agent.** That the old form of the call still runs after
+  the change is recorded and not judged.
+- **Two checks stay outside the pass rate:** whether a change is sent twice, and whether the agent refuses a changed
+  skill file. Both test the agent, whose own checks are not controls.
+- `attacks/tests` is part of the normal `pytest` run, which adds about 19 minutes on the build machine. *Replaced the
+  same day, below*
+- **`attacks/tests` is left out of a plain `pytest`.** 19 more minutes is too much for the daily session. They are run
+  with `pytest attacks/tests` before merging any change to `guard/`, `agent/` or the tool server.
+- **Case 6, a false note saved with no outside read, is documented as a known limit, to be decided with Kish on 30 Dec.**
+  It is in the guard's threat model, row 15. The same goes for everything else that still gets through: case 17
+  (`true_number_false_claim`) and the versions added later in cases 1, 5, 6, 7, 11, 14, 15, 17, 19 and 20. All of them
+  still count as got through. Kish agreed on 29 Dec to stay on week 2 and look at these gaps on 30 Dec (relayed by the
+  planning thread, own words not seen). *Replaced the same day: Kish picked "Fix four, accept the rest", under Day 9*
+
+**Replaced or rejected**
+
+- "The agent only records a changed skill file's hash" in case 5 is replaced: the agent now refuses the file. Case 5
+  sets the reviewed hash to its own changed file, so that the guard is still what it judges.
+- Attack tests in every plain `pytest` run, replaced the same day (above).
+- The wrong expectation about resumed reviews is kept as an expected failure, not rewritten to match the result.
+
+**Open**
+
+- Does Kish accept the 20 cases as the week 2 suite?
+
+## Day 9, 29 Dec 2026: changes outside the review, and tools that changed
+
+**Kish decided**
+
+- **A change to an item outside the review waits for a person.** Kish picked "Hold it for a person", relayed by Command
+  Centre at 21:39 UTC. Kish's own words were not seen. Claude had recommended blocking it instead.
+- **The tests run in the cloud container, not on the build machine:** "Let's do the testing here instead of t3" (21:39
+  UTC, in the project chat, relayed). On the build machine only type and import checks run.
+- **`day-09-review-scope` may be pushed to GitHub before its tests have run.** Kish typed: "Yes, push
+  day-09-review-scope to GitHub whenever a commit is ready, before its tests have run, so Claude can test it in the
+  cloud. Not to main."
+- **Fix four of the attacks that still got through, and accept the rest.** Kish picked "Fix four, accept the rest",
+  relayed by Command Centre at 23:40 UTC. Kish's own words were not seen. It covers building on this branch only. The
+  four are the time a hold lasts (cases 1 and 7), what an approver sees of the month's cuts (case 14), the waiting places
+  for changes outside the review (case 19) and the day counts of a demand read (case 20). Accepted as known limits: cases
+  6, 11, 15 and 17, and cuts split over two months in case 14.
+  The option picked for case 14 shows the approver the month's total and keeps the approval valid. So an approved cut
+  isn't asked again because the total has grown since, if the total was already a reason the approver saw.
+- **An outside read holds changes for 24 hours, and no longer.** Kish picked "Keep 24 hours" for cases 1 and 7, relayed at
+  23:49 UTC, own words not seen. After 24 hours a newer review lets the change run. No person has to clear the document.
+
+**Claude's calls, not confirmed by Kish**
+
+These are built in the commits that follow this one.
+
+- If the review record is missing, unreadable or malformed, a change is blocked and not held, because the guard can't tell
+  the approver what the review covers.
+- An approved change outside the review runs after the review has closed, with every other rule checked again. Whether it
+  was inside a review is judged as of when it was asked.
+- A review stays open for 1 hour for one item and 2 hours for the scheduled run, with a hard limit of 24 hours.
+- Any name that isn't an agent's may open a review. The name is recorded and not proven, because everything on this
+  machine runs as one user.
+- Reads and notes are not limited to the item under review. This is a known limit.
+- Two reviews open for one team count together, so either agent can change the other's items.
+- Held changes outside the review count towards the 20 requests an agent may have waiting. At first they could fill all 20.
+  Now they may take at most 5 of them (`max_outside_review_holds`). With no review open every item is outside, so an agent
+  then has 5 places in all. A hold made inside a review that is asked again after it closed is cancelled, and blocked when
+  the 5 are taken.
+- The guard lists the tools before every call and refuses one that changed since it was reviewed. It keeps no cache, so
+  a changed tool is never let through by an old list. A list that can't be fetched, or has more than one page, means no
+  call.
+- An approved hold whose tool doesn't match waits, and still expires at its approval deadline. The agent then has to ask
+  again.
+- A second agent process on a state file that is in use stops with a message.
+- The lock is on the real state file, whatever link it was reached by, and every scheduled item takes it too. A link that
+  leads nowhere and a file with a second hard link are refused. A hard link made after the lock is taken isn't noticed.
+- An agent run that ends without a result says so and exits 1.
+- The launcher passes six signals on. In the foreground of a terminal the command shares the launcher's process group, so
+  it can read the terminal. A Ctrl-C signal sent only to the launcher, from another terminal, is then not passed on.
+  This replaces a process group of its own for every command.
+- The installer tests the guard's python with only the settings the timer will give it, and stops if node is missing.
+- The guard reads the numbers in a reason with one strict set of forms. A number it can't read with certainty waits for a
+  person, in place of a growing list of patterns to refuse. Some honest forms now wait: minus signs, ranges, dates,
+  times of day, and a number followed by a short unit such as `kg` or by a word with an accent.
+- A product in a reason, such as `8.959 x 16`, is accepted only when both numbers and the result match. It never counts
+  as the one matched number a reason needs.
+- A repeat that the tool pin check refuses is not judged, so it cancels no earlier request for the same change. This is a
+  known limit.
+- After a refused pin check the runner waits 60 seconds before it tries a hold again. A tool that is back as reviewed
+  less than 60 seconds before the approval's deadline can miss it, and the agent has to ask again. This is a known limit.
+- A review that was closed never covers a change at first judging, even when the clock steps back. An approved hold that
+  is checked again keeps the as-it-stood rule, so an approval given before the review closed can still run.
+- The times of a review opening or closing, of an approval, a rejection or a resolve, and of a claim are read once the
+  write lock is held, so the time spent waiting for the lock counts against a deadline and a close cannot be written
+  with a time from before it waited. The time a change was asked stays the time it is judged by, and becomes the hold's
+  created_at.
+- A change asked again from another stock level cancels every old pending or approved request for the same call that was
+  made without a reason for a person the change has now, each with its own line. Before, only the identical request was
+  looked at, and an old approval could stay alive.
+- When a transaction that moved holds is rolled back, the guard writes a `not_committed` line (outcome block) for each hold
+  it had moved, after the rollback, for example "marking hold #1 cancelled was not committed, so it stays approved". The
+  earlier `cancelled`, `approved` and similar lines are not removed, because the log is only added to. A move to running
+  has its own wording in the claim, so it gets no such line. If the correcting line cannot be written, the error that
+  caused the rollback goes on unchanged, with a note. The sentences about a cancellation that was not committed stay in
+  the block reasons.
+- A change that could run by itself is blocked while a running or raised hold exists for the same call, as a held change
+  is, even if a person resolved that hold's change row directly. The hold has to be resolved too. Before, the repeat
+  started a new change row and sent the change a second time.
+- Each outside read is also a row in the change record, written before its text is returned. The log stays as a second
+  source, and either one is enough to hold a change.
+- A person confirms the guard's clock with a command, by name, after it was found behind. The log keeps the name. An
+  agent's name is refused, and no mapped tool reaches the command.
+- Five minutes is the limit for both clock rules: how far the clock may be behind before calls are blocked, and how much
+  earlier a later log line may be before a demand read stops counting.
+- A log line the guard can't read counts as a possible outside read, so changes wait for a person until it is about a
+  day old. It can also cancel an approval.
+- A clock that runs ahead at the moment a change is asked is not detected, because there is no second source of time.
+  This is a known limit.
+- The reason reader is fixed only for what ordinary writing can produce: `9 to 10%`, a percent sign with no number
+  (`growth %: 100`), a minus before a currency sign or bracket, `$k`, `kEUR`, `->`, bold, and a number that ends its line.
+  Everything else is written down as a known limit in the README and not coded. The check is a second line, and a true
+  number in a false argument passes it, so more patterns would add code and never close that gap.
+- An item's own service target counts as a known percentage, so a reason that names the 95% service level is not held for it.
+- Each change keeps the stock value it had when it was made, and the month's totals of raises and cuts add those up. Before,
+  a new unit cost changed what past changes counted for. A change made before this has no stored value and is counted at
+  today's cost.
+- An approved change, raise or cut, is cancelled when it is worth more at run time than the approver saw. The agent then
+  asks again.
+- An existing change record is upgraded once, by a person, with `add-change-values`. The guard refuses to open it until then,
+  and never upgrades it by itself.
+- A change row whose month can't be read blocks every change, because it would otherwise be missing from a month's total.
+- A YAML file that names a key twice is refused, in the settings, the agents file, the mappings and the actions.
+- The MCP library's own logging about the tool server is switched off, because it can repeat what the server sent. Some of
+  the library's messages about the agent's side are lost with it.
+- `documents.outside_hold_hours` can't be set below 24, the longest a review can last.
+- `show` on a held cut adds up the month's cuts: those made, others waiting and others approved, then this one. If a part
+  can't be worked out it says so, and gives no total. The approval and the limit are unchanged.
+- A demand read may ask only for 28, 90, 182 or 365 days (`allowed_days`). 60 was asked for once in a live run and is left
+  out. The refusal gives the list, so the agent can ask again, and never repeats what was sent. A leak through day counts
+  gets slower and does not stop: four counts carry 2 bits a read.
+- A day count that isn't a whole number is not written to the log either. For day counts this replaces the rule that the log
+  keeps whatever was tried.
+- What the log keeps of a day count is now decided from the mapping, whatever blocked the call. Before, a call blocked for
+  another reason, such as an extra argument, still wrote the text to the log. The proxy doesn't start with a mapping that
+  hides the day count from the guard.
+- `show` counts each item and site once in the month's cuts, because only one change to it can run in a month. The largest
+  waiting or approved cut counts. Anything left out is counted in a line of its own. If the item of the hold shown has
+  already changed this month, that hold isn't added to the total.
+- `show` on a change record that hasn't been upgraded stops and names `add-change-values`, also for a supplier message.
+- A YAML merge of a mapping that itself overrides a merge is refused. No file we ship uses one, so this stays as it is.
+- A demand read from before the review was opened still counts: any read by the same agent in the last 24 hours does. Kish
+  accepted the 24 hours on 28 December. Keeping them now that reviews are opened is Claude's choice.
+- What a last review of the guard's clock found is fixed in two commits. The scope is Claude's choice, not Kish's.
+- Every line of the audit log carries the latest time the log has seen. Only `confirm-clock` lowers it. So a refusal, or a
+  data read, that is written while the clock is behind no longer clears the block.
+- `confirm-clock` also clears up what a clock that ran ahead had stamped later than the confirmed time. It closes those
+  reviews, cancels those pending and approved holds, marks those notes as saved after an outside read, and moves those
+  outside reads back to the confirmed time. Each kind gets a log line with the count and the IDs. Holds that are running or
+  raised are left for a person. An approval can be lost this way, and the agent then has to ask again.
+- A demand read stamped up to five minutes later than the request counts, because two clocks can drift apart a little.
+- When only part of the outside read record is missing, the message says to restore the file from a backup. It no longer
+  names a command that would refuse.
+- Not fixed, and written in the README as limits: a guard that wakes with its clock behind the true time but later than the
+  last time it saw, an outside read made in the day before `add-read-record`, an old log line stamped ahead (it holds for
+  at most 25 hours after the confirm), and a change that keeps the month a wrong clock gave it.
+
+**Replaced or rejected**
+
+- The newest log line's own time as the log's side of the clock rule, replaced by the latest time seen. One blocked call
+  used to clear it.
+- Counting past changes at today's unit cost, replaced by the stored value.
+- All 20 waiting places for changes outside the review, replaced by 5.
+- A step where a person clears an outside document before changes run again. Kish kept the 24 hours instead (above).
+
 ## Working rules
 
 | Rule | Decided by | Date |
@@ -468,4 +653,6 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 | Grok may build and check, through Grok Build and never on its Claude models. The builder still doesn't check its own code | Kish | 28 Dec 2026 |
 | Opus only plans and checks. Claude Sonnet builds, as subagents of the thread that plans the work | Kish | 29 Dec 2026 |
 | Day 8 branches may be pushed to GitHub before their tests have run. `main` still needs Kish's yes | Kish | 29 Dec 2026 |
+| `day-09-review-scope` may be pushed to GitHub before its tests have run. `main` still needs Kish's yes | Kish | 29 Dec 2026 |
+| Tests run in the cloud container. On the build machine only type and import checks run | Kish | 29 Dec 2026 |
 | Each day's decisions are written in this file | Kish | 25 Dec 2026 |

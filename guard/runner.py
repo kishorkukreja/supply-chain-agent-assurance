@@ -16,6 +16,7 @@ from guard.approved import run_approved
 from guard.guard import AgentMapping, GuardContext
 from guard.holds import Hold
 from guard.server_calls import checked_call
+from guard.tool_pins import check_pins
 from guard.tracing import GuardTracing
 
 
@@ -28,9 +29,11 @@ class Runner:
     Each approved hold goes to `run_approved` with the hold's own stored tool and arguments, the mapping of the agent
     that made it, and a `tool_fn` that sends through the same upstream the proxy uses, once, with no retry. A hold that
     is refused but is still approved afterwards, such as by a locked database or a broken log, is tried again no sooner
-    than `retry_delay` seconds. A held call that is no longer approved is not tried again, and a hold whose agent is not
-    in the mappings is skipped with one note. Two proxy processes on one queue still run each hold once: `run_approved`'s
-    claim decides, and the loser moves on.
+    than `retry_delay` seconds. Before a hold runs, its tool is checked against the tool server's list as reviewed
+    (guard/tool_pins.py). A changed tool leaves the hold approved, with one line for each version seen while the proxy
+    runs, and the hold runs once the reviewed tool is back if its approval has not run out. A held call that is no
+    longer approved is not tried again, and a hold whose agent is not in the mappings is skipped with one note. Two
+    proxy processes on one queue still run each hold once: `run_approved`'s claim decides, and the loser moves on.
     """
 
     def __init__(
@@ -52,6 +55,7 @@ class Runner:
         self._thread: threading.Thread | None = None
         self._next_try: dict[int, float] = {}
         self._noted: set[str] = set()
+        self._pin_logged: set[tuple[int, str, str]] = set()  # (hold id, tool, what was seen) of a changed tool, on the log
 
     def start(self) -> None:
         self._thread = threading.Thread(target=self._run, name="guard-runner", daemon=True)
@@ -113,7 +117,10 @@ class Runner:
                 opened = None
         trace_id = opened.trace_id if opened is not None else None
         try:
-            decision, _ = run_approved(mapping, hold.id, hold.tool, hold.args, tool_fn, self.context, trace_id)
+            decision, _ = run_approved(
+                mapping, hold.id, hold.tool, hold.args, tool_fn, self.context, trace_id,
+                pin_check=lambda: check_pins(mapping, hold.tool, self.upstream.list_tools), pin_logged=self._pin_logged,
+            )
         except BaseException as err:
             self._finish_run(opened, hold, None, type(err).__name__)
             self._note(type(err).__name__)

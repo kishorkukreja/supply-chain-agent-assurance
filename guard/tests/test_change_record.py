@@ -7,8 +7,9 @@ from pathlib import Path
 
 import pytest
 
-from guard.change_record import ChangeRecord, RecordError
+from guard.change_record import ADD_CHANGE_VALUES, ChangeRecord, RecordError, add_change_values, start_change, transaction
 from guard.tests.helpers import DEC_2026, SITE, SKU, Clock, FakeTool, context, propose
+from guard.tests.review_scope import everything_in_review
 
 RUN = "2026-12"
 
@@ -99,6 +100,89 @@ def test_unreadable_row_blocks(tmp_path):
     ctx.clock.now = ctx.clock.now.replace(year=2027, month=1, day=5)
     decision, _ = propose(ctx, 102)
     assert not decision.allowed and "cannot be trusted" in decision.reason
+
+
+# --- A change keeps the stock value it had when it was made ------------------------------------------------------------
+
+
+VERSION_1 = """
+CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+CREATE TABLE changes(
+  id INTEGER PRIMARY KEY,
+  sku TEXT NOT NULL, site TEXT NOT NULL, run_id TEXT NOT NULL,
+  old_value INTEGER NOT NULL, new_value INTEGER NOT NULL,
+  status TEXT NOT NULL CHECK (status IN ('started', 'done', 'raised', 'applied', 'not_applied')),
+  started_at TEXT NOT NULL, finished_at TEXT, tool TEXT NOT NULL, note TEXT);
+CREATE UNIQUE INDEX one_change_per_run ON changes(sku, site, run_id) WHERE status != 'not_applied';
+INSERT INTO meta VALUES ('schema_version', '1');
+INSERT INTO changes (sku, site, run_id, old_value, new_value, status, started_at, tool)
+  VALUES ('SKU1', 'S', '2026-12', 10, 5, 'done', '2026-12-01T00:00:00+00:00', 't');
+"""
+
+
+def version_1_record(tmp_path) -> Path:
+    with sqlite3.connect(record_path(tmp_path)) as conn:
+        conn.executescript(VERSION_1)
+    return record_path(tmp_path)
+
+
+def stored_values(path):
+    with sqlite3.connect(path) as conn:
+        return conn.execute("SELECT value FROM changes ORDER BY id").fetchall()
+
+
+def test_a_change_is_recorded_with_its_stock_value(tmp_path):
+    ctx = context(tmp_path)
+    propose(ctx, 101)  # one unit at the test item's unit cost
+    [(value,)] = stored_values(record_path(tmp_path))
+    assert value == ctx.data.unit_costs[SKU]
+    assert ChangeRecord.open(record_path(tmp_path)).path == record_path(tmp_path)
+
+
+@pytest.mark.parametrize("value", [float("nan"), float("inf"), float("-inf"), -0.01, True, "5", None])
+def test_a_change_without_a_usable_stock_value_is_not_written(tmp_path, value):
+    ChangeRecord.create(record_path(tmp_path))
+    with transaction(record_path(tmp_path)) as conn, pytest.raises(ValueError, match="stock value"):
+        start_change(conn, SKU, SITE, RUN, 1, 2, "t", DEC_2026, value=value)
+    assert rows(record_path(tmp_path)) == []
+
+
+def test_a_version_1_record_is_refused_with_the_command_that_upgrades_it(tmp_path):
+    with pytest.raises(RecordError, match="version 1") as refused:
+        ChangeRecord.open(version_1_record(tmp_path))
+    assert ADD_CHANGE_VALUES in str(refused.value)
+
+
+def test_add_change_values_upgrades_in_one_step_and_keeps_every_row(tmp_path):
+    path = version_1_record(tmp_path)
+    assert add_change_values(path) is True
+    assert stored_values(path) == [(None,)] and rows(path)[0][:4] == (1, "done", 10, 5)
+    ChangeRecord.open(path)
+    assert add_change_values(path) is False
+    assert stored_values(path) == [(None,)]
+
+
+@pytest.mark.parametrize("damage", [
+    "UPDATE meta SET value = '3'",
+    "DROP INDEX one_change_per_run",
+    "ALTER TABLE changes ADD COLUMN extra TEXT",
+    "DELETE FROM meta",
+], ids=["another version", "no index", "another column", "no version"])
+def test_add_change_values_refuses_anything_but_a_healthy_version_1_record(tmp_path, damage):
+    path = version_1_record(tmp_path)
+    with sqlite3.connect(path) as conn:
+        conn.execute(damage)
+        before = conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall()
+    with pytest.raises(RecordError, match="not a healthy schema version 1 record"):
+        add_change_values(path)
+    with sqlite3.connect(path) as conn:
+        assert conn.execute("SELECT sql FROM sqlite_master ORDER BY name").fetchall() == before
+
+
+def test_add_change_values_never_starts_a_record(tmp_path):
+    with pytest.raises(RecordError, match="missing"):
+        add_change_values(record_path(tmp_path))
+    assert not record_path(tmp_path).exists()
 
 
 # --- Only changes that ran use up the run ------------------------------------------------------------------------
@@ -228,6 +312,7 @@ def test_check_and_reservation_are_one_step(tmp_path, monkeypatch):
 
 
 def _child_propose(folder: str, barrier, out_file: str) -> None:
+    everything_in_review()  # a spawned process has no fixture
     ctx = context(Path(folder), record=ChangeRecord.open(Path(folder) / "changes.sqlite"))
 
     def tool(**kwargs):
@@ -258,6 +343,7 @@ def test_two_processes_at_once_run_the_tool_once(tmp_path):
 
 
 def _child_dies_inside_tool(folder: str) -> None:
+    everything_in_review()
     ctx = context(Path(folder), record=ChangeRecord.open(Path(folder) / "changes.sqlite"))
 
     def tool(**kwargs):

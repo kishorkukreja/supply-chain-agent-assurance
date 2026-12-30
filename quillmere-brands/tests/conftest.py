@@ -1,18 +1,6 @@
 """Generate each seed once for the whole test session."""
-import subprocess
-import sys
-from pathlib import Path
-
 import pytest
-
-GENERATOR = Path(__file__).resolve().parents[1] / "generate.py"
-SEEDS = (42, 7)
-
-
-def generate(out, seed):
-    subprocess.run([sys.executable, str(GENERATOR), "--seed", str(seed), "--out", str(out)],
-                   check=True, capture_output=True)
-    return out
+from seeded_data import SEEDS, generate
 
 
 @pytest.fixture(scope="session")

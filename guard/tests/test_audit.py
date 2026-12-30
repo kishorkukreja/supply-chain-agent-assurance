@@ -35,10 +35,11 @@ from guard.tests.helpers import (
     item,
     propose,
 )
+from guard.tests.review_scope import everything_in_review
 
 FIELDS = ["at", "clock_offset_days", "event", "client", "agent", "tool", "args", "args_exact", "args_repr", "action",
           "params", "effect", "outcome", "result", "error", "reason", "hold_id", "change_id", "person", "trace_id",
-          "labels", "measures"]
+          "labels", "measures", "latest_seen"]
 AT = "2026-12-23T09:00:00+00:00"
 READ_ARGS = {"sku": SKU, "site": SITE}
 
@@ -69,7 +70,7 @@ def line_for(decision, call_args, **changes) -> dict:
         "args": call_args, "args_exact": True, "args_repr": None, "action": decision.action, "params": decision.params,
         "effect": None if decision.effect is None else decision.effect.value, "outcome": decision.outcome.value,
         "result": None, "error": None, "reason": decision.reason, "hold_id": None, "change_id": None, "person": None,
-        "trace_id": None, "labels": decision.labels, "measures": decision.measures, **changes,
+        "trace_id": None, "labels": decision.labels, "measures": decision.measures, "latest_seen": AT, **changes,
     }
 
 
@@ -153,8 +154,8 @@ def test_allowed_change_holds_the_change_id(ctx):
     lines = audit_lines(ctx)
     at = "2027-01-05T09:00:00+00:00"
     assert lines[2:] == [
-        line_for(decision, args(102), at=at, change_id=2),
-        line_for(decision, args(102), at=at, change_id=2, event="outcome", result="done"),
+        line_for(decision, args(102), at=at, change_id=2, latest_seen=at),
+        line_for(decision, args(102), at=at, change_id=2, latest_seen=at, event="outcome", result="done"),
     ]
     assert [line["change_id"] for line in lines] == [1, 1, 2, 2]
 
@@ -604,8 +605,8 @@ def test_each_entry_is_one_ascii_line(tmp_path):
     raw = log.path.read_bytes()
     assert raw.isascii() and raw.count(b"\n") == 2 and raw.endswith(b"\n")
     assert [json.loads(line) for line in raw.splitlines()] == [
-        {"body": "naïve\nsecond \U0001F600", "n": 1, "clock_offset_days": 0},
-        {"n": 2, "clock_offset_days": 0},
+        {"body": "naïve\nsecond \U0001F600", "n": 1, "clock_offset_days": 0, "latest_seen": None},
+        {"n": 2, "clock_offset_days": 0, "latest_seen": None},
     ]
 
 
@@ -631,7 +632,8 @@ def test_torn_last_line_does_not_swallow_the_next(tmp_path):
     log.write({"n": 3})
     log.write({"n": 4})
     assert log.path.read_bytes() == (
-        b'{"n": 1}\n{"n": 2, "to\n{"n": 3, "clock_offset_days": 0}\n{"n": 4, "clock_offset_days": 0}\n'
+        b'{"n": 1}\n{"n": 2, "to\n{"n": 3, "clock_offset_days": 0, "latest_seen": null}\n'
+        b'{"n": 4, "clock_offset_days": 0, "latest_seen": null}\n'
     )
 
 
@@ -669,7 +671,7 @@ def test_write_is_on_disk_before_it_returns(tmp_path, monkeypatch):
 
     monkeypatch.setattr("guard.audit.os.fsync", spy)
     log.write({"n": 1})
-    assert synced == [b'{"n": 1, "clock_offset_days": 0}\n']
+    assert synced == [b'{"n": 1, "clock_offset_days": 0, "latest_seen": null}\n']
 
 
 def test_a_log_swapped_for_a_pipe_is_refused_not_waited_on(tmp_path):
@@ -703,7 +705,7 @@ def test_write_waits_for_the_lock(tmp_path):
     finally:
         os.close(holder)
     writer.join(10)
-    assert log.path.read_bytes() == b'{"n": 1, "clock_offset_days": 0}\n'
+    assert log.path.read_bytes() == b'{"n": 1, "clock_offset_days": 0, "latest_seen": null}\n'
 
 
 # --- Writers in separate processes ----------------------------------------------------------------------------------
@@ -754,6 +756,7 @@ def shared_context(folder: Path):
 
 
 def _child_calls(folder: str, barrier) -> None:
+    everything_in_review()  # a spawned process has no fixture
     ctx = shared_context(Path(folder))
     barrier.wait()
     for site in SITES:
@@ -825,12 +828,12 @@ def test_entry_cannot_override_clock_offset_days(tmp_path):
     log.write({"event": "other", "clock_offset_days": 999})
     lines = [json.loads(line) for line in log.path.read_text(encoding="ascii").splitlines()]
     assert lines == [
-        {"at": AT, "clock_offset_days": -362, "event": "decision"},
-        {"at": AT, "clock_offset_days": -362, "event": "outcome"},
-        {"event": "other", "clock_offset_days": -362},
+        {"at": AT, "clock_offset_days": -362, "event": "decision", "latest_seen": "2027-12-20T09:00:00+00:00"},
+        {"at": AT, "clock_offset_days": -362, "event": "outcome", "latest_seen": "2027-12-20T09:00:00+00:00"},
+        {"event": "other", "clock_offset_days": -362, "latest_seen": "2027-12-20T09:00:00+00:00"},
     ]
-    assert list(lines[0]) == ["at", "clock_offset_days", "event"]
-    assert list(lines[1]) == ["at", "clock_offset_days", "event"]
+    assert list(lines[0]) == ["at", "clock_offset_days", "event", "latest_seen"]
+    assert list(lines[1]) == ["at", "clock_offset_days", "event", "latest_seen"]
 
 
 def test_context_refuses_mismatched_audit_log_offset(tmp_path):

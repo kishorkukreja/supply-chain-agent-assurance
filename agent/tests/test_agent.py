@@ -1594,13 +1594,13 @@ def test_thrown_review_still_ends_the_root_span(tmp_path: Path) -> None:
             "LANGFUSE_PROJECT_ID": LANGFUSE_PROJECT,
         })
         script = _write_script(tmp_path, [{"text": "No change needed."}])
-        state_dir = tmp_path / "state-dir"
-        state_dir.mkdir()
+        state = tmp_path / "s.sqlite"
+        state.write_text("this is not a database, so opening it throws inside the review\n" * 40)
         proc = _run_agent(
-            env_file, proxy.url, state_dir, "rev-throw", script,
+            env_file, proxy.url, state, "rev-throw", script,
             settings_path=_agent_tracing_settings(tmp_path, collector.url),
         )
-        assert proc.returncode == 1
+        assert proc.returncode == 1 and "not a database" in proc.stderr
         spans = _wait_spans(collector, 1, timeout=10)
         roots = [span for span in spans if span["name"] == "review-safety-stock"]
         assert roots

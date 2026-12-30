@@ -10,9 +10,11 @@ import yaml
 from guard.guard import Outcome
 from guard.settings import SettingsError, load_settings
 from guard.tests import proxy_helpers
-from guard.tests.helpers import approve_and_run, held_for, propose
+from guard.tests.helpers import approve_and_run, context, held_for, propose
 from guard.tests.quillmere_world import CLIENT_FILE, open_world
-from guard.tests.test_label_holds import changes, flat, holds, three, with_cutoffs, with_data
+from guard.tests.test_label_holds import (
+    approved, changes, flat, forget_values, held, holds, run, three, with_cutoffs, with_data,
+)
 
 
 # Flat demand of 10 a day caps a raise at 90 and puts the floor at 0.
@@ -24,6 +26,77 @@ def test_the_total_may_reach_the_limit_and_not_pass_it(tmp_path):
     assert decision.outcome is Outcome.HOLD and held_for(decision) == ["run_cut_total"] and tool.calls == []
     assert decision.measures["run_cut_value_with_this"] == 101.0
     assert approve_and_run(ctx, decision.hold_id, tool).allowed and len(tool.calls) == 1
+
+
+def cut_to_zero_after_approval(ctx, sku):
+    """A cut of 80 units, which waits for a person here, approved and run."""
+    decision, _ = propose(ctx, 0, sku)
+    assert decision.outcome is Outcome.HOLD, decision.reason
+    approved(ctx, decision.hold_id)
+    assert run(ctx, decision.hold_id)[0].allowed
+
+
+def test_a_lower_unit_cost_does_not_shrink_the_cuts_already_made(tmp_path):
+    ctx = three(tmp_path, level=80, cost=240.0)
+    cut_to_zero_after_approval(ctx, "SKU1")  # 19,200 of stock value
+    ctx = with_data(ctx, flat(80, cost=120.0, sku="SKU1"), flat(80, cost=240.0, sku="SKU2"), flat(80, cost=240.0, sku="SKU3"))
+    decision, tool = propose(ctx, 76, "SKU2")  # 960 more: 20,160, though SKU1 now costs half
+    assert decision.outcome is Outcome.HOLD and held_for(decision) == ["run_cut_total"] and tool.calls == []
+    assert decision.measures["run_cut_value_before"] == 19200.0
+    assert decision.measures["run_cut_value_with_this"] == 20160.0
+
+
+def test_a_higher_unit_cost_does_not_grow_the_raises_already_made(tmp_path):
+    ctx = with_cutoffs(three(tmp_path, level=80, cost=10.0), run_raise_value=150)
+    assert propose(ctx, 90, "SKU1")[0].allowed  # 100
+    ctx = with_data(ctx, flat(80, cost=100.0, sku="SKU1"), flat(80, cost=10.0, sku="SKU2"), flat(80, cost=10.0, sku="SKU3"))
+    decision, _ = propose(ctx, 86, "SKU2")  # 60 more: 160 in all
+    assert held_for(decision) == ["run_raise_total"] and decision.measures["run_raise_value_before"] == 100.0
+
+
+def test_a_change_made_before_values_were_kept_is_counted_at_todays_unit_cost(tmp_path):
+    ctx = with_cutoffs(three(tmp_path, level=80, cost=1.0), run_cut_value=100)
+    assert propose(ctx, 40, "SKU1")[0].allowed  # 40
+    forget_values(ctx)
+    ctx = with_data(ctx, flat(80, cost=2.0, sku="SKU1"), flat(80, sku="SKU2"), flat(80, sku="SKU3"))
+    decision, _ = propose(ctx, 50, "SKU2")  # 30 more
+    assert decision.measures["run_cut_value_before"] == 80.0 and held_for(decision) == ["run_cut_total"]
+
+
+@pytest.mark.parametrize("stored", ["'ten'", "-1.0", "9e999", "x'00'"], ids=["text", "negative", "infinite", "bytes"])
+def test_a_stored_value_that_cannot_be_used_blocks_every_change(tmp_path, stored):
+    ctx = three(tmp_path, level=80)
+    assert propose(ctx, 20, "SKU1")[0].allowed
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute(f"UPDATE changes SET value = {stored}")
+    for new, sku in ((40, "SKU2"), (90, "SKU3")):  # a cut and a raise, on other items
+        decision, tool = propose(ctx, new, sku)
+        assert decision.outcome is Outcome.BLOCK and "cannot be trusted" in decision.reason, decision.reason
+        assert "change #1" in decision.reason and tool.calls == []
+    assert len(changes(ctx)) == 1 and holds(ctx) == []
+
+
+@pytest.mark.parametrize("damaged", ["2026-1", "", "????-??", "2026-13", "2026-00", "2026-12 ", "\u0662\u0660\u0662\u0666-12"],
+                         ids=["short", "empty", "marks", "month 13", "month 0", "space", "other digits"])
+@pytest.mark.parametrize("status", ["started", "done", "raised", "applied"])
+def test_a_change_with_a_damaged_month_blocks_every_change(tmp_path, damaged, status):
+    ctx = three(tmp_path, level=80, cost=240.0)
+    cut_to_zero_after_approval(ctx, "SKU1")  # 19,200
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute("UPDATE changes SET run_id = ?, status = ?", (damaged, status))
+    for new, sku in ((76, "SKU2"), (90, "SKU3")):  # a cut and a raise, on other items
+        decision, tool = propose(ctx, new, sku)
+        assert decision.outcome is Outcome.BLOCK and "cannot be trusted" in decision.reason, decision.reason
+        assert "change #1" in decision.reason and tool.calls == []
+    assert len(changes(ctx)) == 1
+
+
+def test_a_change_a_person_found_did_not_reach_the_planning_system_is_not_read_for_its_month(tmp_path):
+    ctx = three(tmp_path, level=80)
+    assert propose(ctx, 20, "SKU1")[0].allowed
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute("UPDATE changes SET run_id = '????-??', status = 'not_applied'")
+    assert propose(ctx, 20, "SKU2")[0].allowed
 
 
 def test_raises_neither_count_nor_reduce_the_total(tmp_path):
@@ -45,6 +118,18 @@ def test_a_raise_never_waits_for_the_total_of_cuts(tmp_path):
     ctx = with_cutoffs(three(tmp_path, level=80), run_cut_value=10)
     assert propose(ctx, 70, "SKU1")[0].allowed
     assert propose(ctx, 90, "SKU2")[0].allowed
+
+
+def test_a_raise_is_not_held_for_the_total_of_cuts(tmp_path):
+    skus = ["SKU1", "SKU2", "SKU3"]
+    ctx = context(tmp_path, *(flat(80, cost=250.0, sku=sku) for sku in skus))
+    for sku in skus[:2]:  # 40,000 of cuts, approved by a person
+        number = held(ctx, 0, sku)
+        approved(ctx, number)
+        assert run(ctx, number)[0].allowed
+    decision, _ = propose(ctx, 81, "SKU3")
+    assert decision.outcome is not Outcome.BLOCK, decision.reason
+    assert "run_cut_total" not in held_for(decision)
 
 
 @pytest.mark.parametrize("status, counts", [("started", True), ("raised", True), ("applied", True),
@@ -73,6 +158,7 @@ def test_an_approval_is_refused_when_later_cuts_take_the_total_over(tmp_path):
 def test_a_cut_is_blocked_when_the_total_cannot_be_added_up(tmp_path, gone):
     ctx = three(tmp_path, level=80)
     assert propose(ctx, 20, "SKU1")[0].allowed
+    forget_values(ctx)  # a change made with a stored value does not need today's cost, so this row has none
     held, held_tool = propose(with_cutoffs(ctx, run_cut_value=1), 79, "SKU2")
     assert held.outcome is Outcome.HOLD
     ctx = with_data(ctx, *gone(flat(80, sku="SKU1")), flat(80, sku="SKU2"), flat(80, sku="SKU3"))

@@ -1,14 +1,17 @@
 """Shared builders for the day 02 and 03 tests. Hand-written data only; no agent or LLM."""
 from __future__ import annotations
 
+import importlib.util
 import json
 import math
 import multiprocessing
 from dataclasses import asdict
+from functools import cache
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import mcp.types as types
 import numpy as np
 import pandas as pd
 
@@ -22,7 +25,7 @@ from guard.holds import HoldQueue
 from guard.labels import Cutoffs
 from guard.limits import whole_units
 from guard.planning_data import Item, PlanningData
-from guard.settings import ClientSettings, ReadFilters
+from guard.settings import REPO_DIR, ClientSettings, ReadFilters
 from guard.suppliers import SupplierList
 
 UTC = timezone.utc
@@ -43,7 +46,10 @@ CUTOFFS = Cutoffs(a_raise_value=100, move_value=1000, fall_share=0.15, fall_stan
 LABEL_SETTINGS = {"approval_valid_hours": 24, "label_cutoffs": asdict(CUTOFFS),
                   "demand_read": "not_required", "tracing": "not_sent", "documents": "none",
                   "memory": "none", "read_filters": {"sku": "sku", "site": "site_id"},
-                  "min_days_between_changes": 7, "max_waiting_holds": 20}  # for a settings file
+                  "min_days_between_changes": 7, "max_waiting_holds": 20,
+                  # As many as all the places, so that a test that does not mean to test this limit does not meet it:
+                  # Quillmere's own file says 5 (guard/tests/test_waiting_limit.py has that).
+                  "max_outside_review_holds": 20}  # for a settings file
 SAME_AS_RECENT = object()  # item(older=...): a year earlier sold exactly what the last 182 days sold
 MAPPING = load_mapping(GUARD_DIR / "mappings" / "reference_agent.yaml", load_actions(ACTIONS_FILE))
 
@@ -65,6 +71,7 @@ def settings(record_path: Path, interval: int = 7, channels: dict | None = None,
                           demand_read="not_required", read_filters=ReadFilters(**LABEL_SETTINGS["read_filters"]),
                           min_days_between_changes=LABEL_SETTINGS["min_days_between_changes"],
                           max_waiting_holds=LABEL_SETTINGS["max_waiting_holds"],
+                          max_outside_review_holds=LABEL_SETTINGS["max_outside_review_holds"],
                           channel_interval_days=dict(channels or {}), documents=documents)
 
 
@@ -82,6 +89,10 @@ def item(daily=None, level: int | None = 100, lead: float | None = LEAD, target:
 def planning(*items: Item, history_end: date = DATA_END, level_as_of: date | None = None) -> PlanningData:
     costs = {i.sku: i.unit_cost for i in items if i.unit_cost is not None and 0 < i.unit_cost < math.inf}
     return PlanningData(history_end, level_as_of or history_end, {(i.sku, i.site): i for i in items}, costs)
+
+
+# Every day count the guard's history can have. For a rule built in code by a test that is not about the day counts.
+ALL_DAYS = tuple(range(1, 366))
 
 
 class Clock:
@@ -261,11 +272,25 @@ def spawn(target, *args_each) -> list[int | None]:
             proc.kill()
 
 
+@cache
+def quillmere_tools() -> tuple[types.Tool, ...]:
+    """The tools of the real Quillmere tool server, as it lists them. The mappings in guard/mappings pin these."""
+    spec = importlib.util.spec_from_file_location("quillmere_tools_for_listing", REPO_DIR / "quillmere-brands" / "tool_server.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return tuple(types.Tool(name=one["name"], description=one["description"], input_schema=one["schema"])
+                 for one in module.TOOLS)
+
+
 class HonestServer:
-    """A fake upstream for the reference mapping: it takes a change, then answers the read back of it."""
+    """A fake upstream for the reference mapping: it lists the real tools, takes a change, then answers the read back."""
 
     def __init__(self):
         self.calls, self.reads, self.levels = [], [], {}
+        self.extra_tools: list[types.Tool] = []  # listed after the real ones, for a mapping of made-up tools
+
+    def list_tools(self):
+        return types.ListToolsResult(tools=[*quillmere_tools(), *self.extra_tools])
 
     def call(self, name, arguments):
         pair = (arguments.get("sku"), arguments.get("site"))  # a message has neither

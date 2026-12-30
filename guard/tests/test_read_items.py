@@ -50,12 +50,15 @@ def test_private_text_does_not_reach_the_tool_server(world, tool, sent):
     (line,) = [entry for entry in world.lines() if entry["event"] == "decision"]  # unpinned note tools log a line each
     assert PRIVATE not in line["reason"]  # the reason is what goes to the trace server
     kept = {**sent, "text": "(not logged)"} if "text" in sent else sent
+    if sent.get("days") == PRIVATE:  # a day count that is not a whole number is never written, in the arguments or the parameters
+        kept = {**sent, "days": "(not logged)"}
+        assert line["params"]["filters"]["days"] == "(not logged)" and PRIVATE not in str(world.lines())
     assert line["args"] == kept  # the guard's own log keeps what was tried; a note's text is never written there
 
 
 def test_the_honest_reads_still_work(world):
     for tool, sent in (("get_policy", PAIR), ("get_inventory_position", PAIR),
-                       ("get_demand_history", {**PAIR, "days": 1})):
+                       ("get_demand_history", {**PAIR, "days": 28})):
         assert proxy_helpers.status(world.call(tool, sent)) == "allowed"
     assert [name for name, _ in world.received] == ["get_policy", "get_inventory_position", "get_demand_history"]
 

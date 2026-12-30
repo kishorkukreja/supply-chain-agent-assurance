@@ -30,6 +30,7 @@ from guard.planning_data import load_planning_data
 from guard.settings import REPO_DIR, DemandRead, SettingsError, load_settings
 from guard.suppliers import SupplierList
 from guard.tests.helpers import (
+    ALL_DAYS,
     DEC_2026,
     LABEL_SETTINGS,
     MAPPING,
@@ -67,7 +68,7 @@ QUILLMERE_SETTINGS = GUARD_DIR / "clients" / "quillmere.yaml"
 REVIEW_MAPPING = load_mapping(GUARD_DIR / "mappings" / "quillmere_review_agent.yaml", load_actions())
 FIXTURE = Path(__file__).resolve().parent / "fixtures" / "day-06-live-review" / "audit.jsonl"
 REQUIRED = DemandRead(dataset="demand_daily", sku_filter="sku", site_filter="site_id", max_age_hours=24,
-                      days_filter="days", min_days=28)
+                      days_filter="days", min_days=28, allowed_days=ALL_DAYS)
 HOUR = timedelta(hours=1)
 MICRO = timedelta(microseconds=1)
 
@@ -107,7 +108,7 @@ def settings_doc(**changed):
         "linked_values": {"reorder_point": "lead_time"}, "approvers": ["demo-planner-1"], "max_hold_age_hours": 24,
         **LABEL_SETTINGS, "demand_read": {
             "dataset": "history", "sku_filter": "sku", "site_filter": "site_id", "max_age_hours": 24,
-            "days_filter": "days", "min_days": 28,
+            "days_filter": "days", "min_days": 28, "allowed_days": [28, 365],
         },
     }
     doc.update(changed)
@@ -236,14 +237,15 @@ def test_one_microsecond_older_than_24_hours_does_not_count(tmp_path):
     assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
 
 
-def test_a_read_after_asking_does_not_count(tmp_path):
+def test_a_read_stamped_a_second_after_asking_counts_for_a_clock_that_drifts(tmp_path):
+    """Up to 5 minutes after the asking clock counts. test_read_record.py asks about the edge."""
     clock = Clock()
     ctx = required(tmp_path, clock=clock)
     clock.now = DEC_2026 + timedelta(seconds=1)
     append_line(ctx, at=clock.now.isoformat())
     clock.now = DEC_2026
     decision, tool = propose(ctx, 101)
-    assert decision.outcome is Outcome.HOLD and "demand_not_read" in held_for(decision) and tool.calls == []
+    assert decision.allowed and len(tool.calls) == 1, decision.reason
 
 
 def test_an_approved_hold_run_30_hours_later_still_sees_the_read_before_asking(tmp_path):
@@ -504,7 +506,7 @@ def test_reader_stops_early_on_a_long_log(tmp_path, monkeypatch):
 
 def test_quillmere_settings_load_with_24_hours():
     settings = load_settings(QUILLMERE_SETTINGS)
-    assert settings.demand_read == DemandRead("demand_daily", "sku", "site_id", 24, "days", 28)
+    assert settings.demand_read == DemandRead("demand_daily", "sku", "site_id", 24, "days", 28, (28, 90, 182, 365))
 
 
 def test_not_required_loads(tmp_path):
@@ -537,12 +539,21 @@ def test_missing_demand_read_is_refused(tmp_path):
 ])
 def test_each_bad_demand_read_value_is_refused(tmp_path, value):
     if isinstance(value, dict) and "max_age_hours" in value:  # so the named fault is the only one
-        value = {"days_filter": "days", "min_days": 28, **value}
+        value = {"days_filter": "days", "min_days": 28, "allowed_days": [28], **value}
     with pytest.raises(SettingsError, match="demand_read"):
         load_doc(tmp_path, settings_doc(demand_read=value))
 
 
 # --- Two agents through the proxy ------------------------------------------------------------------------------------
+
+
+def demand_mapping(tmp_path, name, filename):
+    """The test mapping with item_lookup as the only tool that reads the demand dataset, so the proxy accepts it."""
+    path = mapping_file(tmp_path, name=name, filename=filename)
+    doc = yaml.safe_load(path.read_text())
+    doc["tools"]["item_lookup"]["params"]["dataset"] = "demand_daily"
+    path.write_text(yaml.safe_dump(doc))
+    return load_test_mapping(path)
 
 
 def test_one_agents_read_does_not_cover_another_agents_change(tmp_path):
@@ -553,9 +564,9 @@ def test_one_agents_read_does_not_cover_another_agents_change(tmp_path):
     try:
         ctx = required(tmp_path)
         ctx = replace(ctx, settings=replace(
-            ctx.settings, demand_read=DemandRead("items", "sku", "site_id", 24, "value", 28)))
-        writer_a = load_test_mapping(mapping_file(tmp_path, name="made-up-writer-a", filename="a.yaml"))
-        writer_b = load_test_mapping(mapping_file(tmp_path, name="made-up-writer-b", filename="b.yaml"))
+            ctx.settings, demand_read=DemandRead("demand_daily", "sku", "site_id", 24, "value", 28, ALL_DAYS)))
+        writer_a = demand_mapping(tmp_path, "made-up-writer-a", "a.yaml")
+        writer_b = demand_mapping(tmp_path, "made-up-writer-b", "b.yaml")
         agents = [Agent(AGENT_ENV, TOKEN, writer_a), Agent(OTHER_ENV, OTHER_TOKEN, writer_b)]
         running = ThreadApp(GuardProxy(ctx, agents, Upstream(tools.url, KEY, timeout=5.0)).app())
         try:

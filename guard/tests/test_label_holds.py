@@ -13,6 +13,7 @@ import os
 import sqlite3
 import tempfile
 from collections import Counter
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -24,6 +25,7 @@ from hypothesis import given, settings
 from hypothesis import strategies as st
 
 import guard.guard
+import guard.holds
 from guard.approvals import approve, list_order, main, reject, resolve, waited
 from guard.approved import run_approved
 from guard.change_record import ChangeRecord, RecordError, read_state, start_change
@@ -54,6 +56,7 @@ from guard.tests.helpers import (
     spawn,
 )
 from guard.tests.message_helpers import Desk
+from guard.tests.review_scope import everything_in_review
 
 PLANNER = "demo-planner-1"
 HOUR, DAY, MICRO = timedelta(hours=1), timedelta(days=1), timedelta(microseconds=1)
@@ -78,7 +81,7 @@ def with_cutoffs(ctx, **cutoffs):
 
 
 def hold_of(ctx, hold_id=1):
-    with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
+    with ctx.holds.locked(ctx.clock(), ctx.audit, check_clock=False) as queue:
         return queue.get(hold_id)
 
 
@@ -106,6 +109,12 @@ def changes(ctx) -> list[tuple]:
 def holds(ctx) -> list[tuple]:
     with sqlite3.connect(ctx.record.path) as conn:
         return conn.execute("SELECT id, status, change_id FROM holds ORDER BY id").fetchall()
+
+
+def forget_values(ctx) -> None:
+    """Make every change row look as if it was made before the record kept values: NULL, valued at today's unit cost."""
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute("UPDATE changes SET value = NULL")
 
 
 def labels_of(decision) -> list[str]:
@@ -416,7 +425,7 @@ def test_what_counts_in_the_total(tmp_path, status, counts):
         propose(ctx, 70, "SKU1")
     else:
         with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
-            start_change(queue.conn, "SKU1", SITE, "2026-12", 10, 70, "t", ctx.clock())
+            start_change(queue.conn, "SKU1", SITE, "2026-12", 10, 70, "t", ctx.clock(), value=60.0)
         if status != "started":
             with sqlite3.connect(ctx.record.path) as conn:
                 conn.execute("UPDATE changes SET status = ?", (status,))
@@ -437,6 +446,7 @@ def test_another_months_raises_are_not_in_this_runs_total(tmp_path):
 def test_a_raise_is_blocked_when_the_total_cannot_be_added_up(tmp_path, gone):
     ctx = three(tmp_path, level=50)
     assert propose(ctx, 60, "SKU1")[0].allowed
+    forget_values(ctx)  # a change made with a stored value does not need today's cost, so this row has none
     others = [flat(50, sku="SKU2"), flat(50, sku="SKU3")]
     ctx = with_data(ctx, *gone(flat(50, sku="SKU1")), *others)
     decision, tool = propose(ctx, 51, "SKU2")
@@ -448,6 +458,7 @@ def test_a_raise_is_blocked_when_the_total_cannot_be_added_up(tmp_path, gone):
 
 
 def _child_raise(folder: str, barrier, sku: str) -> None:
+    everything_in_review()  # a spawned process has no fixture
     path = Path(folder) / "changes.sqlite"
     ctx = three(Path(folder), record=ChangeRecord.open(path))
     ctx = with_cutoffs(ctx, run_raise_value=100)
@@ -542,6 +553,38 @@ def test_a_level_that_moved_cancels_even_inside_the_limits(tmp_path):
     assert propose(ctx, 21)[0].hold_id == 2  # asking again makes a new hold
 
 
+def test_a_move_that_is_now_worth_more_cancels_and_says_both_values(tmp_path):
+    ctx = approved_a_raise(tmp_path)  # 11 units at a unit cost of 10: 110
+    ctx = with_data(ctx, flat(10, abc="A", cost=11.0))
+    cancelled(ctx, "the stock value of this move is now 121.0", "given for 110.0", "ask again")
+    assert changes(ctx) == []
+
+
+def test_a_cut_that_is_now_worth_more_cancels(tmp_path):
+    ctx = context(tmp_path, flat(80, cost=20.0))
+    assert held(ctx, 0) == 1 and hold_of(ctx).value_moved == 1600.0
+    approved(ctx)
+    ctx = with_data(ctx, flat(80, cost=249.0))
+    cancelled(ctx, "now 19920.0", "given for 1600.0", "ask again")
+    assert changes(ctx) == []
+
+
+def test_an_approval_that_has_no_stock_value_on_record_cancels(tmp_path):
+    ctx = approved_a_raise(tmp_path)
+    with sqlite3.connect(ctx.record.path) as conn:
+        conn.execute("UPDATE holds SET value_moved = NULL")
+    cancelled(ctx, "the stock value of this move is now 110.0", "no stock value on record", "ask again")
+
+
+@pytest.mark.parametrize("cost, value", [(10.0, 110.0), (9.5, 104.5)])
+def test_a_move_that_is_now_worth_the_same_or_less_runs_at_the_value_it_has_now(tmp_path, cost, value):
+    ctx = approved_a_raise(tmp_path)
+    ran, tool = run(with_data(ctx, flat(10, abc="A", cost=cost)))
+    assert ran.allowed and len(tool.calls) == 1 and ran.measures["value_moved"] == value
+    with sqlite3.connect(ctx.record.path) as conn:
+        assert conn.execute("SELECT value FROM changes").fetchall() == [(value,)]
+
+
 def test_limits_that_moved_cancel(tmp_path):
     ctx = approved_a_raise(tmp_path, value=80)
     ctx = with_data(ctx, item(daily=np.full(365, 5.0), level=10, abc="A", cost=10.0))  # cap 45
@@ -632,6 +675,72 @@ def test_a_pending_hold_past_its_deadline_says_which_deadline_passed(tmp_path):
     assert expired["person"] == PLANNER and PLANNER in expired["reason"]
 
 
+@contextmanager
+def waits_for_the_lock(monkeypatch, ctx, wait):
+    """The write lock is granted `wait` after it was asked for, and the guard's clock moves on meanwhile."""
+    real = guard.holds.transaction
+
+    @contextmanager
+    def late(path):
+        ctx.clock.now += wait
+        with real(path) as conn:
+            yield conn
+
+    monkeypatch.setattr(guard.holds, "transaction", late)
+    yield
+    monkeypatch.setattr(guard.holds, "transaction", real)
+
+
+def test_an_approval_that_runs_out_while_the_run_waits_for_the_lock_does_not_run(tmp_path, monkeypatch):
+    ctx = context(tmp_path, a_item(), hold_hours=24, approval_hours=24)
+    held(ctx, 21)
+    approved(ctx)
+    sent, tool = hold_of(ctx).args, FakeTool()
+    with waits_for_the_lock(monkeypatch, ctx, 25 * HOUR):
+        decision, _ = run_approved(MAPPING, 1, "propose_policy_change", sent, tool, ctx)
+    assert not decision.allowed and tool.calls == [] and changes(ctx) == []
+    assert holds(ctx) == [(1, "expired", None)]
+    [expired] = [line for line in audit_lines(ctx) if line["event"] == "expired"]
+    assert expired["at"] == (DEC_2026 + 25 * HOUR).isoformat()
+
+
+def test_an_approval_given_while_the_deadline_passes_in_the_wait_for_the_lock_is_refused(tmp_path, monkeypatch):
+    ctx = context(tmp_path, a_item(), hold_hours=24)
+    held(ctx, 21)
+    with waits_for_the_lock(monkeypatch, ctx, 25 * HOUR):
+        with pytest.raises(HoldError, match="too old to run"):
+            approve(ctx.settings, ctx.holds, ctx.audit, 1, PLANNER, ctx.clock)
+    assert holds(ctx) == [(1, "expired", None)]
+
+
+def test_an_approval_is_stamped_with_the_time_the_lock_was_granted(tmp_path, monkeypatch):
+    ctx = context(tmp_path, a_item(), hold_hours=24, approval_hours=24)
+    held(ctx, 21)
+    with waits_for_the_lock(monkeypatch, ctx, HOUR):
+        approve(ctx.settings, ctx.holds, ctx.audit, 1, PLANNER, ctx.clock)
+    assert hold_of(ctx).decided_at == (DEC_2026 + HOUR).isoformat()
+    assert hold_of(ctx).expires_at == DEC_2026 + 25 * HOUR
+
+
+def test_a_clock_that_breaks_under_the_lock_runs_nothing_and_the_hold_stays_approved(tmp_path):
+    ctx = context(tmp_path, a_item())
+    held(ctx, 21)
+    approved(ctx)
+    sent, tool, reads = hold_of(ctx).args, FakeTool(), []
+
+    def breaks_on_the_second_reading():
+        reads.append(1)
+        if len(reads) > 1:
+            raise OSError("made-up clock failure")
+        return DEC_2026
+
+    decision, _ = run_approved(MAPPING, 1, "propose_policy_change", sent, tool, replace(ctx, clock=breaks_on_the_second_reading))
+    assert not decision.allowed and tool.calls == [] and changes(ctx) == []
+    assert holds(ctx) == [(1, "approved", None)]
+    assert "nothing runs" in decision.reason and "OSError" in decision.reason
+    assert audit_lines(ctx)[-1]["event"] == "run" and audit_lines(ctx)[-1]["outcome"] == "block"
+
+
 def test_a_fresh_call_after_the_deadline_is_held_again(tmp_path):
     ctx = context(tmp_path, a_item(), hold_hours=24)
     held(ctx, 21)
@@ -676,6 +785,7 @@ def test_a_failed_check_before_the_queue_leaves_the_old_hold_listed(tmp_path):
 
 
 def _child_run_change(folder: str, barrier, out_file: str) -> None:
+    everything_in_review()
     ctx = context(Path(folder), a_item(), record=ChangeRecord.open(Path(folder) / "changes.sqlite"))
 
     def tool(**kwargs):
@@ -695,6 +805,7 @@ def test_an_approval_is_used_once_by_two_processes_at_once(tmp_path):
 
 
 def _child_dies_running(folder: str, barrier) -> None:
+    everything_in_review()
     ctx = context(Path(folder), a_item(), record=ChangeRecord.open(Path(folder) / "changes.sqlite"))
 
     def tool(**kwargs):
@@ -1058,10 +1169,26 @@ def play(folder: Path, steps, costs: dict, cutoff: float, seen: Counter) -> None
             elif want:
                 assert decision.outcome is Outcome.HOLD and tool.calls == [], decision.reason
                 assert set(held_for(decision)) == want, decision.reason
-                waiting.setdefault(decision.hold_id, (sku, model.levels[sku], new, want, ctx.clock.now + 24 * HOUR))
+                call = (sku, model.levels[sku], new)
+                same = [hold_id for hold_id, held_one in waiting.items() if held_one[:3] == call]
+                if same and want <= waiting[same[0]][3]:
+                    assert [decision.hold_id] == same  # nothing new: the same hold
+                else:  # a new reason for a person: the old hold is cancelled and a new one shows it
+                    for hold_id in same:
+                        assert hold_of(ctx, hold_id).status == "cancelled"
+                        del waiting[hold_id]
+                        seen["asked again with a new reason"] += 1
+                    assert decision.hold_id not in waiting
+                    waiting[decision.hold_id] = (*call, want, ctx.clock.now + 24 * HOUR)
                 seen.update(want)
             else:
                 assert decision.allowed and len(tool.calls) == 1, decision.reason
+                # The same call that waited for a person has now run by itself: its request is closed, not left waiting.
+                call = (sku, model.levels[sku], new)
+                for hold_id in [hold_id for hold_id, held_one in waiting.items() if held_one[:3] == call]:
+                    assert hold_of(ctx, hold_id).status == "cancelled"
+                    del waiting[hold_id]
+                    seen["cancelled by its own repeat"] += 1
                 model.ran(sku, new)
                 seen["automatic"] += 1
         elif waiting:

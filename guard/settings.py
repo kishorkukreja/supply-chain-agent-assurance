@@ -9,8 +9,7 @@ from pathlib import Path
 from typing import Callable
 from urllib.parse import urlparse
 
-import yaml
-
+from guard import strict_yaml
 from guard.documents import INTERNAL, SOURCES, Document, Documents
 from guard.labels import YEAR_DAYS, Cutoffs
 from guard.linked import LINKED_FORMULAS, LINKED_VALUES
@@ -22,16 +21,17 @@ KEYS = {"client", "ordering_interval_days", "channel_interval_days", "run_length
         "approvers", "max_hold_age_hours", "approval_valid_hours", "label_cutoffs", "demand_read",
         "synthetic_data", "clock_offset_days", "tracing", "documents", "memory", "read_filters",
         "min_days_between_changes",
-        "max_waiting_holds"}
+        "max_waiting_holds", "max_outside_review_holds"}
 OPTIONAL_KEYS = {"channel_interval_days", "synthetic_data", "clock_offset_days"}
 NO_LIMIT = "no_limit"
 NOT_REQUIRED = "not_required"
-DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours", "days_filter", "min_days"}
+DEMAND_READ_KEYS = {"dataset", "sku_filter", "site_filter", "max_age_hours", "days_filter", "min_days", "allowed_days"}
 NO_DOCUMENTS = "none"
 NO_MEMORY = "none"
 MEMORY_KEYS = {"kinds", "max_text_length"}
 DOCUMENTS_KEYS = {"list", "outside_hold_hours"}
 MAX_OUTSIDE_HOLD_HOURS = 8760
+MAX_REVIEW_HOURS = 24  # the longest a review can stay open (guard/reviews.py: MAX_HOURS). Here so settings need not import reviews
 SHA256 = re.compile(r"[0-9a-f]{64}")
 MAX_HOLD_HOURS = 8760  # one year
 MAX_DEMAND_READ_HOURS = 8760
@@ -62,6 +62,7 @@ class DemandRead:
     max_age_hours: int
     days_filter: str
     min_days: int
+    allowed_days: tuple[int, ...]  # the only day counts a read of the dataset may ask for
 
 
 @dataclass(frozen=True)
@@ -101,6 +102,7 @@ class ClientSettings:
     read_filters: ReadFilters  # a read is blocked unless these two filters name a known item and site
     min_days_between_changes: int  # a change sooner than this after the last one to the item and site waits (group 18)
     max_waiting_holds: int  # how many holds of one agent may wait for a person at once
+    max_outside_review_holds: int  # how many of those places holds with the outside_review label may use
     channel_interval_days: dict[str, int] = field(default_factory=dict)
     synthetic_data: bool = False
     clock_offset_days: int = 0  # fixed shift in days, allowed only when synthetic_data is true
@@ -125,7 +127,10 @@ def client_clock(settings: ClientSettings) -> Callable[[], datetime]:
 
 
 def load_settings(path: Path) -> ClientSettings:
-    doc = yaml.safe_load(Path(path).read_text())
+    try:
+        doc = strict_yaml.load(Path(path).read_text())
+    except strict_yaml.DuplicateKeyError as err:
+        raise SettingsError(f"{path}: {err}") from err
     if not isinstance(doc, dict):
         raise SettingsError(f"{path}: expected a YAML mapping at the top level")
     unknown = sorted(set(doc) - KEYS)
@@ -149,6 +154,10 @@ def load_settings(path: Path) -> ClientSettings:
     synthetic = _synthetic_data(path, doc.get("synthetic_data", False))
     offset = _clock_offset_days(path, doc.get("clock_offset_days", 0), synthetic)
     demand_read = _demand_read(path, doc["demand_read"])
+    max_waiting = _positive_int(path, "max_waiting_holds", doc["max_waiting_holds"])
+    outside = _positive_int(path, "max_outside_review_holds", doc["max_outside_review_holds"])
+    if outside > max_waiting:
+        raise SettingsError(f"{path}: max_outside_review_holds must be at most max_waiting_holds ({max_waiting}), got {outside}")
     return ClientSettings(
         client=str(doc["client"]),
         ordering_interval_days=_positive_int(path, "ordering_interval_days", doc["ordering_interval_days"]),
@@ -170,7 +179,8 @@ def load_settings(path: Path) -> ClientSettings:
         demand_read=demand_read,
         read_filters=_read_filters(path, doc["read_filters"], demand_read),
         min_days_between_changes=_positive_int(path, "min_days_between_changes", doc["min_days_between_changes"]),
-        max_waiting_holds=_positive_int(path, "max_waiting_holds", doc["max_waiting_holds"]),
+        max_waiting_holds=max_waiting,
+        max_outside_review_holds=outside,
         channel_interval_days={str(ch): _positive_int(path, f"channel_interval_days.{ch}", days) for ch, days in channels.items()},
         synthetic_data=synthetic,
         clock_offset_days=offset,
@@ -245,7 +255,21 @@ def _demand_read(path: Path, value: object) -> str | DemandRead:
         max_age_hours=hours,
         days_filter=_nonempty_text(path, "demand_read.days_filter", value["days_filter"]),
         min_days=days,
+        allowed_days=_allowed_days(path, value["allowed_days"], days),
     )
+
+
+def _allowed_days(path: Path, value: object, min_days: int) -> tuple[int, ...]:
+    """A list that is not empty and has no repeats, of whole numbers from min_days to MAX_DEMAND_READ_DAYS."""
+    problem = f"demand_read.allowed_days must be a list of whole numbers from {min_days} to {MAX_DEMAND_READ_DAYS}, with no repeats"
+    if not isinstance(value, list) or not value:
+        raise SettingsError(f"{path}: {problem}; got {value!r}")
+    for days in value:
+        if isinstance(days, bool) or not isinstance(days, int) or not min_days <= days <= MAX_DEMAND_READ_DAYS:
+            raise SettingsError(f"{path}: {problem}; got {days!r}")
+    if len(set(value)) != len(value):
+        raise SettingsError(f"{path}: {problem}; got {value!r}")
+    return tuple(value)
 
 
 def _read_filters(path: Path, value: object, demand_read: str | DemandRead) -> ReadFilters:
@@ -276,9 +300,12 @@ def _documents(path: Path, value: object) -> Documents:
     if not isinstance(value["list"], dict):
         raise SettingsError(f"{path}: documents.list must be a mapping of document ID to its entry")
     hours = value["outside_hold_hours"]
-    if isinstance(hours, bool) or not isinstance(hours, int) or not 1 <= hours <= MAX_OUTSIDE_HOLD_HOURS:
-        raise SettingsError(f"{path}: documents.outside_hold_hours must be a whole number from 1 to "
-                            f"{MAX_OUTSIDE_HOLD_HOURS}; got {hours!r}")
+    if isinstance(hours, bool) or not isinstance(hours, int) or not MAX_REVIEW_HOURS <= hours <= MAX_OUTSIDE_HOLD_HOURS:
+        # A review can stay open for MAX_REVIEW_HOURS, and a change must stay held at least until the review in which
+        # the outside document was read has closed. The hours alone give that, so they may not be fewer.
+        raise SettingsError(f"{path}: documents.outside_hold_hours must be a whole number from {MAX_REVIEW_HOURS} to "
+                            f"{MAX_OUTSIDE_HOLD_HOURS}, because a review can stay open for {MAX_REVIEW_HOURS} hours and a "
+                            f"change must stay held at least until the review the read happened in has closed; got {hours!r}")
     return Documents(tuple(_document(path, name, spec) for name, spec in value["list"].items()), hours)
 
 

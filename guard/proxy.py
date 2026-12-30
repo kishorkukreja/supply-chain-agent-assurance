@@ -24,26 +24,28 @@ from typing import Any
 
 import anyio
 import uvicorn
-import yaml
 from mcp.server.lowlevel import Server
 import mcp.types as types
 
+from guard import strict_yaml
 from guard.audit import AuditLog, ToolRanError, entry
-from guard.change_record import ChangeRecord
+from guard.approvals import shown
+from guard.change_record import ChangeRecord, Connection
 from guard.documents import DocumentRefused
 from guard.guard import (
-    DOCUMENT_ACTION, READ_MEMORY_ACTION, SAVE_MEMORY_ACTION, Effect, GuardContext, Outcome, guarded_call, load_actions,
-    load_mapping, needs_read_back, needs_returns,
-    read_clock,
+    DOCUMENT_ACTION, READ_MEMORY_ACTION, SAVE_MEMORY_ACTION, Effect, GuardContext, MappingError, Outcome,
+    check_demand_reads, guarded_call, load_actions, load_mapping, needs_read_back, needs_returns, read_clock,
 )
 from guard.holds import HoldQueue, same_name
 from guard.memory import MemoryRefused, saved_reply
 from guard.planning_data import load_planning_data
+from guard.read_record import check_tables
+from guard.reviews import add_table, read_reviews
 from guard.runner import Runner
 from guard.server_calls import checked_call
 from guard.settings import REPO_DIR, ClientSettings, client_clock, load_settings
 from guard.suppliers import SupplierList
-from guard.tool_pins import split_tools
+from guard.tool_pins import check_pins, split_tools
 from guard.tracing import GuardTracing, parse_traceparent, request_traceparent
 from guard.upstream import Upstream
 
@@ -66,9 +68,21 @@ class Agent:
     mapping: Any = None
 
 
+# Without this, the library runs our tools/list handler (so asks the tool server) before every call that has
+# arguments, to check Mcp-Param-* headers, even for a tool the agent may not use. The guard judges the arguments only,
+# and it neither reads nor forwards Mcp-Param-* headers.
+def _no_param_schema(tool_name: str) -> None:
+    return None
+
+
 class GuardProxy:
     def __init__(self, context: GuardContext, agents: list[Agent], upstream: Upstream,
                  tracing: GuardTracing | None = None):
+        for agent in agents:
+            try:
+                check_demand_reads(agent.mapping, context.settings)
+            except MappingError as err:
+                raise ProxyConfigError(f"agent {agent.token_env}: {err}") from err
         self.context = context
         self.agents = agents
         self.upstream = upstream
@@ -79,7 +93,7 @@ class GuardProxy:
 
     def app(self) -> Any:
         server = Server(
-            "supply-chain-guard", version="0.1",
+            "supply-chain-guard", version="0.1", get_tool_input_schema=_no_param_schema,
             on_list_tools=self._list_tools, on_call_tool=self._call_tool,
         )
         return _auth_wrapper(server.streamable_http_app(stateless_http=True), self.agents)
@@ -182,7 +196,8 @@ class GuardProxy:
 
         try:
             decision, result = await anyio.to_thread.run_sync(
-                lambda: guarded_call(agent.mapping, name, arguments, tool_fn, self.context, trace_id),
+                lambda: guarded_call(agent.mapping, name, arguments, tool_fn, self.context, trace_id,
+                                     pin_check=lambda: check_pins(agent.mapping, name, self.upstream.list_tools)),
                 abandon_on_cancel=False, limiter=self.limiter,
             )
         except ToolRanError:
@@ -302,7 +317,10 @@ def _auth_wrapper(app: Any, agents: list[Agent]) -> Any:
 
 
 def load_agents(path: Path, approvers: tuple[str, ...], tool_key: str) -> list[Agent]:
-    doc = yaml.safe_load(Path(path).read_text())
+    try:
+        doc = strict_yaml.load(Path(path).read_text())
+    except strict_yaml.DuplicateKeyError as err:
+        raise ProxyConfigError(f"{path}: {err}") from err
     if not isinstance(doc, dict) or set(doc) != {"agents"} or not isinstance(doc["agents"], list) or not doc["agents"]:
         raise ProxyConfigError(f"{path}: expected one non-empty 'agents' list and no other keys")
     actions = load_actions()
@@ -354,8 +372,9 @@ def create_stores(settings: ClientSettings) -> None:
         raise ProxyConfigError(f"refusing to create stores because these already exist: {', '.join(existing)}")
     ChangeRecord.create(settings.record_path)
     HoldQueue.create(settings.record_path)
+    add_table(settings.record_path)
     AuditLog.create(settings.audit_path, clock_offset_days=settings.clock_offset_days)
-    print(f"created change record and hold queue in {settings.record_path}")
+    print(f"created change record, hold queue, outside read record and reviews table in {settings.record_path}")
     print(f"created audit log {settings.audit_path}")
 
 
@@ -371,6 +390,19 @@ def open_context(settings: ClientSettings, data_dir: Path) -> GuardContext:
     except Exception as err:
         raise ProxyConfigError(f"guard stores cannot be used: {err}; a person's one-time setup uses --create-stores") from err
     data = load_planning_data(data_dir, settings.history_days)
+    try:
+        with Connection(settings.record_path) as conn:
+            read_reviews(conn, settings.client)
+    except Exception as err:  # reads work without it; a safety stock change is blocked until it is usable
+        print(f"guard proxy: the reviews record cannot be used, so every safety stock change will be blocked until it "
+              f"is repaired or added: {shown(str(err) or type(err).__name__)}", file=sys.stderr)
+    try:
+        with Connection(settings.record_path) as conn:
+            check_tables(conn)
+    except Exception as err:  # data reads work without it; a change, an outside read and a note are blocked until it is usable
+        print(f"guard proxy: the record of outside reads and of the guard's clock cannot be used, so every safety stock "
+              f"change, outside document read and note call is blocked until it is added; data reads still work: "
+              f"{shown(str(err) or type(err).__name__)}", file=sys.stderr)
     return GuardContext(data, settings, record, client_clock(settings), audit, holds,
                         SupplierList(data_dir / "suppliers.csv"))
 

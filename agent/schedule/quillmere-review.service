@@ -1,11 +1,18 @@
-# install.sh fills in the names between @ signs.
+# install.sh fills in the names between @ signs. WorkingDirectory takes no quotes, and a path with a space is fine there.
 [Unit]
 Description=Scheduled safety stock review of Quillmere Brands (made-up data)
 
 [Service]
 Type=oneshot
 Environment="PATH=@NODE_DIR@:/usr/bin:/bin"
-ExecStart="@AGENT_DIR@/scheduled.sh" "@ENV_FILE@" --tokens "@TOKEN_FILE@" --guard-url "@GUARD_URL@"
-# A stop signals the agent alone, which ends the running review and records it.
+WorkingDirectory=@REPO_DIR@
+# The launcher opens a review of the scheduled items for 2 hours, runs scheduled.sh, and closes that review when it ends.
+ExecStart="@PYTHON@" -m guard.reviews --client "@REPO_DIR@/guard/clients/quillmere.yaml" \
+  run --agents "@REPO_DIR@/guard/agents/quillmere.yaml" --team quillmere-review \
+  --items-file "@AGENT_DIR@/scheduled-items.json" --hours 2 --as "quillmere-review.service" -- \
+  "@AGENT_DIR@/scheduled.sh" "@ENV_FILE@" --tokens "@TOKEN_FILE@" --guard-url "@GUARD_URL@"
+# A stop signals the launcher alone. It passes the signal on, the agent ends the running review and records it, and then
+# the launcher closes the guard's review. After TimeoutStopSec what is left is killed, and a review of a launcher that
+# was killed stays open until it expires.
 KillMode=mixed
 TimeoutStopSec=90

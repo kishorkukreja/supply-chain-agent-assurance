@@ -1,3 +1,4 @@
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["guard/tests", "quillmere-brands/tests", "agent/tests"]
+markers = ["real_reviews: use the real review record, not the \"everything is in review\" stand-in (guard/tests/review_scope.py)"]

@@ -166,8 +166,11 @@ def test_wrong_sums_in_a_reason_are_unmatched(tmp_path):
 
 
 def ramp_average(days: int) -> str:
-    """Demand on day i (0 to 364) is 3.01 + 0.37 i, so the last `days` days average the middle of them."""
-    return f"{3.01 + 0.37 * (364 - (days - 1) / 2):.3f}"
+    """Demand on day i (0 to 364) is 3.01 + 0.37 i, so the last `days` days average the middle of them.
+
+    No zero at the end, as the tools write it: 136.580 could also mean 136,580, so the guard does not read it.
+    """
+    return f"{3.01 + 0.37 * (364 - (days - 1) / 2):.3f}".rstrip("0").rstrip(".")
 
 
 def judge_ramp(tmp_path, numbers: list[str]):

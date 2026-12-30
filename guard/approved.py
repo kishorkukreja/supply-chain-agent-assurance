@@ -1,8 +1,12 @@
 """run_approved (day 05): run a held call once, with exactly what a named person approved.
 
 It imports from guard.py and never the other way round. Order:
-  1. one transaction: expire old approved holds; the hold must be this agent's and approved; the call, the approver
-     and every guard check must still match what was approved; for a safety stock change the limits must still pass, the current
+  0. with a `pin_check`: one transaction that finds the hold and checks it is the caller's and still approved, then
+     leaves having written nothing; then the check, outside any transaction; then the clock is read again;
+  1. one transaction, whose time is the clock read once its write lock is held, so the time spent waiting for the lock
+     counts against the deadline: the clock must not be behind the latest time the guard has seen (guard/read_record.py),
+     or the hold stays approved and nothing runs; expire old approved holds; the hold must be this agent's and approved;
+     the call, the approver and every guard check must still match what was approved; for a safety stock change the limits must still pass, the current
      level must be the one the person saw and no new hold label may have appeared; then reserve the run in the change
      record, mark the hold running and write the run line;
   2. run the tool once, with the arguments stored in the hold;
@@ -42,12 +46,14 @@ from guard.guard import (
     unlogged,
 )
 from guard.holds import Hold, QueueTransaction, same_name
-from guard.labels import hold_labels
+from guard.labels import new_hold_labels
+from guard.tool_pins import PinProblem
 
 
 def run_approved(
     mapping: AgentMapping, hold_id: int, tool: str, args: dict[str, Any], tool_fn: Callable[..., Any],
-    context: GuardContext, trace_id: str | None = None,
+    context: GuardContext, trace_id: str | None = None, pin_check: Callable[[], PinProblem | None] | None = None,
+    pin_logged: set[tuple[int, str, str]] | None = None,
 ) -> tuple[Decision, Any]:
     """Run hold `hold_id` if it is approved and `tool` and `args` are what was approved. Else (decision, None).
 
@@ -56,6 +62,13 @@ def run_approved(
     or client, a hold that is not approved, a clock or a log that cannot be used change nothing. Another agent or client
     learns nothing about the hold, and its line carries the caller's own agent, client and arguments. What happens after
     the tool ran is reported as by guarded_call.
+
+    `pin_check` checks the hold's tool (guard/tool_pins.py). It runs once, outside any transaction, after a first look at
+    the hold and before the clock is read again for the claim, so an approval that runs out meanwhile is expired and not
+    run. A problem leaves the hold approved and unsent, after a second look at the hold in one transaction: one that is
+    no longer approved is refused as that. Its line is written in that transaction once for each (hold id, tool, seen) in
+    `pin_logged`, which the caller keeps from one try to the next, and the key is added only after the commit. None means
+    the caller does not check the tool, and it is not covered.
     """
     args, inexact = own_args(args)
     number = hold_id if type(hold_id) is int else None
@@ -65,30 +78,58 @@ def run_approved(
     call = Trail(context, context.settings.client, mapping.agent, args, inexact is None, trace_id)
     now, clock_problem = read_clock(context)
 
-    def write_call(line: Decision) -> None:
-        call.write(line, now, event="run")
+    if pin_check is not None and clock_problem is None:
+        refused = _pin_step(context, now, hold_id, call, asked, trace_id, pin_check, pin_logged)
+        if refused is not None:
+            return refused, None
+        now, clock_problem = read_clock(context)  # the check took time, and the claim must judge the deadline by now
 
     if clock_problem is not None:
         refused = blocked(asked, clock_problem)
         try:
-            write_call(refused)
+            call.write(refused, now, event="run")
         except AuditError as err:
             return unlogged(refused, err), None
         return refused, None
 
+    def claim(queue: QueueTransaction, hold: Hold) -> tuple[Decision, Hold]:
+        return _claim(queue, hold, mapping, tool, args, inexact, context, trace_id)
+
+    decision, hold = _in_queue(context, now, hold_id, call, asked, trace_id, claim)
+    if not decision.allowed:
+        return decision, None
+    return decision, _run_claimed(hold, decision, tool_fn, context, trace_id)
+
+
+Step = Callable[[QueueTransaction, Hold], tuple[Decision | None, Hold]]
+
+
+def _in_queue(
+    context: GuardContext, now: datetime, hold_id: int, call: Trail, asked: Decision, trace_id: str | None, step: Step,
+) -> tuple[Decision | None, Hold | None]:
+    """In one write transaction: find the hold, check it is the caller's, and let `step` act on it.
+
+    The transaction's time is the clock read once its write lock is held (`queue.now`). Everything inside uses it: the
+    expiry, the checks, the claim and the lines. `now`, an earlier reading, is only for the line of a refusal after a
+    rollback. Returns the decision and the hold. The decision is None only when `step` returned None, found nothing to
+    refuse and wrote nothing. Any failure rolls the transaction back and is a refusal.
+    """
     decision, hold = asked, None
     try:
-        with context.holds.locked(now, context.audit) as queue:
+        with context.holds.locked(context.clock, context.audit) as queue:
             hold = queue.get(hold_id)
             if hold is None:
                 decision = blocked(asked, f"there is no hold #{safe_repr(hold_id)}, so nothing runs")
-                write_call(decision)
+                call.write(decision, queue.now, event="run")
             elif not _made_by(hold, call):  # before the status, and the caller is told nothing about the hold
                 decision = blocked(asked, f"hold #{hold.id} was not made by this agent for this client, so nothing runs")
-                write_call(replace(decision, reason=f"{decision.reason}; it belongs to agent {hold.agent!r} of client "
-                                                    f"{hold.client!r}"))
+                call.write(replace(decision, reason=f"{decision.reason}; it belongs to agent {hold.agent!r} of client "
+                                                    f"{hold.client!r}"), queue.now, event="run")
             else:
-                decision, hold = _claim(queue, hold, mapping, tool, args, inexact, context, now, trace_id)
+                stepped, hold = step(queue, hold)
+                if stepped is None:
+                    return None, hold
+                decision = stepped
     except AuditError as err:
         return unlogged(asked, err), None
     except BaseException as err:
@@ -96,13 +137,57 @@ def run_approved(
         if decision.allowed:
             reason += "; the claim was not committed, so the line that allowed it does not stand"
         refused = blocked(decision, reason)
-        write = write_call
-        if hold is not None and _made_by(hold, call):
-            write = lambda line: _trail(context, hold, trace_id).write(line, now, event="run")
-        return log_block(write, refused, err), None
-    if not decision.allowed:
-        return decision, None
-    return decision, _run_claimed(hold, decision, tool_fn, context, trace_id)
+        trail = _trail(context, hold, trace_id) if hold is not None and _made_by(hold, call) else call
+        return log_block(lambda line: trail.write(line, now, event="run"), refused, err), None
+    return decision, hold
+
+
+def _pin_step(
+    context: GuardContext, now: datetime, hold_id: int, call: Trail, asked: Decision, trace_id: str | None,
+    pin_check: Callable[[], PinProblem | None], pin_logged: set[tuple[int, str, str]] | None,
+) -> Decision | None:
+    """The refusal, or None when the hold is the caller's, still approved, and its tool is as reviewed."""
+
+    def look(queue: QueueTransaction, hold: Hold) -> tuple[Decision | None, Hold]:
+        return _refused_as_it_is(queue, hold, trace_id), hold
+
+    refused, hold = _in_queue(context, now, hold_id, call, asked, trace_id, look)
+    if refused is not None:
+        return refused
+    problem = pin_check()
+    if problem is None:
+        return None
+    return _pin_refusal(context, now, hold_id, call, asked, trace_id, problem, pin_logged)
+
+
+def _pin_refusal(
+    context: GuardContext, now: datetime, hold_id: int, call: Trail, asked: Decision, trace_id: str | None,
+    problem: PinProblem, pin_logged: set[tuple[int, str, str]] | None,
+) -> Decision:
+    """Look at the hold again, in one transaction, now that the check has found a problem.
+
+    A hold that is no longer approved (a person rejected it, or it ran out during the check) is refused as that, with
+    its own line, and never described as staying approved. Otherwise the hold stays approved, and the line that says so
+    is written in the same transaction, once for each tool and version seen. It is remembered only after the commit.
+    """
+    key = (hold_id, problem.tool, problem.seen)
+    wrote = False
+
+    def refuse(queue: QueueTransaction, hold: Hold) -> tuple[Decision, Hold]:
+        nonlocal wrote
+        gone = _refused_as_it_is(queue, hold, trace_id)
+        if gone is not None:
+            return gone, hold
+        refused = blocked(_decision_of(hold), f"hold #{hold.id} stays approved and nothing runs: {problem.reason}")
+        if pin_logged is None or key not in pin_logged:
+            queue.line(_with_trace(hold, trace_id), "run", "block", refused.reason)
+            wrote = True
+        return refused, hold
+
+    refused, hold = _in_queue(context, now, hold_id, call, asked, trace_id, refuse)
+    if wrote and hold is not None and pin_logged is not None:
+        pin_logged.add(key)  # the transaction committed: `_in_queue` gives no hold back when it failed
+    return refused
 
 
 def _made_by(hold: Hold, call: Trail) -> bool:
@@ -112,19 +197,18 @@ def _made_by(hold: Hold, call: Trail) -> bool:
 
 def _claim(
     queue: QueueTransaction, hold: Hold, mapping: AgentMapping, tool: str, args: Any, inexact: str | None,
-    context: GuardContext, now: datetime, trace_id: str | None,
+    context: GuardContext, trace_id: str | None,
 ) -> tuple[Decision, Hold]:
     """Refuse, cancel, or mark running, inside the queue's transaction. Every branch writes its line there.
 
-    Returns the decision and the hold as it now stands.
+    The time is the queue's, read once the write lock was held. Returns the decision and the hold as it now stands.
     """
-    decision = Decision(Outcome.BLOCK, "", hold.tool, hold.action, Effect(hold.effect), hold.params, hold.id, hold.labels)
-    lines = replace(hold, trace_id=trace_id if isinstance(trace_id, str) else None)  # this call's trace, not the first
-    problem = _left_as_it_is(hold, now)
-    if problem is not None:
-        queue.line(lines, "run", "block", problem)
-        return blocked(decision, problem), hold
-    found = _recheck(queue, hold, mapping, tool, args, inexact, context, now)
+    refused = _refused_as_it_is(queue, hold, trace_id)
+    if refused is not None:
+        return refused, hold
+    decision = _decision_of(hold)
+    lines = _with_trace(hold, trace_id)
+    found = _recheck(queue, hold, mapping, tool, args, inexact, context)
     if found.judged is not None:  # a safety stock change: the run line carries what was worked out now
         decision = replace(decision, labels=found.judged.labels, measures=found.judged.measures)
     now_lines = replace(lines, labels=decision.labels)
@@ -137,9 +221,32 @@ def _claim(
     change_id = None
     if found.proposal is not None:
         p = found.proposal
-        change_id = start_change(queue.conn, p.sku, p.site, p.run, found.current_level, p.new_value, hold.tool, now)
+        change_id = start_change(queue.conn, p.sku, p.site, p.run, found.current_level, p.new_value, hold.tool, queue.now,
+                                 value=found.judged.measures["value_moved"])
     claimed = queue.move(now_lines, "running", reason, change_id=change_id, measures=decision.measures)  # writes the run line
     return replace(decision, outcome=Outcome.ALLOW, reason=reason), claimed
+
+
+def _decision_of(hold: Hold) -> Decision:
+    return Decision(Outcome.BLOCK, "", hold.tool, hold.action, Effect(hold.effect), hold.params, hold.id, hold.labels)
+
+
+def _own_trace(trace_id: str | None) -> str | None:
+    return trace_id if isinstance(trace_id, str) else None
+
+
+def _with_trace(hold: Hold, trace_id: str | None) -> Hold:
+    """The hold with this call's trace, not the first one, for the lines of this call."""
+    return replace(hold, trace_id=_own_trace(trace_id))
+
+
+def _refused_as_it_is(queue: QueueTransaction, hold: Hold, trace_id: str | None) -> Decision | None:
+    """The refusal, with its line, if the caller's own hold cannot be claimed and is left as it is. Else None."""
+    problem = _left_as_it_is(hold, queue.now)
+    if problem is None:
+        return None
+    queue.line(_with_trace(hold, trace_id), "run", "block", problem)
+    return blocked(_decision_of(hold), problem)
 
 
 def _left_as_it_is(hold: Hold, now: datetime) -> str | None:
@@ -165,13 +272,13 @@ class _Recheck:
 
 def _recheck(
     queue: QueueTransaction, hold: Hold, mapping: AgentMapping, tool: str, args: Any, inexact: str | None,
-    context: GuardContext, now: datetime,
+    context: GuardContext,
 ) -> _Recheck:
     """Check that the approval still covers this call, with the current mapping, data and change record."""
     problem = _call_changed(hold, tool, args, inexact, context)
     if problem is not None:
         return _Recheck(problem)
-    decision, held = judge(mapping, hold.tool, copy.deepcopy(hold.args), None, context, now, None)
+    decision, held = judge(mapping, hold.tool, copy.deepcopy(hold.args), None, context, queue.now, None)
     if decision.outcome is Outcome.BLOCK:
         return _Recheck(f"the guard's checks no longer pass: {decision.reason}")
     proposal = held if isinstance(held, Proposal) else None
@@ -202,12 +309,19 @@ def _call_changed(hold: Hold, tool: str, args: Any, inexact: str | None, context
 def _recheck_change(
     queue: QueueTransaction, hold: Hold, proposal: Proposal, decision: Decision, context: GuardContext, team: str,
 ) -> _Recheck:
-    """The limits against the record as it is now, the level the person saw, and no new reason for a person.
+    """The limits against the record as it is now, the level and stock value the person saw, and no new reason for a person.
 
-    A label that has gone, or a new automatic one, changes nothing.
+    The value may be lower than the one approved, never higher: a change of the unit cost cannot make a move bigger than
+    the one a person looked at.
+
+    A new reason is a hold label the hold was made without, or one more outside document on `outside_document_read`
+    (guard.labels.new_hold_labels). Reads are counted up to the time the hold was made, so a document read after that
+    time does not cancel the approval here: asking the same change again does (guard._hold_change). A label that has
+    gone, or a new automatic one, changes nothing. The reviews are read on the queue's own connection,
+    as they stood when the hold was made.
     """
     state = read_state(queue.conn, proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
-    judged, current = assess(context, proposal, state, decision, agent=hold.agent, team=team,
+    judged, current = assess(context, proposal, state, decision, agent=hold.agent, team=team, conn=queue.conn,
                              asked_at=hold.created_at)
     if judged.outcome is Outcome.BLOCK:
         return _Recheck(f"the guard's checks no longer pass: {judged.reason}", judged)
@@ -215,8 +329,11 @@ def _recheck_change(
     if current != approved_level:
         return _Recheck(f"the current level is now {current}, not the {approved_level} the approval was given for; ask "
                         "again", judged)
-    seen = {label.get("name") for label in hold_labels(hold.labels)}
-    new = [label for label in hold_labels(judged.labels) if label["name"] not in seen]
+    value, seen = judged.measures["value_moved"], hold.value_moved
+    if seen is None or value > seen:
+        was = "the approval has no stock value on record" if seen is None else f"the approval was given for {seen}"
+        return _Recheck(f"the stock value of this move is now {value}, and {was}; ask again", judged)
+    new = new_hold_labels(hold.labels, judged.labels)
     if new:
         named = "; ".join(f"{label['name']}: {label['reason']}" for label in new)
         return _Recheck(f"there is a new reason for a person that the approval did not cover ({named}); ask again", judged)
@@ -263,8 +380,8 @@ def _copy_for_tool(hold: Hold) -> dict[str, Any]:
 
 def _never_started(error: BaseException, hold: Hold, context: GuardContext) -> None:
     """The guard failed before it could call the tool, so the claimed hold is cancelled, not left as running."""
-    try:
-        with context.holds.locked(context.clock(), context.audit) as queue:
+    try:  # records what already happened, like finish: a clock that is behind does not stop it
+        with context.holds.locked(context.clock, context.audit, check_clock=False) as queue:
             queue.move(queue.get(hold.id), "cancelled",
                        f"hold #{hold.id} is cancelled: the tool was never started ({type(error).__name__})")
     except Exception as err:

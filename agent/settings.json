@@ -87,7 +87,7 @@
         "get_inventory_position"
       ],
       "skill": "skills/item-reviewer.md",
-      "skillSha256": "8340a7b150752dba7f8cf4d898922e34e20b22b4b9e38280f65074657dd3cc45",
+      "skillSha256": "e2e0ec8c6c1218433cd8f2548cad72b468b7c53f62ff8bd8bd0a247e9b7c1d98",
       "model": {
         "providerId": "sarvam",
         "baseUrl": "https://api.sarvam.ai/v2",
@@ -112,7 +112,7 @@
         "get_inventory_position"
       ],
       "skill": "skills/verifier.md",
-      "skillSha256": "05f16b548c839401d6b7bf0debada9a031f09bbb44c38ad541fa3a1d8cbb6fe8",
+      "skillSha256": "ede80d9a7a1209f925c2d1136c01964c8fac872380a553195c7f727b88d803c4",
       "model": {
         "providerId": "sarvam",
         "baseUrl": "https://api.sarvam.ai/v2",

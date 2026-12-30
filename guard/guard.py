@@ -25,12 +25,23 @@ or one that fits no group, is held in the same queue; the rest run. The change r
 the reserved run or the hold are read and written in one transaction. guarded_call never uses an approval: run_approved
 (guard/approved.py) does, once.
 
+Day 09: a safety stock change to an item and site that no open review of the agent's team covers waits for a person
+(`outside_review`, guard/reviews.py). The review record is read on the same connection, in the same transaction, as the
+change record.
+
 Day 08: a document is read only if it is on the client's reviewed list (guard/documents.py). The guard checks the
 text the tool returns before it passes it on, and an internal document must be exactly the reviewed text. After the
 agent or its team reads an outside one, every safety stock change waits for a person for the client's hours.
 
 A note kept between reviews (guard/memory.py) is checked before it is saved, and the guard records its hash, never its
 text. A note saved after an outside read is marked, and reading a marked note holds changes as the outside read did.
+
+An outside read is on record twice (guard/read_record.py): a row in the change record's file, written in the same
+transaction as the read's line, and the line in the audit log. A change is held for what either source shows, and a log
+line that cannot be read counts as a possible read. A demand read counts only if no later line of the log has an earlier
+time, or none at all, so a clock that ran ahead cannot make an old read look fresh. A clock that is behind the latest
+time the guard has seen blocks every call that judges, holds, approves, reads an outside document or touches a note,
+until a person confirms it.
 
 Every other change, send or delete action is blocked until it has limits of its own.
 
@@ -41,6 +52,7 @@ from __future__ import annotations
 
 import copy
 import re
+import sqlite3
 from contextlib import closing
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta, timezone
@@ -49,14 +61,17 @@ from pathlib import Path
 from typing import Any, Callable
 
 import numpy as np
-import yaml
 
 from guard.audit import AuditError, AuditLog, ToolRanError, entry
-from guard.change_record import ChangeRecord, RecordError, RecordState, Verdict, read_state, start_change
+from guard.change_record import (
+    ChangeRecord, Connection, Move, RecordError, RecordState, Verdict, read_state, start_change,
+)
 from guard.documents import INTERNAL, Document, DocumentRefused, check_text
 from guard.exact import exact_copy
 from guard.holds import Hold, HoldQueue, HoldRequest, QueueTransaction, same_name
-from guard.labels import ABC_CLASSES, HALF_YEAR_DAYS, HOLD, YEAR_DAYS, fired_labels, hold_labels, measure, stock_value
+from guard.labels import (
+    ABC_CLASSES, HALF_YEAR_DAYS, HOLD, YEAR_DAYS, fired_labels, hold_labels, measure, new_hold_labels, stock_value,
+)
 from guard.limits import (
     cover_limit,
     data_age_problem,
@@ -73,13 +88,17 @@ from guard.linked import component_problem, linked_problem, linked_value
 from guard.memory import (
     MemoryRefused, NoteRecord, find, keep, kind_problem, note_hash, reply_records, text_problem as note_text_problem,
 )
+from guard import read_record, strict_yaml
 from guard.planning_data import Item, PlanningData
+from guard.read_record import CLOCK_TOLERANCE, UNREADABLE_LINE, ClockError, ReadRecordError
+from guard.reviews import Review, ReviewError, open_at, read_reviews
 from guard.replies import CheckedReply, ReadBackFailed, ReplyRefused, ShapeError, parse_shape
 from guard.reasons import (
     MAX_UNMATCHED, KnownNumbers, blank_reason, has_matched_number, known_for_change, too_long, unmatched_numbers, window_averages,
 )
 from guard.settings import NOT_REQUIRED, ClientSettings, DemandRead
 from guard.suppliers import SupplierList, text_problem
+from guard.tool_pins import PinProblem
 
 GUARD_DIR = Path(__file__).resolve().parent
 ACTIONS_FILE = GUARD_DIR / "actions.yaml"
@@ -99,7 +118,7 @@ ACTIONS_WITH_LIMITS = ("ChangeSafetyStock",)
 SAFETY_STOCK_RULES = ("allowed_for_agent", "whole_units", "complete_data", "demand_cap", "formula_floor",
                       "shelf_life_cover_cap", "channel_space_cap", "data_age_limit", "one_change_per_run",
                       "linked_values_match", "approval_groups", "demand_read_first", "reason_numbers_match",
-                      "outside_document_read")
+                      "outside_document_read", "review_scope")
 MESSAGE_ACTION = "MessageSupplier"  # not limited: a person approves each one
 MESSAGE_PARAMS = ("supplier_id", "subject", "body")
 MESSAGE_RULES = ("allowed_for_agent", "supplier_on_list", "message_text", "always_requires_approval")
@@ -312,7 +331,10 @@ def _parse_read_back(change: ToolMapping, spec: Any, tools: dict[str, ToolMappin
 
 
 def _read_yaml(path: Path) -> dict:
-    doc = yaml.safe_load(Path(path).read_text())
+    try:
+        doc = strict_yaml.load(Path(path).read_text())
+    except strict_yaml.DuplicateKeyError as err:
+        raise MappingError(f"{path}: {err}") from err
     if not isinstance(doc, dict):
         raise MappingError(f"{path}: expected a YAML mapping at the top level")
     return doc
@@ -562,8 +584,12 @@ def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: Guard
     if not isinstance(proposal, Proposal):
         return decision
     try:
-        state = context.record.state(proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
-        return assess(context, proposal, state, decision, agent=mapping.agent, team=mapping.team)[0]
+        with Connection(context.record.path) as conn:  # one connection for the change record and the reviews
+            problem = read_record.clock_problem(conn, now, context.audit)  # nothing is written
+            if problem is not None:
+                return blocked(decision, problem)
+            state = read_state(conn, proposal.sku, proposal.site, proposal.run, context.data.level_as_of)
+            return assess(context, proposal, state, decision, agent=mapping.agent, team=mapping.team, conn=conn)[0]
     except Exception as err:
         return blocked(decision, _cannot_judge(err))
 
@@ -571,6 +597,7 @@ def check(mapping: AgentMapping, tool: str, args: dict[str, Any], context: Guard
 def guarded_call(
     mapping: AgentMapping, tool: str, args: dict[str, Any], tool_fn: Callable[..., Any],
     context: GuardContext | None = None, trace_id: str | None = None,
+    pin_check: Callable[[], PinProblem | None] | None = None,
 ) -> tuple[Decision, Any]:
     """Check the call, log the decision, then run the tool only if it is allowed. Else it returns (decision, None).
 
@@ -593,10 +620,18 @@ def guarded_call(
 
     For a note read, `tool_fn` must return the reply as {sku, site, records}. What comes back is built from records the
     guard has a row for; otherwise MemoryRefused is raised, which holds no part of any note.
+
+    `pin_check` is run once, with a context, before the clock is read and outside any transaction. A problem it returns
+    blocks a call that was not blocked already: nothing is held, reserved or sent, and the call has its one block line.
+    None means the caller does not check that the tool is still as reviewed, and a call from code that passes none is
+    not covered. The proxy and the runner always pass one (guard/tool_pins.py).
     """
     args, inexact = own_args(args)
+    pin_problem = None if pin_check is None or context is None else pin_check()
     now, clock_problem = read_clock(context)
     decision, proposal = judge(mapping, tool, args, inexact, context, now, clock_problem)
+    if pin_problem is not None and decision.outcome is not Outcome.BLOCK:
+        decision, proposal = blocked(decision, pin_problem.reason), None
     if context is None:
         return (blocked(decision, NO_LOG_REASON) if decision.allowed else decision), None
     logged = loggable_args(mapping, tool, args, context)
@@ -669,7 +704,7 @@ def _save_note(
 
     def step(queue: QueueTransaction) -> tuple[Decision, None, None]:
         client = context.settings.client
-        reads = _outside_reads(context, trail.agent, note.team, now, None)
+        reads = _outside_reads(context, queue.conn, trail.agent, note.team, now, None)
         documents = tuple(sorted({document for document, _ in reads}))
         digest = note_hash(client, note.sku, note.site, note.kind, note.text)
         row = keep(queue.conn, NoteRecord(digest, client, note.team, note.sku, note.site, note.kind, now.isoformat(),
@@ -724,6 +759,7 @@ def _release_notes(
             if documents and not refused:
                 line = replace(decision, reason=f"a saved note written after an outside read: {', '.join(documents)}",
                                measures={"team": asked.team, "document_ids": documents})
+                _record_reads(queue, context, trail.agent, asked.team, documents, True, now)
                 trail.write(line, now, event=NOTE_READ_EVENT)
     except Exception as err:
         failed = type(err).__name__
@@ -753,10 +789,16 @@ def _vouched_row(queue: QueueTransaction, context: GuardContext, asked: NoteRead
 
 
 def loggable_args(mapping: AgentMapping, tool: object, args: Any, context: GuardContext) -> Any:
-    """`args` for the log. A note's text is never written there, so only the item, place and a listed kind are kept."""
+    """`args` for the log, decided from the mapping and settings alone, whatever blocked the call.
+
+    A note's text is never written there, so only the item, place and a listed kind are kept. For a read that can ask for
+    the demand dataset, the day count is written only as a whole number: any other value, which can be any text, is not.
+    """
     mapped = mapping.tools.get(tool) if type(tool) is str else None
-    if mapped is None or mapped.action.name != SAVE_MEMORY_ACTION:
+    if mapped is None:
         return args
+    if mapped.action.name != SAVE_MEMORY_ACTION:
+        return _days_loggable(mapped, args, context.settings)
     if not isinstance(args, dict):
         return NOT_LOGGED
     rules = context.settings.memory
@@ -765,6 +807,51 @@ def loggable_args(mapping: AgentMapping, tool: object, args: Any, context: Guard
     if rules is not None and kind_problem(rules, args.get(kind)) is None:
         shown.add(kind)
     return {name: value if name in shown else NOT_LOGGED for name, value in args.items()}
+
+
+def _can_read_demand(tool: ToolMapping, settings: ClientSettings) -> bool:
+    """A mapped read whose dataset is the demand dataset, or comes from an argument, when the client has a demand rule."""
+    rule = settings.demand_read
+    dataset = tool.params.get("dataset")
+    return tool.action.name == DATA_ACTION and isinstance(rule, DemandRead) and (isinstance(dataset, ArgRef) or dataset == rule.dataset)
+
+
+def _days_source(tool: ToolMapping, rule: DemandRead) -> object:
+    """What the mapping puts in filters[days_filter]: an ArgRef, a fixed value, or None when there is none to find."""
+    filters = tool.params.get("filters")
+    return filters.get(rule.days_filter) if isinstance(filters, dict) else None
+
+
+def _days_loggable(tool: ToolMapping, args: Any, settings: ClientSettings) -> Any:
+    if not _can_read_demand(tool, settings):
+        return args
+    if not isinstance(args, dict):
+        return NOT_LOGGED
+    source = _days_source(tool, settings.demand_read)
+    if type(source) is int:
+        return args
+    only = source.name if isinstance(source, ArgRef) else None  # None: the guard cannot tell which argument it is
+    return {name: NOT_LOGGED if (only is None or name == only) and type(value) is not int else value
+            for name, value in args.items()}
+
+
+def check_demand_reads(mapping: AgentMapping, settings: ClientSettings) -> None:
+    """Refuse a mapping in which a tool that can read the demand dataset hides its day count from the guard.
+
+    The day count must be a whole number in the mapping, or one `$argument` that fills nothing else in that tool, in a
+    flat `filters`. Otherwise the guard could not tell which argument to keep out of the log.
+    """
+    rule = settings.demand_read
+    for name, tool in mapping.tools.items():
+        if not _can_read_demand(tool, settings):
+            continue
+        filters, source = tool.params.get("filters"), _days_source(tool, rule)
+        flat = isinstance(filters, dict) and not any(isinstance(value, dict) for value in filters.values())
+        alone = isinstance(source, ArgRef) and sum(ref.name == source.name for ref in _arg_refs(tool.params)) == 1
+        if not (flat and (alone or type(source) is int)):
+            raise MappingError(
+                f"tool {name!r} can read {rule.dataset}, so its filters must give {rule.days_filter!r} as a whole number "
+                f"or as one argument that is used nowhere else; otherwise the guard cannot keep a text day count out of the log")
 
 
 def _stores_problem(context: GuardContext) -> str | None:
@@ -799,8 +886,8 @@ def _in_one_transaction(
         return unlogged(decision, err), None
     except BaseException as err:
         judged, change_id, lost = written or (decision, None, None)
-        refused = blocked(judged, failure(err))
-        if written is not None and judged.outcome is Outcome.BLOCK and isinstance(err, Exception):
+        refused = blocked(judged, _record_problem(err) or failure(err))
+        if written is not None and judged.outcome is Outcome.BLOCK and lost is None and isinstance(err, Exception):
             return refused, None
         if lost is not None:
             refused = blocked(refused, f"{refused.reason}; {lost}")
@@ -809,12 +896,40 @@ def _in_one_transaction(
 
 
 def _log_in_turn(context: GuardContext, decision: Decision, trail: Trail, now: datetime) -> Decision:
-    """Write an outside read's line while holding the change record's write lock, so no change is judged around it."""
+    """Write an outside read's row and line while holding the change record's write lock, before the tool is called.
+
+    No change is judged around them, and the row and the line are committed or lost together.
+    """
+
+    def step(queue: QueueTransaction) -> tuple[Decision, None, None]:
+        measures = decision.measures
+        _record_reads(queue, context, trail.agent, measures["team"], [measures["document_id"]], False, now)
+        return decision, None, None
 
     def failure(error: BaseException) -> str:
         return f"the change record cannot be locked, so the read is blocked: {type(error).__name__}: {error}"
 
-    return _in_one_transaction(context, decision, trail, now, lambda queue: (decision, None, None), failure)[0]
+    return _in_one_transaction(context, decision, trail, now, step, failure)[0]
+
+
+def _record_reads(
+    queue: QueueTransaction, context: GuardContext, agent: str, team: str, documents: list[str], through_note: bool,
+    now: datetime,
+) -> None:
+    """One row in the outside reads table for each document, in the queue's transaction. The time is a real time."""
+    at = read_record.real_time(now, context.audit.clock_offset_days)
+    for document in documents:
+        read_record.add_read(queue.conn, client=context.settings.client, agent=agent, team=team, document_id=document,
+                             through_note=through_note, read_at=at)
+
+
+def _record_problem(error: BaseException) -> str | None:
+    """The words for a failure of the read record or the clock inside a transaction, or None for any other failure."""
+    if isinstance(error, ClockError):
+        return str(error)
+    if isinstance(error, ReadRecordError):
+        return f"the record of outside reads cannot be used, so the call is blocked: {error}"
+    return None
 
 
 def _change(
@@ -826,23 +941,102 @@ def _change(
         p = proposal
         replaced = queue.close_too_old(context.settings.client, trail.agent, decision.tool, trail.args)
         state = read_state(queue.conn, p.sku, p.site, p.run, context.data.level_as_of)
-        judged, current = assess(context, p, state, decision, agent=trail.agent, team=team)
+        judged, current = assess(context, p, state, decision, agent=trail.agent, team=team, conn=queue.conn)
         if judged.outcome is Outcome.HOLD:
             request = _request(context, judged, trail, {"current_level": current}, judged.measures["value_moved"])
-            hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours,
-                                          context.settings.max_waiting_holds)
-            if hold is None:
-                return _queue_full(context, judged), None, None
-            return _with_hold(judged, hold, new, replaced), None, _lost_hold(hold, new)
+            return _hold_change(queue, context, request, judged, replaced)
         if not judged.allowed:
             return judged, None, None
-        change_id = start_change(queue.conn, p.sku, p.site, p.run, current, p.new_value, judged.tool, p.now)
-        return judged, change_id, f"change #{change_id} was not committed, so the line that allowed it does not stand"
+        unfinished = queue.unfinished(context.settings.client, trail.agent, decision.tool, trail.args)
+        if unfinished is not None:  # a person may have resolved its change row, but not the hold: the same as held
+            return _with_hold(judged, unfinished, False, replaced), None, None
+        change_id = start_change(queue.conn, p.sku, p.site, p.run, current, p.new_value, judged.tool, p.now,
+                                 value=judged.measures["value_moved"])
+        closed = _close_repeated(queue, context, trail, judged.tool, change_id)
+        lost = f"change #{change_id} was not committed, so the line that allowed it does not stand"
+        if closed:
+            gone = "; ".join(_cancelled(old) for old in closed)
+            judged = replace(judged, reason=f"{judged.reason}; {gone}, because the same change was asked again and runs "
+                                            "by itself")
+            ids = ", ".join(f"#{old.id}" for old in closed)
+            lost += f"; the cancellation of hold{'s' if len(closed) > 1 else ''} {ids} was not committed either"
+        return judged, change_id, lost
 
     return _in_one_transaction(context, decision, trail, proposal.now, step, _cannot_judge)
 
 
+def _close_repeated(queue: QueueTransaction, context: GuardContext, trail: Trail, tool: str, change_id: int) -> list[Hold]:
+    """Cancel the pending and approved holds of a change that has just been allowed to run by itself.
+
+    They are the same call, so a person would be asked about something that has happened, and an old approval could
+    run it a second time. A running or raised hold is not touched. Returns the holds as they were before.
+    """
+    olds = queue.unrun_holds(context.settings.client, trail.agent, tool, trail.args)
+    trace_id = trail.trace_id if isinstance(trail.trace_id, str) else None
+    for old in olds:
+        queue.move(replace(old, trace_id=trace_id), "cancelled",
+                   f"{_cancelled(old)}: the same change was asked again and runs by itself as change #{change_id}")
+    return olds
+
+
+def _hold_change(
+    queue: QueueTransaction, context: GuardContext, request: HoldRequest, judged: Decision, replaced: list[Hold],
+) -> tuple[Decision, None, str | None]:
+    """Hold a change, or find the hold it already has. Returns the decision, no change row, and what a failed commit loses.
+
+    Every pending or approved hold for the same call (the same arguments, from whatever stock level it was judged) that
+    was made without a reason for a person the change has now is cancelled first, in this transaction, and the change
+    is held afresh. An approval never covers a reason it did not show. A hold that is running or raised is left to
+    `find_or_add`, which finds it, and nothing is cancelled then.
+    """
+    settings = context.settings
+    found = queue.open_match(request)
+    olds = [] if found is not None and found.status in ("running", "raised") else [
+        (old, news) for old in queue.unrun_holds(settings.client, request.agent, request.tool, request.args)
+        if (news := new_hold_labels(old.labels, judged.labels))]
+    if not olds:
+        hold, new, full = _find_or_add(queue, context, request)
+        if hold is None:
+            return _queue_full(context, judged, full=full), None, None
+        return _with_hold(judged, hold, new, replaced), None, _lost_hold(hold, new)
+    for old, news in olds:
+        named = "; ".join(f"{label['name']}: {label['reason']}" for label in news)
+        queue.move(replace(old, trace_id=request.trace_id), "cancelled", (
+            f"{_cancelled(old)}: the same change is asked again with a new reason for a person ({named})"))
+    gone = [old for old, _ in olds]
+    hold, new, full = _find_or_add(queue, context, request)
+    stands = _cancellation_stands(gone)
+    if hold is None:
+        return _queue_full(context, judged, gone, full), None, stands
+    names = list(dict.fromkeys(label["name"] for _, news in olds for label in news))
+    why = (f"{_cancelled_all(gone)}, and this hold replaces {'it' if len(gone) == 1 else 'them'}, because "
+           f"{'it was' if len(gone) == 1 else 'they were'} made without {', '.join(names)}")
+    return _with_hold(judged, hold, new, replaced, why), None, f"{_lost_hold(hold, new)}; {stands}"
+
+
+def _cancelled(old: Hold) -> str:
+    """That the old hold is cancelled, and that an approval goes with it."""
+    gone = " and its approval is gone" if old.status == "approved" else ""
+    return f"hold #{old.id} is cancelled{gone}"
+
+
+def _cancelled_all(olds: list[Hold]) -> str:
+    return "; ".join(_cancelled(old) for old in olds)
+
+
+def _cancellation_stands(olds: list[Hold]) -> str:
+    """What stands when the commit that cancelled these holds fails."""
+    if len(olds) == 1:
+        return f"the cancellation of hold #{olds[0].id} was not committed either, so it stays {olds[0].status}"
+    each = ", ".join(f"#{old.id} ({old.status})" for old in olds)
+    return f"the cancellation of holds {each} was not committed either, so they stay as they were"
+
+
 def _cannot_judge(error: BaseException) -> str:
+    if _record_problem(error) is not None:
+        return _record_problem(error)
+    if isinstance(error, ReviewError):
+        return f"the reviews record cannot be read, so the change is blocked: {error}"
     if isinstance(error, RecordError):
         return f"the change record cannot be trusted, so the change is blocked: {error}"
     return f"the change could not be judged, so it is blocked: {type(error).__name__}: {error}"
@@ -854,9 +1048,9 @@ def _hold(context: GuardContext, held: Held, decision: Decision, trail: Trail, n
     def step(queue: QueueTransaction) -> tuple[Decision, None, str | None]:
         replaced = queue.close_too_old(context.settings.client, trail.agent, decision.tool, trail.args)
         request = _request(context, decision, trail, held.resolved)
-        hold, new = queue.find_or_add(request, context.settings.max_hold_age_hours, context.settings.max_waiting_holds)
+        hold, new, full = _find_or_add(queue, context, request)
         if hold is None:
-            return _queue_full(context, decision), None, None
+            return _queue_full(context, decision, full=full), None, None
         return _with_hold(decision, hold, new, replaced), None, _lost_hold(hold, new)
 
     def failure(error: BaseException) -> str:
@@ -876,18 +1070,41 @@ def _request(
     )
 
 
-def _queue_full(context: GuardContext, decision: Decision) -> Decision:
-    """A call that would wait for a person, from an agent whose waiting places are all taken."""
-    return blocked(decision, f"this agent already has the most requests that may wait for a person "
-                             f"(max_waiting_holds: {context.settings.max_waiting_holds}), so this one is blocked and "
-                             "not queued")
+def _find_or_add(queue: QueueTransaction, context: GuardContext, request: HoldRequest) -> tuple[Hold | None, bool, str | None]:
+    """The hold the call has or gets, whether it is new, and, when there is no place for one, the setting that says so."""
+    settings = context.settings
+    hold, new = queue.find_or_add(request, settings.max_hold_age_hours, settings.max_waiting_holds,
+                                  settings.max_outside_review_holds)
+    if hold is not None:
+        return hold, new, None
+    return None, False, queue.no_place_for(request, settings.max_waiting_holds, settings.max_outside_review_holds)
+
+
+def _queue_full(
+    context: GuardContext, decision: Decision, cancelled: list[Hold] | None = None, full: str | None = None,
+) -> Decision:
+    """A call that would wait for a person, from an agent that has no waiting place left for it.
+
+    `full` is the setting that has no place: max_waiting_holds (all the places) or max_outside_review_holds (the places
+    for one kind of hold). `cancelled` are the holds that this call cancelled before it found no place. The words are the
+    guard's own and name no label, item or review, because the agent reads them.
+    """
+    before = "" if not cancelled else f"{_cancelled_all(cancelled)}, because this call has a new reason for a person; "
+    if full == "max_outside_review_holds":
+        kind, limit = "of this kind ", context.settings.max_outside_review_holds
+    else:
+        kind, limit, full = "", context.settings.max_waiting_holds, "max_waiting_holds"
+    return blocked(decision, f"{before}this agent already has the most requests {kind}that may wait for a person "
+                             f"({full}: {limit}), so this one is blocked and not queued")
 
 
 def _lost_hold(hold: Hold, new: bool) -> str | None:
     return f"hold #{hold.id} was not committed, so no hold stands" if new else None
 
 
-def _with_hold(decision: Decision, hold: Hold, new: bool, replaced: list[Hold] | None = None) -> Decision:
+def _with_hold(
+    decision: Decision, hold: Hold, new: bool, replaced: list[Hold] | None = None, supersedes: str | None = None,
+) -> Decision:
     if hold.status in ("running", "raised"):
         may = ("message may already have gone out" if decision.action == MESSAGE_ACTION
                else "change may already have reached the planning system")
@@ -899,6 +1116,8 @@ def _with_hold(decision: Decision, hold: Hold, new: bool, replaced: list[Hold] |
         if replaced:
             old = ", ".join(f"#{old_hold.id}" for old_hold in replaced)
             reason += f", replacing too-old hold{'s' if len(replaced) > 1 else ''} {old}"
+        if supersedes:
+            reason += f"; {supersedes}"
     elif hold.status == "approved":
         reason = f"{decision.reason}; already held as hold #{hold.id}, which is approved: run it with run_approved"
     else:
@@ -1024,12 +1243,27 @@ class Trail:
 
 
 def _loggable_params(decision: Decision, context: GuardContext) -> dict | None:
+    if decision.action == DATA_ACTION and decision.params is not None:
+        return _days_loggable_params(decision.params, context.settings.demand_read)
     if decision.action != SAVE_MEMORY_ACTION or decision.params is None:
         return decision.params
     rules = context.settings.memory
     listed = rules is not None and kind_problem(rules, decision.params.get("kind")) is None
     shown = (*READ_MEMORY_PARAMS, "kind") if listed else READ_MEMORY_PARAMS
     return {name: value if name in shown else NOT_LOGGED for name, value in decision.params.items()}
+
+
+def _days_loggable_params(params: dict, rule: str | DemandRead) -> dict:
+    """A read that can ask for the demand dataset keeps its filters in the parameters as they are only for the item and
+    the site. Any other filter is the day count, or a copy of it, so it is written only as a whole number."""
+    filters, dataset = params.get("filters"), params.get("dataset")
+    if not isinstance(rule, DemandRead) or not isinstance(filters, dict):
+        return params
+    if isinstance(dataset, str) and dataset != rule.dataset:
+        return params
+    hidden = {name: NOT_LOGGED for name, value in filters.items()
+              if name not in (rule.sku_filter, rule.site_filter) and type(value) is not int}
+    return {**params, "filters": {**filters, **hidden}} if hidden else params
 
 
 def own_args(args: object) -> tuple[Any, str | None]:
@@ -1121,6 +1355,9 @@ def _judge_data_read(tool: ToolMapping, decision: Decision, args: dict[str, Any]
     if not isinstance(filters, dict) or names.sku not in filters or names.site not in filters:
         return blocked(decision, NO_READ_FILTER)
     sent = decision.params["filters"]
+    refused = _days_refused(decision, context)
+    if refused is not None:
+        return refused
     if not _known_pair(context, sent.get(names.sku), sent.get(names.site)):
         return blocked(decision, READ_REFUSED)
     others = {**tool.params, "filters": {key: value for key, value in filters.items()
@@ -1128,6 +1365,24 @@ def _judge_data_read(tool: ToolMapping, decision: Decision, args: dict[str, Any]
     if not all(_is_days(args[ref.name], context.settings.history_days) for ref in _arg_refs(others) if ref.name in args):
         return blocked(decision, READ_REFUSED)
     return decision
+
+
+def _days_refused(decision: Decision, context: GuardContext) -> Decision | None:
+    """A read of the demand dataset asks for one of the client's allowed day counts, or it is blocked.
+
+    The reason names the list and never the value, which can be any text. The audit line keeps a value that is not a
+    whole number out of the log whatever blocked the call (`loggable_args`).
+    """
+    setting = context.settings.demand_read
+    if not isinstance(setting, DemandRead) or decision.params.get("dataset") != setting.dataset:
+        return None
+    sent = decision.params["filters"]
+    days = sent.get(setting.days_filter)
+    if type(days) is int and days in setting.allowed_days:
+        return None
+    reason = (f"a read of {setting.dataset} must ask for one of these numbers of days: "
+              f"{', '.join(map(str, setting.allowed_days))}; any other is refused, so it is blocked")
+    return blocked(decision, reason)
 
 
 def _known_pair(context: GuardContext, sku: object, site: object) -> bool:
@@ -1373,9 +1628,18 @@ def _linked_values_problem(
             f"({formulas})")
 
 
+def reviews_open_at(conn: sqlite3.Connection, client: str, team: str, at: datetime) -> list[Review]:
+    """The reviews of `team` that were open at `at`, read on `conn`, which is the change's own connection.
+
+    A missing table, a wrong version or any unreadable row raises ReviewError. The tests replace this one function
+    (guard/tests/review_scope.py).
+    """
+    return open_at(read_reviews(conn, client), team, at)
+
+
 def assess(
     context: GuardContext, p: Proposal, state: RecordState, decision: Decision, *, agent: str, team: str,
-    asked_at: datetime | None = None,
+    conn: sqlite3.Connection, asked_at: datetime | None = None,
 ) -> tuple[Decision, int | None]:
     """The verdict on a change against the change record, and the current level it was judged from.
 
@@ -1383,6 +1647,9 @@ def assess(
     every group it falls in. A hold label, or no group at all, holds it. The demand-read and outside-read lookups use the
     audit log, never anything the agent said. The reason check uses the stored reason text and the guard's own numbers.
     `asked_at` is None when the change is first judged, and the hold's created_at when an approval is checked again.
+    `conn` is the connection the change record was read on, in the same transaction: the reviews are read on it too, as
+    they stood at `asked_at`, so a review that closes at the same moment is either wholly before or wholly after. A
+    review that is closed does not count at first judging. When an approval is checked again, it counts as it stood.
     """
     verdict = _decide(p, state)
     if not verdict.allowed:
@@ -1404,9 +1671,12 @@ def assess(
         return blocked(decision, f"demand_read setting {setting!r} cannot be used, so the change is blocked"), None
     try:
         demand_read, hours, min_days = _demand_read_fact(context, p, agent, asked_at)
-        outside = _outside_documents_read(context, agent, team, asked_at, approved_at)
+        outside = _outside_documents_read(context, conn, agent, team, asked_at, approved_at)
     except AuditError as err:
         return blocked(decision, f"the audit log cannot be read, so the change is blocked: {err}"), None
+    reviews = reviews_open_at(conn, context.settings.client, team, asked_at)
+    if approved_at is None:  # a review that was closed covers nothing at first judging, whatever the clock reads
+        reviews = [review for review in reviews if review.closed_at is None]
     facts = measure(
         abc_class=item.abc_class, unit_cost=item.unit_cost, current_level=current, new_value=p.new_value, floor=band.floor,
         protection_window=band.window, shelf_life_demand=band.shelf_life_demand,
@@ -1418,6 +1688,8 @@ def assess(
         min_days_between_changes=context.settings.min_days_between_changes,
         demand_read=demand_read, demand_read_hours=hours, demand_read_min_days=min_days,
         outside_documents=outside, outside_hold_hours=context.settings.documents.outside_hold_hours,
+        in_review=any((p.sku, p.site) in review.pairs for review in reviews),
+        open_reviews=tuple((review.id, tuple(review.pairs)) for review in reviews),
     )
     long_reason = too_long(p.reason)
     blank = False if long_reason else blank_reason(p.reason)
@@ -1436,12 +1708,16 @@ def assess(
     return replace(decision, outcome=outcome, reason=reason, labels=labels, measures=facts.measures()), current
 
 
-def _run_value(moves: tuple[tuple[str, int, int], ...], costs: dict) -> tuple[float | None, list[str]]:
-    """The stock value of these changes, or None and the SKUs whose unit cost is not known."""
-    unknown = sorted({sku for sku, _, _ in moves if sku not in costs})
+def _run_value(moves: tuple[Move, ...], costs: dict) -> tuple[float | None, list[str]]:
+    """The stock value of these changes, or None and the SKUs whose unit cost is not known.
+
+    A change counts at the value it had when it was made. Only one made before the record kept that value is valued at
+    today's unit cost.
+    """
+    unknown = sorted({sku for sku, _, _, value in moves if value is None and sku not in costs})
     if unknown:
         return None, unknown
-    return round(sum(stock_value(new - old, costs[sku]) for sku, old, new in moves), 9), []
+    return round(sum(stock_value(new - old, costs[sku]) if value is None else value for sku, old, new, value in moves), 9), []
 
 
 def _known_numbers(context: GuardContext, p: Proposal, current: int, facts, band: Band) -> KnownNumbers:
@@ -1460,6 +1736,7 @@ def _known_numbers(context: GuardContext, p: Proposal, current: int, facts, band
         current_reorder=current_reorder, new_reorder=new_reorder,
         lead_time_demand=item.planning_avg_demand * item.lead_time_days, floor=band.floor, cap=band.cap,
         protection_window=band.window, unit_cost=item.unit_cost, value_moved=facts.value_moved,
+        service_target=item.service_target,
     )
 
 
@@ -1479,12 +1756,25 @@ def _demand_read_fact(
 def _found_demand_read(
     context: GuardContext, setting: DemandRead, p: Proposal, agent: str, asked_at: datetime,
 ) -> bool:
-    """True if the audit log has a matching completed demand read for this agent, item and site."""
-    earliest = asked_at - timedelta(hours=setting.max_age_hours)
-    with closing(context.audit.entries_back_to(earliest)) as entries:
+    """True if the audit log has a matching completed demand read for this agent, item and site.
+
+    The log is read from its newest line back, in real times. A read counts only if no LATER line of the file has a real
+    time more than CLOCK_TOLERANCE earlier than the read's: parallel calls write a little out of order, but a clock that
+    ran ahead and was put right leaves later lines that are far earlier. A later line that cannot be read, or has no
+    usable time, rules out every older read, so the search stops there with "not read". Stopping early is the safe side.
+    """
+    offset = timedelta(days=context.audit.clock_offset_days)
+    earliest = asked_at - offset - timedelta(hours=setting.max_age_hours)
+    latest = asked_at - offset
+    lowest: datetime | None = None  # the earliest real time among the lines after the one being looked at
+    with closing(context.audit.entries_back_to(earliest, real_time=True, unusable=True)) as entries:
         for at, line in entries:
-            if _is_demand_read(line, context, setting, p, agent, at, asked_at, earliest):
-                return True
+            if at is None:
+                return False
+            if _is_demand_read(line, context, setting, p, agent, at, latest, earliest):
+                if lowest is None or lowest >= at - CLOCK_TOLERANCE:
+                    return True
+            lowest = at if lowest is None else min(lowest, at)
     return False
 
 
@@ -1511,7 +1801,7 @@ def _is_demand_read(
         return False
     if not _covers(filters.get(setting.days_filter), setting.min_days):
         return False
-    return earliest <= at <= asked_at
+    return earliest <= at <= asked_at + CLOCK_TOLERANCE  # a clock a little ahead of the asking one stamped it
 
 
 def _covers(days: object, min_days: int) -> bool:
@@ -1524,21 +1814,22 @@ def _same(value: object, expected: object) -> bool:
 
 
 def _outside_documents_read(
-    context: GuardContext, agent: str, team: str, asked_at: datetime, until: datetime | None,
+    context: GuardContext, conn: sqlite3.Connection, agent: str, team: str, asked_at: datetime, until: datetime | None,
 ) -> list[str]:
     """The outside documents to name to a person, saying which came through a saved note."""
-    reads = _outside_reads(context, agent, team, asked_at, until)
+    reads = _outside_reads(context, conn, agent, team, asked_at, until)
     return sorted({document + (THROUGH_A_NOTE if through_note else "") for document, through_note in reads})
 
 
 def _outside_reads(
-    context: GuardContext, agent: str, team: str, asked_at: datetime, until: datetime | None,
+    context: GuardContext, conn: sqlite3.Connection, agent: str, team: str, asked_at: datetime, until: datetime | None,
 ) -> set[tuple[str, bool]]:
     """What this agent or its team was allowed to read since the window before `asked_at` began: each outside document's
-    ID, and whether it arrived through a saved note.
+    ID, and whether it arrived through a saved note. Both sources are read, and anything either shows counts.
 
-    Unlike the demand read, a line that is missed here lets a change run. So the allowed line counts, whatever
-    happened next, real times are compared, and there is no upper limit unless `until` is given.
+    Unlike the demand read, a line that is missed here lets a change run. So an allowed read counts, whatever happened
+    next, real times are compared, and there is no upper limit unless `until` is given. The table is read on `conn`, the
+    caller's own connection. A read that is in neither source cannot be found: whoever can write both can remove it.
     """
     hours = context.settings.documents.outside_hold_hours
     if hours is None:
@@ -1546,30 +1837,66 @@ def _outside_reads(
     offset = timedelta(days=context.audit.clock_offset_days)
     earliest = asked_at - offset - timedelta(hours=hours)
     latest = None if until is None else until - offset
+    return _table_reads(context, conn, agent, team, earliest, latest) | _log_reads(context, agent, team, earliest, latest)
+
+
+def _table_reads(
+    context: GuardContext, conn: sqlite3.Connection, agent: str, team: str, earliest: datetime, latest: datetime | None,
+) -> set[tuple[str, bool]]:
+    """The reads the outside reads table shows for this agent or its team, in the window."""
     found: set[tuple[str, bool]] = set()
-    with closing(context.audit.entries_back_to(earliest, real_time=True)) as entries:
+    for row in read_record.read_outside(conn, context.settings.client, earliest):
+        if row.read_at < earliest or (latest is not None and row.read_at > latest):
+            continue
+        if _named(row.agent, agent) or _named(row.team, team):
+            found.add((row.document_id, row.through_note))
+    return found
+
+
+def _log_reads(
+    context: GuardContext, agent: str, team: str, earliest: datetime, latest: datetime | None,
+) -> set[tuple[str, bool]]:
+    """The reads the audit log shows. A line that cannot be read may be one, so it counts; one with no usable time too."""
+    found: set[tuple[str, bool]] = set()
+    with closing(context.audit.entries_back_to(earliest, real_time=True, unusable=True)) as entries:
         for at, line in entries:
-            if at < earliest or (latest is not None and at > latest):
-                continue
-            found |= _lines_reads(line, context.settings.client, agent, team)
+            if line is None:
+                found.add((UNREADABLE_LINE, False))
+            elif at is None:
+                found |= _lines_reads(line, context.settings.client, agent, team)
+            elif at >= earliest and (latest is None or at <= latest):
+                found |= _lines_reads(line, context.settings.client, agent, team)
     return found
 
 
 def _lines_reads(line: dict, client: str, agent: str, team: str) -> set[tuple[str, bool]]:
     """What one line says this agent or its team read from outside: an allowed document read, unless the line says the
     document was internal, or a read of a marked note.
+
+    A line that is such a read but has no usable client, or names neither this agent nor a team it can rule out, counts
+    as ours: the line is damaged, and a damaged line must not hide a read.
     """
     what = (line.get("event"), line.get("outcome"), line.get("action"))
     measures = _line_measures(line)
-    if line.get("client") != client or not (_named(line.get("agent"), agent) or _named(measures.get("team"), team)):
+    if what not in (("decision", "allow", DOCUMENT_ACTION), (NOTE_READ_EVENT, "allow", READ_MEMORY_ACTION)):
         return set()
-    if what == ("decision", "allow", DOCUMENT_ACTION):
+    if not _may_be_ours(line, measures, client, agent, team):
+        return set()
+    if what[0] == "decision":
         return set() if measures.get("source") == INTERNAL else {(_read_id(line), False)}
-    if what == (NOTE_READ_EVENT, "allow", READ_MEMORY_ACTION):
-        ids = measures.get("document_ids")
-        ids = [name for name in ids if isinstance(name, str) and name] if isinstance(ids, list) else []
-        return {(name, True) for name in ids or ["(unknown document)"]}
-    return set()
+    ids = measures.get("document_ids")
+    ids = [name for name in ids if isinstance(name, str) and name] if isinstance(ids, list) else []
+    return {(name, True) for name in ids or ["(unknown document)"]}
+
+
+def _may_be_ours(line: dict, measures: dict, client: str, agent: str, team: str) -> bool:
+    line_client = line.get("client")
+    if not isinstance(line_client, str):
+        return True
+    if line_client != client:
+        return False
+    line_team = measures.get("team")
+    return _named(line.get("agent"), agent) or _named(line_team, team) or not isinstance(line_team, str)
 
 
 def _line_measures(line: dict) -> dict:

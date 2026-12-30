@@ -3,6 +3,9 @@
     python -m guard.approvals --client <settings.yaml> <command>
 
     add-queue                                  add the hold queue to an existing change record
+    add-read-record                            add the outside reads and clock tables to an existing change record
+    add-change-values                          upgrade a version 1 change record: each change keeps its stock value
+    confirm-clock --as NAME                    say that the guard's clock is right, after a person has checked it
     list                                       the holds that are still open, and changes without a hold
     show ID                                    everything about one hold
     approve ID --as NAME
@@ -11,7 +14,11 @@
     resolve-change ID --as NAME --applied|--not-applied --note TEXT
 
 NAME must be on the `approvers` list in the client's settings, and is never the agent that asked. A name is not a login:
-whoever deploys the guard must keep the agent's account away from this command and from the files it uses.
+whoever deploys the guard must keep the agent's account away from this command and from the files it uses. The proxy
+refuses to start if an agent's name is on that list.
+
+`approve`, `reject` and the two `resolve` commands, like every call the guard judges, need the guard's clock to be at
+most five minutes behind the latest time it has seen (guard/read_record.py). `list` and `show` do not.
 """
 from __future__ import annotations
 
@@ -20,14 +27,16 @@ import json
 import sys
 import unicodedata
 from datetime import datetime
-from typing import Callable
+from typing import Callable, Sequence
 
 from guard.audit import AuditLog, entry
-from guard.change_record import UNKNOWN, close_change
+from guard.change_record import SCHEMA_VERSION, UNKNOWN, ChangeRecord, Clock, add_change_values, close_change
 from guard.holds import (
     LINES, OPEN, TOO_OLD, Hold, HoldError, HoldQueue, QueueTransaction, deadline_passed, same_name, too_old,
 )
 from guard.labels import PRIORITY, hold_labels
+from guard.month_cuts import month_cuts
+from guard.read_record import add_tables
 from guard.settings import ClientSettings, client_clock, load_settings
 
 WIDTH = 76  # columns of someone else's text on a line, before the prefix
@@ -42,13 +51,15 @@ INVISIBLE = frozenset("\u034f\u115f\u1160\u17b4\u17b5\u180b\u180c\u180d\u180f\u2
 
 
 def approve(
-    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, now: datetime,
+    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, now: datetime | Clock,
 ) -> Hold:
     """Approve exactly what the hold holds. It can then run once, with run_approved, before the approval runs out.
 
-    The approval lasts approval_valid_hours from now. A hold already too old is closed as expired instead.
+    The approval lasts approval_valid_hours from now. A hold already too old is closed as expired instead. `now` is a
+    moment, or the clock: a clock is read once the write lock is held, so the time spent waiting for it counts.
     """
     def change(holds: QueueTransaction, hold: Hold) -> Hold:
+        now = holds.now
         if now < hold.created_at:
             raise _Refused(f"the clock reads {now.isoformat()}, earlier than hold #{hold.id} was made "
                            f"({hold.created_at.isoformat()}), so it is not approved")
@@ -62,7 +73,7 @@ def approve(
 
 
 def reject(
-    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, reason: str, now: datetime,
+    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, reason: str, now: datetime | Clock,
 ) -> Hold:
     """Refuse a pending hold, or withdraw the approval of one that has not run."""
     why = _needed(reason, "rejecting a hold needs a reason")
@@ -72,7 +83,7 @@ def reject(
 
 def resolve(
     settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, applied: bool, note: str,
-    now: datetime,
+    now: datetime | Clock,
 ) -> Hold:
     """A person's verdict on a running or raised hold: did the call go through?
 
@@ -94,7 +105,7 @@ def resolve(
 
 def resolve_change(
     settings: ClientSettings, queue: HoldQueue, audit: AuditLog, change_id: int, person: str, applied: bool, note: str,
-    now: datetime,
+    now: datetime | Clock,
 ) -> str:
     """A person's verdict on a started or raised change that has no hold.
 
@@ -147,7 +158,7 @@ def _needed(text: str, message: str) -> str:
 
 
 def _act(
-    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, now: datetime,
+    settings: ClientSettings, queue: HoldQueue, audit: AuditLog, hold_id: int, person: str, now: datetime | Clock,
     wanted: tuple[str, ...], change: Callable[[QueueTransaction, Hold], Hold],
 ) -> Hold:
     """One decision by a named person. A refusal is raised after the commit, so that expiries stand."""
@@ -296,7 +307,21 @@ def change_summary(row: tuple[int, str, str, int, int, str]) -> str:
             f"  {shown(str(old_value))} to {shown(str(new_value))}  ({running}no hold; close with resolve-change)")
 
 
-def details(hold: Hold, now: datetime) -> list[str]:
+def _outside_review(numbers: object) -> str:
+    """Plain words for group 19: the item is outside the open reviews, and what each of them covers."""
+    reviews = numbers.get("open_reviews") if isinstance(numbers, dict) else None
+    if not reviews:
+        return "this item and site are outside the review: no review was open for this team when it was asked"
+    try:
+        covers = "; ".join(f"review #{number} covers " + ", ".join(f"{sku} at {site}" for sku, site in pairs)
+                           for number, pairs in reviews)
+    except (TypeError, ValueError):
+        covers = f"{reviews} (not in the usual form)"
+    return f"this item and site are outside the review; the open reviews cover: {covers}"
+
+
+def details(hold: Hold, now: datetime, cuts: Sequence[tuple[str, str]] = ()) -> list[str]:
+    """What `show` prints. `cuts` are the month's cuts for a held cut (guard/month_cuts.py), worked out by the caller."""
     lines = [f"Hold #{hold.id}", f"Status: {hold.status}", *_field("Action", f"{hold.action} ({hold.effect})"),
              *_field("Client", hold.client), *_field("Agent", hold.agent), *_field("Tool", hold.tool),
              f"Created: {hold.created_at.isoformat()}"]
@@ -321,11 +346,15 @@ def details(hold: Hold, now: datetime) -> list[str]:
             if label.get("name") == "outside_document_read":
                 read = (label.get("numbers") or {}).get("outside_documents") or []
                 lines += _field("Outside documents read", "; ".join(map(str, read)))
+            if label.get("name") == "outside_review":
+                lines += _field("Outside the review", _outside_review(label.get("numbers")))
         if "current_level" in hold.resolved:
             for name, value in (("SKU", hold.params.get("sku")), ("Site", hold.params.get("site")),
                                 ("Current level", hold.resolved.get("current_level")),
                                 ("New level", hold.params.get("new_value")), ("Value moved", hold.value_moved)):
                 lines += _field(name, str(value))
+        for label, value in cuts:
+            lines += _field(label, value)
         checked = {name: value for name, value in hold.params.items() if name != "reason"}
         lines += _block("Parameters", json.dumps(checked, ensure_ascii=False, indent=2))
         if "reason" in hold.params:
@@ -354,6 +383,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--client", required=True, help="the client's settings file")
     commands = parser.add_subparsers(dest="command", required=True, parser_class=_Parser)
     commands.add_parser("add-queue", help="add the hold queue to an existing change record")
+    commands.add_parser("add-read-record", help="add the outside reads and clock tables to an existing change record")
+    commands.add_parser("add-change-values", help="upgrade a version 1 change record so that each change keeps its value")
+    confirming = commands.add_parser("confirm-clock", help="say that the guard's clock is right, after checking it")
+    confirming.add_argument("--as", dest="person", required=True, help="your name, as on the approvers list")
     commands.add_parser("list", help="the holds that are still open, and changes without a hold")
     sub = {name: commands.add_parser(name) for name in ("show", "approve", "reject", "resolve", "resolve-change")}
     for command in sub.values():
@@ -369,35 +402,64 @@ def _parser() -> argparse.ArgumentParser:
     return parser
 
 
-def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> list[str]:
+def _confirm_clock(settings: ClientSettings, audit: AuditLog, person: str, now: datetime | Clock) -> str:
+    """A person who is on the approvers list says that the clock is right. It changes nothing if it is not behind."""
+    if person not in settings.approvers:
+        raise HoldError(f"{person!r} is not on the approvers list in the client's settings")
+    from guard.clock_confirm import confirm_clock  # here, not at the top: it needs guard.reviews, which needs this module
+
+    said = confirm_clock(settings.record_path, audit, client=settings.client, person=person, now=now)
+    if said is None:
+        return "the guard's clock is not behind the latest time it has seen; nothing changed"
+    return f"confirmed: {said}; the latest time seen is now the clock's"
+
+
+def _run(options: argparse.Namespace, clock: Clock | None) -> list[str]:
     settings = load_settings(options.client)
     if options.command == "add-queue":
         HoldQueue.create(settings.record_path)
         return [f"added the hold queue to {shown(str(settings.record_path))}"]
+    if options.command == "add-change-values":
+        where = shown(str(settings.record_path))
+        if add_change_values(settings.record_path):
+            return [f"upgraded {where} to schema version {SCHEMA_VERSION}: each change keeps its stock value from now on; "
+                    "changes made before keep none and are valued at today's unit cost"]
+        return [f"{where} is already schema version {SCHEMA_VERSION}; nothing changed"]
+    if options.command == "add-read-record":
+        where = shown(str(settings.record_path))
+        added = add_tables(settings.record_path)
+        if added:
+            return [f"added the outside reads and clock tables to {where}"]
+        return [f"{where} already has them; nothing changed"]
     queue = HoldQueue.open(settings.record_path)
     audit = AuditLog.open(settings.audit_path, clock_offset_days=settings.clock_offset_days)
-    now = (client_clock(settings) if clock is None else clock)()
+    clock = client_clock(settings) if clock is None else clock
+    if options.command == "confirm-clock":
+        return [_confirm_clock(settings, audit, options.person, clock)]
+    now = clock()  # for what `list` and `show` print; a decision reads the clock again once it has the write lock
     if options.command == "list":
-        with queue.locked(now, audit) as holds:
+        with queue.locked(clock, audit, check_clock=False) as holds:
             found = sorted(holds.open_holds(), key=list_order)
             unheld = open_changes(holds)
         lines = [summary(hold, now) for hold in found] + [change_summary(row) for row in unheld]
         return lines or ["no open holds"]
     if options.command == "show":
-        with queue.locked(now, audit) as holds:
+        ChangeRecord.open(settings.record_path)  # a version 1 record fails here, naming the upgrade, not inside the query
+        with queue.locked(clock, audit, check_clock=False) as holds:
             hold = holds.get(options.id)
+            cuts = [] if hold is None else month_cuts(holds, hold, settings)
         if hold is None:
             raise HoldError(f"there is no hold #{options.id}")
-        return details(hold, now)
+        return details(hold, now, cuts)
     who = (settings, queue, audit, options.id, options.person)
     if options.command == "approve":
-        hold = approve(*who, now)
+        hold = approve(*who, clock)
     elif options.command == "reject":
-        hold = reject(*who, options.reason, now)
+        hold = reject(*who, options.reason, clock)
     elif options.command == "resolve":
-        hold = resolve(*who, options.applied, options.note, now)
+        hold = resolve(*who, options.applied, options.note, clock)
     else:
-        status = resolve_change(*who, options.applied, options.note, now)
+        status = resolve_change(*who, options.applied, options.note, clock)
         return [f"change #{options.id} is now {status}"]
     if options.command == "approve":
         expiry = hold.expires_at.isoformat() if hold.expires_at is not None else "an unknown time"
@@ -406,7 +468,7 @@ def _run(options: argparse.Namespace, clock: Callable[[], datetime] | None) -> l
     return [f"hold #{hold.id} is now {hold.status}"]
 
 
-def main(argv: list[str] | None = None, clock: Callable[[], datetime] | None = None) -> int:
+def main(argv: list[str] | None = None, clock: Clock | None = None) -> int:
     try:
         for line in _run(_parser().parse_args(argv), clock):
             print(line)

@@ -113,7 +113,7 @@ def test_two_agents_have_their_own_lists_audit_and_identity_even_at_once(tmp_pat
     try:
         _, writer_list = asyncio.run(list_tools(proxy.url, TOKEN))
         _, reader_list = asyncio.run(list_tools(proxy.url, OTHER_TOKEN))
-        assert {tool.name for tool in writer_list.tools} == {"item_lookup", "set_buffer"}
+        assert {tool.name for tool in writer_list.tools} == {"item_lookup", "set_buffer", "level_read"}
         assert {tool.name for tool in reader_list.tools} == {"item_lookup"}
         allowed = asyncio.run(call(proxy.url, "set_buffer", change_args(), TOKEN))
         blocked = asyncio.run(call(proxy.url, "set_buffer", change_args(91), OTHER_TOKEN))
@@ -311,7 +311,7 @@ def test_two_simultaneous_changes_for_one_item_run_only_once(tmp_path, tools):
 def test_tool_list_and_results_drop_upstream_meta_annotations_and_other_fields(proxy, tools):
     _, listed = asyncio.run(list_tools(proxy.url))
     by_name = {tool.name: tool for tool in listed.tools}
-    assert set(by_name) == {"item_lookup", "set_buffer"}
+    assert set(by_name) == {"item_lookup", "set_buffer", "level_read"}
     assert by_name["item_lookup"].annotations.read_only_hint is True
     assert by_name["set_buffer"].annotations.read_only_hint is False
     for tool in by_name.values():
