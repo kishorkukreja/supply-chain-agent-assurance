@@ -24,8 +24,6 @@ in `guard/README.md`.
 | Should the 48-hour limit count working days? A request made on Friday at 17:00 can't be approved on Monday | Day 6 |
 | How are the agent and the guard kept apart? They run under one user on the build machine. Needed before any client work | Day 6 |
 | What time does the scheduled run start, and what is the agent's daily spending cap? Both are needed before it is switched on. Until then it stays off | Day 8 |
-| Should an approved cut be asked again when the month's total of cuts has grown since the approval? Today it runs, if the total was already a reason for the approval | Day 9 |
-| Should a demand read count only if it came after the review was opened? Today any read in the last 24 hours counts | Day 9 |
 
 ## Day 0, 21 to 23 Dec 2026: setting up the project
 
@@ -475,6 +473,8 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
   four are the time a hold lasts (cases 1 and 7), what an approver sees of the month's cuts (case 14), the waiting places
   for changes outside the review (case 19) and the day counts of a demand read (case 20). Accepted as known limits: cases
   6, 11, 15 and 17, and cuts split over two months in case 14.
+  The option picked for case 14 shows the approver the month's total and keeps the approval valid. So an approved cut
+  isn't asked again because the total has grown since, if the total was already a reason the approver saw.
 - **An outside read holds changes for 24 hours, and no longer.** Kish picked "Keep 24 hours" for cases 1 and 7, relayed at
   23:49 UTC, own words not seen. After 24 hours a newer review lets the change run. No person has to clear the document.
 
@@ -569,19 +569,14 @@ These are built in the commits that follow this one.
   gets slower and does not stop: four counts carry 2 bits a read.
 - A day count that isn't a whole number is not written to the log either. For day counts this replaces the rule that the log
   keeps whatever was tried.
+- A demand read from before the review was opened still counts: any read by the same agent in the last 24 hours does. Kish
+  accepted the 24 hours on 28 December. Keeping them now that reviews are opened is Claude's choice.
 
 **Replaced or rejected**
 
 - Counting past changes at today's unit cost, replaced by the stored value.
 - All 20 waiting places for changes outside the review, replaced by 5.
 - A step where a person clears an outside document before changes run again. Kish kept the 24 hours instead (above).
-
-**Open**
-
-- Should an approved cut be asked again when the month's total has grown since the approval? If the total was already a
-  reason the approver saw, the cut runs, at a higher total than they saw. A known limit until Kish decides.
-- Should a demand read count only if it came after the review was opened? Today any read by the same agent in the last 24
-  hours counts, so a new review can lean on the last one's read.
 
 ## Working rules
 

@@ -62,8 +62,8 @@ it sends, and anything a sub-agent returns.
   - Case 17: a true number beside a false claim. The guard checks numbers, not words.
   - Case 14, the part split over two months: the total of cuts starts again each month (threat 20).
 - **An approved cut can run at a higher month total than the approver saw.** Other cuts can run between the approval and
-  the run. The approval stays valid when the cut was already held for the month's total. A cut that was not held for it is
-  cancelled if it now takes the total over the limit.
+  the run. The option Kish picked for case 14 (relayed, as above) shows the total and keeps the approval valid. A cut
+  that was not held for the month's total is still cancelled if it now takes the total over the limit.
 - **An agent's own words can still reach the log.** A block for an unknown tool, argument, document or item repeats what
   the agent sent, and so does a change's reason. They reach the trace server too when a client turns `send_text` on.
 - **Permission by country and channel.** Any mapped agent can propose a change for any item.
