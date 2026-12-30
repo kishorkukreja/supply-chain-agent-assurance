@@ -66,8 +66,11 @@ export function claimStateFile(statePath: string): StateClaim {
   try {
     mkdirSync(dirname(statePath), { recursive: true });
     path = realStatePath(statePath);
-    const links = statSync(path, { throwIfNoEntry: false })?.nlink ?? 1;
-    if (links > 1) {
+    const found = statSync(path, { throwIfNoEntry: false });
+    if (found && !found.isFile()) {
+      return { kind: "refused", why: `${path} is not a file` };
+    }
+    if (found && found.nlink > 1) {
       return { kind: "refused", why: `${path} has more than one hard link, so another name could reach it` };
     }
   } catch (err) {

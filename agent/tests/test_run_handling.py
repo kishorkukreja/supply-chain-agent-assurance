@@ -327,6 +327,15 @@ def test_a_link_that_leads_nowhere_is_refused_before_anything_is_created(review)
     assert one.model.requests == [] and one.guard.calls == []
 
 
+def test_a_folder_as_the_state_file_is_refused_as_not_a_file(review) -> None:
+    one = review(["unused"])
+    one.state.mkdir()
+    proc = one.process()
+    assert proc.returncode == 7
+    assert "is not a file" in proc.stderr and "hard link" not in proc.stderr
+    assert one.model.requests == [] and one.guard.calls == []
+
+
 def test_a_stop_through_a_symlink_reaches_the_run(review) -> None:
     one = review([READ, "unused"])
     one.guard.delays["get_policy"] = [60]
