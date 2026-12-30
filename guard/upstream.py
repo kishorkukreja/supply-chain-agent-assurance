@@ -18,8 +18,9 @@ LIST_TIMEOUT = 5.0  # seconds. A list is read before every call, and a change is
 
 # Loggers on the road to the tool server. When a reply cannot be read, the MCP library logs the failure with the reply's
 # text in the message or, through pydantic, in the traceback, and httpx logs the server's own status line. "client" is the
-# name the library's session code uses, outside the "mcp" tree.
-SERVER_REPLY_LOGGERS = ("mcp.client", "client", "httpx2", "httpcore2")
+# name the library's session code uses, outside the "mcp" tree. "mcp.shared" carries both sides of the proxy, and logs
+# method names and errors that the tool server chooses.
+SERVER_REPLY_LOGGERS = ("mcp.client", "mcp.shared", "client", "httpx2", "httpcore2")
 
 
 def keep_replies_out_of_logs() -> None:

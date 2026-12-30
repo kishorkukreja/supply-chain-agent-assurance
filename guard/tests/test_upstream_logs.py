@@ -97,7 +97,7 @@ class Listener(logging.Handler):
 
 
 def attach(listener: Listener) -> None:
-    for name in ("mcp.client.streamable_http", "mcp.client.session", "client", "httpx2"):
+    for name in ("mcp.client.streamable_http", "mcp.client.session", "mcp.shared.jsonrpc_dispatcher", "client", "httpx2"):
         logging.getLogger(name).addHandler(listener)
 
 
@@ -130,7 +130,8 @@ def test_the_library_logs_nothing_even_when_the_exception_carries_the_text(capsy
     Upstream("http://127.0.0.1:9/mcp", proxy_helpers.KEY)
     listener = Listener()
     attach(listener)
-    for name in ("mcp.client.streamable_http", "mcp.client.session", "client", "mcp.client.made_up_later"):
+    for name in ("mcp.client.streamable_http", "mcp.client.session", "client", "mcp.shared.jsonrpc_dispatcher",
+                 "mcp.client.made_up_later"):
         try:
             TypeAdapter(dict).validate_json(MARK)  # pydantic quotes the input in its error
         except ValidationError:
