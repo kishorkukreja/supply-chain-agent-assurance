@@ -81,7 +81,7 @@ def with_cutoffs(ctx, **cutoffs):
 
 
 def hold_of(ctx, hold_id=1):
-    with ctx.holds.locked(ctx.clock(), ctx.audit) as queue:
+    with ctx.holds.locked(ctx.clock(), ctx.audit, check_clock=False) as queue:
         return queue.get(hold_id)
 
 
