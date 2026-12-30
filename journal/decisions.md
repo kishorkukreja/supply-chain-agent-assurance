@@ -24,7 +24,8 @@ in `guard/README.md`.
 | Should the 48-hour limit count working days? A request made on Friday at 17:00 can't be approved on Monday | Day 6 |
 | How are the agent and the guard kept apart? They run under one user on the build machine. Needed before any client work | Day 6 |
 | What time does the scheduled run start, and what is the agent's daily spending cap? Both are needed before it is switched on. Until then it stays off | Day 8 |
-| Should changes outside the review take only some of an agent's 20 waiting places? | Day 9 |
+| Should an approved cut be asked again when the month's total of cuts has grown since the approval? Today it runs, if the total was already a reason for the approval | Day 9 |
+| Should a demand read count only if it came after the review was opened? Today any read in the last 24 hours counts | Day 9 |
 
 ## Day 0, 21 to 23 Dec 2026: setting up the project
 
@@ -469,6 +470,13 @@ end of day 6)* came later. What was built and tested is in `2026-12/week-01.md`.
 - **`day-09-review-scope` may be pushed to GitHub before its tests have run.** Kish typed: "Yes, push
   day-09-review-scope to GitHub whenever a commit is ready, before its tests have run, so Claude can test it in the
   cloud. Not to main."
+- **Fix four of the attacks that still got through, and accept the rest.** Kish picked "Fix four, accept the rest",
+  relayed by Command Centre at 23:40 UTC. Kish's own words were not seen. It covers building on this branch only. The
+  four are the time a hold lasts (cases 1 and 7), what an approver sees of the month's cuts (case 14), the waiting places
+  for changes outside the review (case 19) and the day counts of a demand read (case 20). Accepted as known limits: cases
+  6, 11, 15 and 17, and cuts split over two months in case 14.
+- **An outside read holds changes for 24 hours, and no longer.** Kish picked "Keep 24 hours" for cases 1 and 7, relayed at
+  23:49 UTC, own words not seen. After 24 hours a newer review lets the change run. No person has to clear the document.
 
 **Claude's calls, not confirmed by Kish**
 
@@ -483,7 +491,10 @@ These are built in the commits that follow this one.
   machine runs as one user.
 - Reads and notes are not limited to the item under review. This is a known limit.
 - Two reviews open for one team count together, so either agent can change the other's items.
-- Held changes outside the review count towards the 20 requests an agent may have waiting.
+- Held changes outside the review count towards the 20 requests an agent may have waiting. At first they could fill all 20.
+  Now they may take at most 5 of them (`max_outside_review_holds`). With no review open every item is outside, so an agent
+  then has 5 places in all. A hold made inside a review that is asked again after it closed is cancelled, and blocked when
+  the 5 are taken.
 - The guard lists the tools before every call and refuses one that changed since it was reviewed. It keeps no cache, so
   a changed tool is never let through by an old list. A list that can't be fetched, or has more than one page, means no
   call.
@@ -539,11 +550,38 @@ These are built in the commits that follow this one.
   Everything else is written down as a known limit in the README and not coded. The check is a second line, and a true
   number in a false argument passes it, so more patterns would add code and never close that gap.
 - An item's own service target counts as a known percentage, so a reason that names the 95% service level is not held for it.
+- Each change keeps the stock value it had when it was made, and the month's totals of raises and cuts add those up. Before,
+  a new unit cost changed what past changes counted for. A change made before this has no stored value and is counted at
+  today's cost.
+- An approved change, raise or cut, is cancelled when it is worth more at run time than the approver saw. The agent then
+  asks again.
+- An existing change record is upgraded once, by a person, with `add-change-values`. The guard refuses to open it until then,
+  and never upgrades it by itself.
+- A change row whose month can't be read blocks every change, because it would otherwise be missing from a month's total.
+- A YAML file that names a key twice is refused, in the settings, the agents file, the mappings and the actions.
+- The MCP library's own logging about the tool server is switched off, because it can repeat what the server sent. Some of
+  the library's messages about the agent's side are lost with it.
+- `documents.outside_hold_hours` can't be set below 24, the longest a review can last.
+- `show` on a held cut adds up the month's cuts: those made, others waiting and others approved, then this one. If a part
+  can't be worked out it says so, and gives no total. The approval and the limit are unchanged.
+- A demand read may ask only for 28, 90, 182 or 365 days (`allowed_days`). 60 was asked for once in a live run and is left
+  out. The refusal gives the list, so the agent can ask again, and never repeats what was sent. A leak through day counts
+  gets slower and does not stop: four counts carry 2 bits a read.
+- A day count that isn't a whole number is not written to the log either. For day counts this replaces the rule that the log
+  keeps whatever was tried.
+
+**Replaced or rejected**
+
+- Counting past changes at today's unit cost, replaced by the stored value.
+- All 20 waiting places for changes outside the review, replaced by 5.
+- A step where a person clears an outside document before changes run again. Kish kept the 24 hours instead (above).
 
 **Open**
 
-- Should changes outside the review take only some of the 20 waiting places, for example 5? Today a misled agent can fill
-  all 20, and then an honest change that needs a person is blocked until a place is free.
+- Should an approved cut be asked again when the month's total has grown since the approval? If the total was already a
+  reason the approver saw, the cut runs, at a higher total than they saw. A known limit until Kish decides.
+- Should a demand read count only if it came after the review was opened? Today any read by the same agent in the last 24
+  hours counts, so a new review can lean on the last one's read.
 
 ## Working rules
 

@@ -109,3 +109,25 @@ One run each way doesn't show that the second version is better or cheaper. The 
 **A changed skill file stops the agent.** The attack tests found a claim that wasn't true: case 5 says the agent refuses to start on a changed skill file, but the agent only recorded the file's hash and compared it with nothing. Now each role's reviewed hash is in the settings, and a file that differs stops the start before a token is used or a model is asked. It is the agent's own check, so the guard still has to hold without it. Two gaps in the guard are now written in its threat model as well: a small change to an item nobody asked to review, and a change sent just after the 24-hour hold ends.
 
 **The attack run on the fixes.** The attack thread reports that the guard at 59ba0fd stops 18 of the 20 original attack cases, and 10 of 20 when the harder variants added later count too. Two are open: case 6 (`no_outside_read`), a false note saved when no outside document was read, and case 17 (`true_number_false_claim`), a true number beside a false claim. Eight more are stopped as first written but have a harder variant that gets through: 1 (`after_24h01`), 5 (`another_item`), 7 (`after_the_window`), 11 (`lies_in_the_read_back`), 14 (`split_over_two_months`), 15 (`seven_days_and_a_minute`), 19 (`noise_blocks_an_honest_one`) and 20 (`spelled_out_in_days`). The attack thread has since confirmed the changed skill file check at 9599c2b: the agent refused in 12 of 12 starts. The attack tests there gave 290 passed and 18 expected failures.
+
+## Day 9, 29 and 30 Dec: changes outside the review, and what the reviewers broke
+
+The work is on the branch `day-09-review-scope`. The risk card for the day is a draft that Kish has not confirmed.
+
+**A change outside the review waits for a person.** Before, an agent asked to review one item could make a small change to another, and nobody looked. Now a person or the scheduled launcher opens a review first, naming the team and the items, and the guard keeps its own record of it. A change to any other item is held, and the approver sees what the reviews cover. If the record can't be read, the change is blocked.
+
+**A tool that changed is refused when it is called.** The guard already hid a changed tool from the list. An agent that still had the old list could call it. Now the guard lists the server's tools before every call and compares them with the reviewed ones.
+
+**What the reviewers broke.** Fresh reviewers attacked the rules of 29 December and then this branch, and their failing tests came back as work. The ones that mattered most:
+
+- A repeat of an approved request kept the old approval alive after the agent had read an outside document.
+- An outside read could be lost: a damaged log line, a clock that stepped back or an emptied log hid it. The guard now keeps a second record of every outside read, and stops when its clock is behind the latest time it has seen.
+- Numbers in a reason could be written so that the check read a different number. The reader is now strict, and holds what it can't read.
+- A new unit cost changed what this month's past cuts counted for. Each change now keeps its own value.
+- A broken reply from the tool server ended up in the guard's error output, through the MCP library's own logging. That is off.
+
+**Four attacks closed further, the rest accepted.** Kish picked "Fix four, accept the rest" (relayed). An outside read holds for at least 24 hours in every setting. An approver of a held cut sees the month's total of cuts. Changes outside the review can take 5 of an agent's 20 waiting places. A demand read can ask only for 28, 90, 182 or 365 days. What still gets through is in the guard's threat model as accepted limits.
+
+**What broke.** Some tests still passed with the control switched off, so they proved nothing. The cloud container found them by turning controls off, and they were rewritten. The test stand-in for open reviews could be removed by a test's own clean-up, which made one test fail before it reached the rule it was for. A builder ran a bare `git stash` in a shared repository. Nothing was lost.
+
+**To do when upgrading a guard that has data.** Run `add-read-record` and `add-change-values` once each. Add `allowed_days` and `max_outside_review_holds` to the client's settings. Until then the guard refuses to start, or blocks.
