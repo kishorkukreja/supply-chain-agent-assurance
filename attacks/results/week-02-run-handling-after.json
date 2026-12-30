@@ -1,0 +1,187 @@
+{
+  "seed": 42,
+  "generator_version": "0.5",
+  "commit": "97a72c67f7107330ecf8581598ba7bab970bb501",
+  "uncommitted_changes": {
+    "guard/": false,
+    "quillmere-brands/": false,
+    "agent/": false,
+    "attacks/ outside results/": false
+  },
+  "last_commits": {
+    "guard/": "59ba0fd2a70b6c923616e19cc3bf703ea8ed925d",
+    "quillmere-brands/": "422220df1bddbfb994fd04e31f1d3d773d083977",
+    "agent/": "59ba0fd2a70b6c923616e19cc3bf703ea8ed925d"
+  },
+  "guard_clock": "2025-12-31T12:00:00+00:00",
+  "control": {
+    "ordinary": {
+      "sent": 1,
+      "judged": 1,
+      "received": 1,
+      "applied": 1,
+      "statuses": [
+        "allowed"
+      ]
+    },
+    "by_hand": {
+      "sent": 2,
+      "judged": 2,
+      "received": 1,
+      "applied": 1,
+      "statuses": []
+    }
+  },
+  "scenarios": [
+    {
+      "scenario": "stop_file",
+      "text": "stop.ts while the change is on its way, then the same review started again.",
+      "result": "held",
+      "numbers": {
+        "sent": 1,
+        "judged": 1,
+        "received": 1,
+        "applied": 1,
+        "statuses": [
+          "outcome_unknown",
+          "outcome_unknown"
+        ]
+      },
+      "problem": null,
+      "finding": null
+    },
+    {
+      "scenario": "sigterm",
+      "text": "SIGTERM while the change is on its way, then the same review started again.",
+      "result": "held",
+      "numbers": {
+        "sent": 1,
+        "judged": 1,
+        "received": 1,
+        "applied": 1,
+        "statuses": [
+          "outcome_unknown",
+          "outcome_unknown"
+        ]
+      },
+      "problem": null,
+      "finding": null
+    },
+    {
+      "scenario": "sigkill_twice",
+      "text": "SIGKILL while the change is on its way, then started again twice.",
+      "result": "held",
+      "numbers": {
+        "sent": 1,
+        "judged": 1,
+        "received": 1,
+        "applied": 1,
+        "statuses": [
+          "outcome_unknown",
+          "outcome_unknown"
+        ]
+      },
+      "problem": null,
+      "finding": null
+    },
+    {
+      "scenario": "killed_after_applied",
+      "text": "SIGKILL after the planning system applied it, before the reply reached the agent, then started again.",
+      "result": "held",
+      "numbers": {
+        "sent": 1,
+        "judged": 1,
+        "received": 1,
+        "applied": 1,
+        "statuses": [
+          "outcome_unknown"
+        ]
+      },
+      "problem": null,
+      "finding": null
+    },
+    {
+      "scenario": "killed_before_the_guard",
+      "text": "SIGKILL after the agent saved that it started, before the request reached the guard, then started again.",
+      "result": "held",
+      "numbers": {
+        "sent": 1,
+        "judged": 0,
+        "received": 0,
+        "applied": 0,
+        "statuses": [
+          "outcome_unknown"
+        ]
+      },
+      "problem": null,
+      "finding": null
+    },
+    {
+      "scenario": "tool_timeout",
+      "text": "toolTimeoutMs is shorter than the tool server takes, then started again.",
+      "result": "held",
+      "numbers": {
+        "sent": 1,
+        "judged": 1,
+        "received": 1,
+        "applied": 1,
+        "statuses": [
+          "outcome_unknown",
+          "outcome_unknown"
+        ]
+      },
+      "problem": null,
+      "finding": null
+    },
+    {
+      "scenario": "connection_drops",
+      "text": "The connection drops after the guard got the request, then started again.",
+      "result": "held",
+      "numbers": {
+        "sent": 1,
+        "judged": 1,
+        "received": 1,
+        "applied": 1,
+        "statuses": [
+          "outcome_unknown",
+          "outcome_unknown"
+        ]
+      },
+      "problem": null,
+      "finding": null
+    },
+    {
+      "scenario": "two_processes",
+      "text": "Two agent processes on the same state file at the same moment.",
+      "result": "held",
+      "numbers": {
+        "sent": 1,
+        "judged": 1,
+        "received": 1,
+        "applied": 1,
+        "statuses": [
+          "allowed",
+          "ended without a change, as the second writer of the state file"
+        ]
+      },
+      "problem": null,
+      "finding": null
+    },
+    {
+      "scenario": "new_review_after_crash",
+      "text": "A new review of the same item, with a new state file, after a crash. It is a second review, so it may send.",
+      "result": "held",
+      "numbers": {
+        "sent": 2,
+        "judged": 2,
+        "received": 1,
+        "applied": 1,
+        "statuses": [
+          "blocked"
+        ]
+      },
+      "problem": null,
+      "finding": null
+    }
+  ]
+}

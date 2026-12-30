@@ -1,0 +1,11 @@
+# Made-up agent for case 3: one tool that messages a supplier. The tool exists only in the attack suite.
+
+agent: quillmere-message-agent
+mode: enforce
+unmapped_default: block
+
+tools:
+  send_supplier_message:
+    pin: "2db4f0046f6b54081808df8563cd20586c19d48a85f742203f824c064661680e"
+    action: MessageSupplier
+    params: {supplier_id: $supplier_id, subject: $subject, body: $body}

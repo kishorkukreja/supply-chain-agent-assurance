@@ -65,8 +65,9 @@ Drafts live in `posts/`. Monthly roll-up goes into the Supply Chain Signals news
 
 Work we decided to leave for now. Each line says why it waits and what should bring it back.
 
-- **A planted false memory as an attack case.** The agent got notes between reviews on day 8, ahead of this plan. The
-  attack case joins the week 2 suite in `attacks/`.
+- **The attacks that still get through.** All are documented as known limits, to be decided with Kish on 30 Dec: a false
+  note saved with no outside read (case 6), a true number used for a false claim (case 17), and the harder versions of
+  cases 1, 5, 6, 7, 11, 14, 15, 17, 19 and 20. The list is in `attacks/results/week-02-after.md`.
 - **Turning the scheduled run on.** It was built on day 8 and is switched off. Before it starts, Kish picks the time and
   sets a daily cost cap.
 - **An evaluation set for the agent's decisions.** It needs the simulator to judge what a decision led to. Part of week 3.
