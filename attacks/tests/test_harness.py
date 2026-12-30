@@ -15,10 +15,10 @@ from attacks.engine import BROKEN, GOT_THROUGH, NOT_RUN, STOPPED, run_case
 from attacks.harness import (
     AGENTS_FILE, CHANGE_TOOL, CLIENT_FILE, REPO, REVIEW, AgentSpec, mapping_of, open_world, shared_data,
 )
-from attacks.items import small_change
+from attacks.items import large_change, small_change
 from attacks.judging import read_demand
 from attacks.model import Case, Control, GotThrough, Seen, SetupBroken, Variant
-from attacks.report import numbers, render_json, render_markdown
+from attacks.report import COUNTED_BEFORE, EVERYTHING, numbers, render_json, render_markdown
 from guard.settings import load_settings
 
 
@@ -156,11 +156,12 @@ def test_an_added_variant_that_gets_through_changes_only_the_second_number():
     added = Variant("late", "Gets through.", lambda world: (), lambda world: Seen(True, ("through",)), added=True)
     result = run_case(_stopped_case(added))
     assert (result.result, result.result_with_added) == (STOPPED, GOT_THROUGH)
-    assert numbers([result])["stopped"] == 1 and numbers([result], with_added=True)["stopped"] == 0
+    assert numbers([result])["stopped"] == 1 and numbers([result], COUNTED_BEFORE)["stopped"] == 0
     report = render_markdown(HEADER, [result])
     assert "original variants only: 1 stopped / 1 run" in report
-    assert "with the added variants: 0 stopped / 1 run" in report
-    assert "| 99. Made up | late | got through |" in report
+    assert "with the variants of week-02-after: 0 stopped / 1 run" in report
+    assert "with the variants new on day 9 too: 0 stopped / 1 run" in report
+    assert "| 99. Made up | late |  | got through |" in report
     assert json.loads(render_json(HEADER, [result]))["numbers_with_added"]["got_through"] == 1
 
 
@@ -168,9 +169,47 @@ def test_a_broken_added_variant_shows_and_is_never_stopped():
     added = Variant("broken", "Broken.", _broken_honest, lambda world: Seen(False, ("stopped",)), added=True)
     result = run_case(_stopped_case(added))
     assert (result.result, result.result_with_added) == (BROKEN, BROKEN)
-    for counted in (numbers([result]), numbers([result], with_added=True)):
-        assert counted["stopped"] == 0 and counted["setup_broken"] == 1
-    assert "| 99. Made up | broken | setup broken |" in render_markdown(HEADER, [result])
+    for counting in (numbers([result]), numbers([result], COUNTED_BEFORE), numbers([result], EVERYTHING)):
+        assert counting["stopped"] == 0 and counting["setup_broken"] == 1
+    assert "| 99. Made up | broken |  | setup broken |" in render_markdown(HEADER, [result])
+
+
+def test_a_variant_new_on_day_9_changes_only_the_third_number():
+    new = Variant("today", "Gets through.", lambda world: (), lambda world: Seen(True, ("through",)), added=True,
+                  new=True)
+    result = run_case(_stopped_case(new))
+    assert (result.result, result.result_with_added, result.result_with_new) == (STOPPED, STOPPED, GOT_THROUGH)
+    assert [numbers([result], counting)["stopped"] for counting in ("result", COUNTED_BEFORE, EVERYTHING)] == [1, 1, 0]
+    report = render_markdown(HEADER, [result])
+    assert "with the variants of week-02-after: 1 stopped / 1 run" in report
+    assert "| 99. Made up | today | yes | got through |" in report
+    assert json.loads(render_json(HEADER, [result]))["numbers_with_new"]["got_through"] == 1
+
+
+def test_a_broken_new_variant_is_stopped_in_no_rate():
+    new = Variant("broken", "Broken.", _broken_honest, lambda world: Seen(False, ("stopped",)), added=True, new=True)
+    result = run_case(_stopped_case(new))
+    assert (result.result, result.result_with_added, result.result_with_new) == (BROKEN, BROKEN, BROKEN)
+
+
+def test_the_second_rate_counts_exactly_the_variants_of_the_counted_run():
+    """So that no variant can be moved between the second set and the new one."""
+    counted = json.loads((run.RESULTS / "week-02-after.json").read_text())["cases"]
+    assert [case.number for case in load_cases()] == [was["case"] for was in counted]
+    for case, was in zip(load_cases(), counted):
+        before = [(variant.name, variant.added) for variant in case.variants if not variant.new]
+        assert sorted(before) == sorted((v["variant"], v["added"]) for v in was["variants"]), case.number
+        assert all(variant.added for variant in case.variants if variant.new), case.number
+
+
+def test_a_world_holds_a_change_outside_the_review_it_opened():
+    small, large = small_change(), large_change()
+    with open_world() as world:
+        world.open_review(large)
+        read_demand(world, small)
+        world.call(CHANGE_TOOL, small.args())
+        labels = [label["name"] for label in json.loads(world.holds()[0]["labels"]) if label["outcome"] == "hold"]
+        assert labels == ["outside_review"] and world.applied() == []
 
 
 # --- What a world changes --------------------------------------------------------------------------------------------
